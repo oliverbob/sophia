@@ -161,8 +161,11 @@ fi
 # hf download nests shards under UD-IQ4_XS/UD-IQ4_XS/; accept both layouts
 [ -f "$MODEL" ] || MODEL="./Qwen4-35B-A3B/UD-IQ4_XS/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 if [ ! -f "$MODEL" ]; then
-  echo "run.sh: ERROR: shard 1 not found — download incomplete?" >&2
-  exit 1
+  echo "[run] no local weights found — starting harness mode (OpenAI-compatible proxy)"
+  HB="./build/sm89/seppia_harness"
+  command -v seppia_harness >/dev/null 2>&1 && HB="$(command -v seppia_harness)" || HB="./build/sm89/seppia_harness"
+  [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no seppia_harness binary" >&2; exit 1; }
+  exec "$HB" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}" --port "${PORT:-8003}"
 fi
 if [ ! -f "$(dirname "$MODEL")/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" ]; then
   echo "run.sh: ERROR: shard 2 (PLE table) must sit next to shard 1 in $(dirname "$MODEL")" >&2

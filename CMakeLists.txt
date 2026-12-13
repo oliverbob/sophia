@@ -643,3 +643,7 @@ if(SEPPIA_BUILD_TESTS)
     seppia_add_test(l1 model_vision tests/l1/model_vision.cpp seppia_engine_cuda seppia_image)
   endif()
 endif()
+
+# ── harness proxy: standalone OpenAI-compatible upstream forwarder ─────────
+add_executable(seppia_harness tools/harness.cpp)
+target_link_libraries(seppia_harness PRIVATE httplib::httplib nlohmann_json::nlohmann_json)
