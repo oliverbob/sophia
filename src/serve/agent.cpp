@@ -44,6 +44,7 @@ constexpr std::size_t k_event_output_bytes = 4u * 1024u;
 constexpr int k_turn_token_cap = 16384;
 constexpr std::size_t k_total_tool_result_bytes = 256u * 1024u;
 constexpr std::size_t k_verbatim_tool_results = 4;
+constexpr std::size_t k_agent_history_max_chars = 131072;  // ~32k tokens of prior turns carried into an agent run
 constexpr std::string_view k_tool_stub_prefix = "[elided tool output: ";
 constexpr long long k_agent_timeout_default_s = 1800;
 constexpr long long k_agent_timeout_max_s = 7200;
@@ -812,6 +813,30 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
     std::string effort;
     if (const std::string* e = str_at(body, "effort")) effort = *e;
 
+    std::vector<Json> history;
+    if (const auto hist_it = body.find("history"); hist_it != body.end() && !hist_it->is_null()) {
+        if (!hist_it->is_array()) {
+            send_json(res, 400, error_body(400, "'history' must be a list"));
+            return;
+        }
+        std::size_t history_chars = 0;
+        for (const Json& message : *hist_it) {
+            const std::string* role = str_at(message, "role");
+            const std::string* content = str_at(message, "content");
+            if (role == nullptr || content == nullptr || (*role != "user" && *role != "assistant")) {
+                send_json(res, 400,
+                          error_body(400, "'history' entries must be {role: user|assistant, content: string}"));
+                return;
+            }
+            history.push_back(Json{{"role", *role}, {"content", *content}});
+            history_chars += content->size();
+        }
+        while (history_chars > k_agent_history_max_chars && history.size() > 1) {
+            history_chars -= history.front()["content"].get_ref<const std::string&>().size();
+            history.erase(history.begin());
+        }
+    }
+
     AgentOptions run_options = agent_;
     if (const std::string* ws = str_at(body, "workspace")) {
         const auto resolved = resolve_agent_workspace(*ws);
@@ -826,6 +851,7 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
     const std::vector<AgentSkill> skills = load_agent_skills(run_options);
     messages.push_back(
         Json{{"role", "system"}, {"content", agent_system_prompt(run_options, model_id_, skills)}});
+    for (const Json& message : history) messages.push_back(message);
     messages.push_back(Json{{"role", "user"}, {"content", *task}});
     const Json tools = agent_tool_schemas(agent_.bash);
     auto run_messages = std::make_shared<Json>(std::move(messages));

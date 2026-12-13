@@ -637,15 +637,17 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   }
 
   function inlineMd(text) {
-    return text.split(/(`[^`]+`)/g).map((p) =>
-      p.length >= 2 && p[0] === '`' && p.endsWith('`')
-        ? `<code class="inline">${esc(p.slice(1, -1))}</code>`
-        : esc(p)
-            .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-            .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => `<strong>${a || b}</strong>`)
-            .replace(/~~([^~]+)~~/g, '<del>$1</del>')
-            .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-    ).join('');
+    const spans = [];
+    const held = String(text).replace(/(`[^`]+`)/g, (m) => {
+      spans.push(m.slice(1, -1));
+      return '\u0000' + (spans.length - 1) + '\u0000';
+    });
+    return esc(held)
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
+      .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => `<strong>${a || b}</strong>`)
+      .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/\u0000(\d+)\u0000/g, (_, i) => `<code class="inline">${esc(spans[Number(i)])}</code>`);
   }
 
   function md(src) {
@@ -1367,6 +1369,25 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     return { wrap, refresh };
   }
 
+  const agentHistoryWire = (s, lastUser) => {
+    const idx = lastUser ? s.messages.indexOf(lastUser) : s.messages.length;
+    const out = [];
+    let chars = 0;
+    for (let i = 0; i < idx; i++) {
+      const m = s.messages[i];
+      let content = '';
+      if (m.role === 'user') content = typeof m.content === 'string' ? m.content : '';
+      else if (m.agent) content = (m.agent.turns || []).map((t) => t.text).filter(Boolean).join('\n\n');
+      else if (!m.error) content = typeof m.content === 'string' ? m.content : '';
+      content = String(content).trim();
+      if (!content) continue;
+      out.push({ role: m.role === 'user' ? 'user' : 'assistant', content });
+      chars += content.length;
+    }
+    while (out.length > 1 && chars > 131072) { chars -= out[0].content.length; out.shift(); }
+    return out.slice(-64);
+  };
+
   async function runAgent(s) {
     const lastUser = [...s.messages].reverse().find((m) => m.role === 'user');
     const msg = { role: 'assistant', agent: { turns: [], status: 'running', workspace: agentInfo?.workspace || '', roots: [], error: null } };
@@ -1421,7 +1442,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     };
 
     try {
-      const payload = { task: lastUser?.content || '', ...(s.workspace ? { workspace: s.workspace } : {}), ...(cfg.systemPrompt?.trim() ? { system: cfg.systemPrompt.trim() } : {}), ...(cfg.effort ? { effort: cfg.effort } : {}) };
+      const history = agentHistoryWire(s, lastUser);
+      const payload = { task: lastUser?.content || '', ...(history.length ? { history } : {}), ...(s.workspace ? { workspace: s.workspace } : {}), ...(cfg.systemPrompt?.trim() ? { system: cfg.systemPrompt.trim() } : {}), ...(cfg.effort ? { effort: cfg.effort } : {}) };
       const res = await apiFetch('/v1/agent', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: controller.signal }, true);
       if (!res.ok) {
         let eMsg = 'HTTP ' + res.status;
