@@ -91,3 +91,28 @@
   `nemotron-3.5-bolt:latest`): 58 SSE events passed through verbatim (role/content/reasoning
   deltas) plus the harness tail event (`first_byte_ms`, `total_ms`). The GPU path stays
   blocked only by the host's own seppia server holding the 4090; no harness change needed.
+
+## Status (2026-12-14, second pass: two-box proof)
+
+- **Box 1 (`ubuntu-base`) + Box 2 (`sophia-test2`, fresh from the baked image, no GPU passthrough):
+  clone → `install.sh` → `./run.sh` harness mode all proven.** Box 2 exercised the no-GPU
+  install path (nvidia-smi absent → cu128 default, doctor ok). Box 1 exercises the GPU path.
+- **Harness mode verified on both:** streaming `POST /v1/chat/completions` passes upstream SSE
+  verbatim and appends the tail event `{"harness": {first_byte_ms, total_ms, usage}}`.
+- **Fixed + pushed:** `652dc5d` (CMake now installs `seppia_harness` into the release tarball;
+  `run.sh` locates it on PATH, `~/.local/bin`, or the build dir), `26acf5c` + ps1 parity commit
+  (`install.sh`/`install.ps1` parse the `CUDA UMD Version:` header driver 620+ prints; before
+  this, box 1 silently got cu128 on a 13.5 driver). Box 1 now installs cu134: doctor reports
+  toolkit 13.4, `l2_hints on`.
+- **Deviation — fresh-image DNS:** a fresh instance ships `/etc/resolv.conf` as a dangling
+  symlink to `/run/systemd/resolve/stub-resolv.conf` (systemd-resolved not running), so
+  `git clone` fails with "Could not resolve host". Box 2 was fixed by replacing it with a real
+  file (`nameserver 10.88.0.1`, `nameserver 1.1.1.1`). Provisioning must do this for every box.
+- **Deviation — harness binary for released tarballs:** v0.6.4 predates the harness, so boxes
+  get `seppia_harness` by copying the host-built binary until the next release tag cuts
+  (CMake install rule guarantees inclusion afterwards).
+- **Deviation — harness mode is API-only:** routes are `/`, `/v1/models`,
+  `/v1/chat/completions`; no web UI and no Anthropic `/v1/messages` in harness mode.
+- **Still blocked (unchanged):** with-model row in-box — the host's own seppia server holds
+  ~23 GiB of the 4090; needs the host server paused, a smaller model, or a second GPU.
+- Box 2 kept running at 10.88.0.123 for inspection; delete with `incus delete sophia-test2`.
