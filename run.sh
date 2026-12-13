@@ -163,7 +163,9 @@ fi
 if [ ! -f "$MODEL" ]; then
   echo "[run] no local weights found — starting harness mode (OpenAI-compatible proxy)"
   HB="./build/sm89/seppia_harness"
-  command -v seppia_harness >/dev/null 2>&1 && HB="$(command -v seppia_harness)" || HB="./build/sm89/seppia_harness"
+  for cand in "$(command -v seppia_harness 2>/dev/null)" "$HOME/.local/bin/seppia_harness" "$HB"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
+  done
   [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no seppia_harness binary" >&2; exit 1; }
   exec "$HB" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}" --port "${PORT:-8003}"
 fi

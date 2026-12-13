@@ -647,3 +647,4 @@ endif()
 # ── harness proxy: standalone OpenAI-compatible upstream forwarder ─────────
 add_executable(seppia_harness tools/harness.cpp)
 target_link_libraries(seppia_harness PRIVATE httplib::httplib nlohmann_json::nlohmann_json)
+install(TARGETS seppia_harness RUNTIME DESTINATION bin)
