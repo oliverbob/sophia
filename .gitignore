@@ -16,3 +16,5 @@ results/S0-01/ingine_draft_shortlist.bin
 .env
 # model weights (too large for git; fetch separately)
 Qwen4-35B-A3B/
+# portable LXD install (binaries + state, too large for git)
+drive/lxd-local/

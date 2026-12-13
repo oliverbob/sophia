@@ -163,6 +163,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 .thinking,.tool-card,.err-box{border-radius:6px;border-width:1px;background:var(--surface)}
 .thinking summary{display:flex;cursor:pointer;user-select:none;list-style:none;align-items:center;gap:8px;padding:8px 12px;font-family:var(--font-mono);font-size:11.5px;color:var(--text-muted)}
 .thinking summary:hover{color:var(--text)}.thinking[open] .think-chev{transform:rotate(90deg)}.think-chev{transition:transform .15s}
+.compact-note summary span{color:var(--accent-text)}
 .think-body{border-top-width:1px;padding:10px 12px;font-size:13.5px;line-height:1.55;color:var(--text-muted);white-space:pre-wrap}
 .tool-card{padding:10px;font-family:var(--font-mono);font-size:12px}
 .tool-card pre{margin-top:4px;overflow-x:auto;white-space:pre-wrap;font-size:11.5px;color:var(--text-muted)}
@@ -457,6 +458,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
             <button id="attach-btn" type="button" title="Attach image (or paste / drop)" class="chip hidden"><span data-ico="img"></span><span class="sm-in">Image</span></button>
             <button id="think-btn" type="button" aria-pressed="true" title="Toggle reasoning trace" class="chip on"><span data-ico="spark"></span><span>think</span></button>
             <button id="agent-btn" type="button" aria-pressed="false" title="Agent mode: the model works inside the server workspace with file tools" class="chip hidden"><span data-ico="agent"></span><span>agent</span></button>
+            <button id="compact-btn" type="button" aria-pressed="true" title="Auto-compact: summarize older messages into a recap when the conversation approaches the context limit" class="chip on"><span data-ico="compress"></span><span>compact</span></button>
             <label class="chip effort-wrap">
               <span class="sm-in">effort</span>
               <select id="effort-select" aria-label="Reasoning effort">
@@ -563,6 +565,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     img: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/>',
     spark: '<path d="M12 3v3M12 18v3M5.64 5.64l2.12 2.12M16.24 16.24l2.12 2.12M3 12h3M18 12h3"/><circle cx="12" cy="12" r="3"/>',
     agent: '<rect x="4" y="9" width="16" height="11" rx="2"/><path d="M12 9V5M9 5h6"/><circle cx="9" cy="14" r="1" fill="currentColor" stroke="none"/><circle cx="15" cy="14" r="1" fill="currentColor" stroke="none"/>',
+    compress: '<path d="M4 9V6a2 2 0 0 1 2-2h3M20 9V6a2 2 0 0 0-2-2h-3M4 15v3a2 2 0 0 0 2 2h3M20 15v3a2 2 0 0 1-2 2h-3"/>',
     down: '<path d="m6 9 6 6 6-6"/>',
     up: '<path d="M12 19V5M5 12l7-7 7 7"/>',
     stop: '<rect x="5" y="5" width="14" height="14" rx="2" fill="currentColor" stroke="none"/>',
@@ -588,7 +591,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const emptyEl = $('empty-state'), emptyMetaEl = $('empty-meta');
   let sessions = [], activeId = null, pendingImages = [], controller = null;
   let model = 'seppia', hasVision = false, lastStats = null, connTab = 'pi', hudLive = false, hudHistory = [], hudLastTurn = null, agentInfo = null;
-  const cfg = { enableThinking: true, agentMode: true, effort: '', temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' };
+  let compacting = false, compactAbort = null;
+  const cfg = { enableThinking: true, agentMode: true, autoCompact: true, effort: '', temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' };
 
   const uid = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7);
   const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -735,6 +739,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     const ab = $('agent-btn');
     ab.setAttribute('aria-pressed', String(Boolean(cfg.agentMode)));
     ab.className = 'chip' + (agentInfo ? (cfg.agentMode ? ' on' : ' off') : ' off hidden');
+    const cb = $('compact-btn');
+    cb.setAttribute('aria-pressed', String(Boolean(cfg.autoCompact)));
+    cb.className = 'chip ' + (cfg.autoCompact ? 'on' : 'off');
     ab.title = agentInfo
       ? 'Agent mode: tools run inside ' + (agentInfo.workspace || 'the server workspace')
       : 'Server started without --agent DIR';
@@ -898,6 +905,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         if (!s || (!next && !msg.images?.length)) return;
         s.messages = [...s.messages.slice(0, idx), { role: 'user', content: next, images: msg.images || [] }];
         if (idx === 0) s.title = makeTitle(next);
+        s.ctxTokens = 0;
         s.updatedAt = Date.now();
         saveSessions(); renderSessions(); renderChat(); stream(s);
       } } }, 'Save & run')
@@ -932,12 +940,21 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     return { wrap, spin, liveLabel, think, thinkSummary, thinkText, thinkBody, content, tools, err, foot, stats };
   }
 
+  function compactedView(msg) {
+    const n = msg.compactedCount || 0;
+    const when = msg.compactedAt ? new Date(msg.compactedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    const body = String(msg.content || '').replace(/^\[context_summary\]\s*/, '').replace(/\s*\[\/context_summary\]$/, '');
+    return h('details', { cls: 'thinking compact-note' },
+      h('summary', { html: ico('chev', 14, 'think-chev') + '<span>Compacted' + (n ? ' · ' + n + (n === 1 ? ' message' : ' messages') : '') + (when ? ' · ' + when : '') + '</span>' }),
+      h('div', { cls: 'think-body' }, body));
+  }
+
   function renderChat() {
     const s = active(), col = $('chat-col');
     col.innerHTML = '';
     if (!s?.messages.length) { col.append(emptyEl); emptyEl.classList.remove('hidden'); return; }
     emptyEl.classList.add('hidden');
-    s.messages.forEach((m, i) => col.append(m.role === 'user' ? userView(m, i) : m.agent ? agentView(m).wrap : asstView(m, i, false).wrap));
+    s.messages.forEach((m, i) => col.append(m.compacted ? compactedView(m) : m.role === 'user' ? userView(m, i) : m.agent ? agentView(m).wrap : asstView(m, i, false).wrap));
     scrollBottom();
   }
 
@@ -945,6 +962,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     const s = active();
     if (controller || !s) return;
     s.messages = s.messages.slice(0, idx);
+    s.ctxTokens = 0;
     s.updatedAt = Date.now();
     saveSessions(); renderChat(); stream(s);
   }
@@ -962,9 +980,126 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     return out;
   }
 
+  const K_CHARS_PER_TOKEN = 3.5, K_MSG_OVERHEAD_TOKENS = 8, K_IMAGE_TOKENS = 2048, K_HEAD_MSG_CHAR_CAP = 12000;
+  const K_COMPACT_PROMPT = 'The conversation is about to be compacted to fit the context window. Write a dense, faithful summary of the conversation so far so the assistant can continue seamlessly: preserve the user\'s goals and requests, decisions and conclusions, constraints and preferences, facts, numbers, names, file paths, code, and open questions; omit greetings and filler. Wrap the summary in [summary] and [/summary] tags.';
+
+  const ctxLimit = () => { const n = Number(lastStats?.kv?.max_tokens); return n > 0 ? n : 32768; };
+  // Compaction trigger = window minus a reserve of an eighth of the window, clamped to [8192, 32768] (32k window fires at 24576, 200k at 175000).
+  const compactTrigger = () => {
+    const window = ctxLimit();
+    return Math.max(1024, window - Math.min(32768, Math.max(8192, Math.floor(window / 8))));
+  };
+  const messageTokens = (m) => {
+    if (m.role === 'assistant' && m.error) return 0;
+    let n = K_MSG_OVERHEAD_TOKENS + Math.ceil((typeof m.content === 'string' ? m.content : '').length / K_CHARS_PER_TOKEN) + (m.images?.length || 0) * K_IMAGE_TOKENS;
+    for (const tc of m.tool_calls || []) n += 8 + Math.ceil(String(tc.function?.arguments || '').length / K_CHARS_PER_TOKEN);
+    return n;
+  };
+  const sessionTokenEstimate = (s) => {
+    let n = 0;
+    const sys = cfg.systemPrompt?.trim();
+    if (sys) n += K_MSG_OVERHEAD_TOKENS + Math.ceil(sys.length / K_CHARS_PER_TOKEN);
+    for (const m of s.messages) n += messageTokens(m);
+    return n;
+  };
+  const isContextOverflow = (e) => /context_length_exceeded|maximum context length/i.test(String(e?.message || ''));
+  // Tolerance ladder: first non-empty [summary] pair, else tag-stripped text, else the whole output verbatim.
+  const extractSummary = (text) => {
+    const t = String(text || '').trim();
+    if (!t) return null;
+    const pairs = [...t.matchAll(/\[summary\]([\s\S]*?)\[\/summary\]/g)].map((m) => m[1].trim());
+    const filled = pairs.filter(Boolean);
+    if (filled.length) return filled[0];
+    if (pairs.length) return t.replace(/\[\/?summary\]/g, '').trim() || null;
+    return t;
+  };
+
+  async function summarizeHead(head) {
+    const wire = [];
+    for (const m of head) {
+      const text = typeof m.content === 'string' ? m.content.trim() : '';
+      if (!text || (m.role === 'assistant' && m.error)) continue;
+      wire.push({ role: m.role === 'assistant' ? 'assistant' : 'user', content: clipText(text, K_HEAD_MSG_CHAR_CAP) });
+    }
+    const lim = ctxLimit();
+    const summaryCap = Math.min(1536, Math.max(384, Math.floor(lim * 0.02)));
+    const budgetTokens = Math.max(2048, lim - summaryCap - 512);
+    let chars = wire.reduce((a, w) => a + w.content.length, 0);
+    while (wire.length > 2 && chars / K_CHARS_PER_TOKEN + wire.length * K_MSG_OVERHEAD_TOKENS > budgetTokens) {
+      chars -= wire[0].content.length;
+      wire.shift();
+    }
+    if (!wire.length) return null;
+    for (let round = 0; round < 2; round++) {
+      try {
+        const res = await apiFetch('/v1/chat/completions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: compactAbort?.signal,
+          body: JSON.stringify({
+            model, stream: false, enable_thinking: false,
+            max_completion_tokens: summaryCap,
+            messages: [...wire, { role: 'user', content: K_COMPACT_PROMPT }],
+          }),
+        }, true);
+        if (!res.ok) continue;
+        const j = await res.json();
+        const summary = extractSummary(j.choices?.[0]?.message?.content);
+        if (summary) return summary;
+      } catch (e) {
+        if (e?.name === 'AbortError') return null;
+      }
+    }
+    return null;
+  }
+
+  async function compactSession(s) {
+    if (compacting) return false;
+    const msgs = s.messages;
+    const keepTail = msgs.length && msgs[msgs.length - 1].role === 'user' ? 1 : 0;
+    const head = msgs.slice(0, msgs.length - keepTail);
+    if (!head.length) return false;
+    compacting = true;
+    setBusy(true);
+    setStatus('busy', 'compacting context');
+    compactAbort = new AbortController();
+    const row = h('div', { cls: 'turn-label', style: 'color:var(--accent-text)' }, 'compacting context');
+    $('chat-col').append(row);
+    scrollBottom();
+    let spinIdx = 0;
+    const spinTimer = setInterval(() => { row.textContent = RAMP[++spinIdx % RAMP.length] + ' compacting context'; }, 180);
+    try {
+      const summary = await summarizeHead(head);
+      if (!summary) {
+        console.warn('[seppia] compaction produced no summary; keeping the history as-is');
+        return false;
+      }
+      s.messages = [
+        { role: 'user', content: '[context_summary]\n' + summary + '\n[/context_summary]', compacted: true, compactedCount: head.length, compactedAt: Date.now() },
+        ...(keepTail ? [msgs[msgs.length - 1]] : []),
+      ];
+      s.ctxTokens = sessionTokenEstimate(s);
+      s.updatedAt = Date.now();
+      saveSessions(); renderSessions(); renderChat();
+      return true;
+    } finally {
+      clearInterval(spinTimer);
+      row.remove();
+      compactAbort = null;
+      compacting = false;
+    }
+  }
+
+  async function maybeCompact(s) {
+    if (!cfg.autoCompact) return false;
+    const known = Number(s.ctxTokens) > 0 ? Number(s.ctxTokens) : sessionTokenEstimate(s);
+    if (known < compactTrigger()) return false;
+    return compactSession(s);
+  }
+
   async function send() {
     const ta = $('prompt-input'), text = ta.value.trim();
-    if ((!text && !pendingImages.length) || controller) return;
+    if ((!text && !pendingImages.length) || controller || compacting) return;
     const imgs = pendingImages.splice(0);
     renderImages(); ta.value = ''; autoResize();
     const s = ensureSession(text), msg = { role: 'user', content: text, images: imgs };
@@ -976,7 +1111,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     else await stream(s);
   }
 
-  async function stream(s) {
+  async function stream(s, afterCompact) {
+    if (!afterCompact) await maybeCompact(s);
     const msg = { role: 'assistant', content: '', reasoning: '', thinkLabel: '', tool_calls: [], meta: null, error: null };
     const ui = asstView(msg, s.messages.length, true);
     $('chat-col').append(ui.wrap);
@@ -1050,6 +1186,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       const comp = !aborted && usage?.completion_tokens > 0 ? usage.completion_tokens : (liveTokens || chunks);
       const tps = decodeS > 0 && comp > 0 ? comp / decodeS : 0;
       msg.meta = { ttftS, tokPerSec: tps, completionTokens: comp, promptTokens: !aborted ? (usage?.prompt_tokens || 0) : 0, aborted };
+      if (usage) s.ctxTokens = (Number(usage.prompt_tokens) || 0) + (Number(usage.completion_tokens) || 0);
       hudLive = false;
       hudLastTurn = { tps, tokens: comp, ttftS, elapsedS: (t1 - t0) / 1000 };
       updateHudDecode(hudLastTurn.tps, hudLastTurn.tokens, hudLastTurn.ttftS, hudLastTurn.elapsedS);
@@ -1148,6 +1285,10 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     } catch (e) {
       if (e?.name === 'AbortError') (msg.content || msg.reasoning || msg.tool_calls?.length) ? commitReply(true) : ui.wrap.remove();
       else {
+        if (!afterCompact && isContextOverflow(e)) {
+          clearInterval(spinTimer); clearInterval(liveTimer); hudLive = false;
+          if (await compactSession()) { await stream(s, true); return; }
+        }
         msg.error = formatError(e);
         ui.err.textContent = msg.error;
         if (e?.needsKey) ui.err.append(keyLink());
@@ -1455,8 +1596,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     'params-reset': () => { Object.assign(cfg, { temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' }); saveCfg(); },
     'param-temp-clear': () => { cfg.temperature = null; saveCfg(); },
     'think-btn': () => { cfg.enableThinking = !cfg.enableThinking; saveCfg(); },
+    'compact-btn': () => { cfg.autoCompact = !cfg.autoCompact; saveCfg(); syncSettings(); },
     'agent-btn': () => { if (!agentInfo) return; cfg.agentMode = !cfg.agentMode; saveCfg(); syncSettings(); },
-    'attach-btn': () => $('image-input').click(), 'send-btn': send, 'stop-btn': () => controller?.abort(),
+    'attach-btn': () => $('image-input').click(), 'send-btn': send, 'stop-btn': () => { controller?.abort(); compactAbort?.abort(); },
     'conn-copy-url': (e) => copy($('conn-url').textContent, e.currentTarget),
     'conn-copy-model': (e) => copy($('conn-model').textContent, e.currentTarget),
     'conn-copy-snip': (e) => copy($('conn-code').dataset.raw || '', e.currentTarget),
