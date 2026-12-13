@@ -86,3 +86,8 @@
   Needs the host seppia paused, a smaller model, or a second GPU.
 - **Open**: in-box build of `seppia_harness` (box lacks cmake/g++; install
   build-essential+cmake in the box, or ship a compatible prebuilt binary).
+- **Real-model streaming: VERIFIED** (2026-12-14). Harness proxied a CPU-only ollama
+  (`CUDA_VISIBLE_DEVICES=` + `VK_DRIVER_FILES=/nonexistent-icd`, port 11435, model
+  `nemotron-3.5-bolt:latest`): 58 SSE events passed through verbatim (role/content/reasoning
+  deltas) plus the harness tail event (`first_byte_ms`, `total_ms`). The GPU path stays
+  blocked only by the host's own seppia server holding the 4090; no harness change needed.
