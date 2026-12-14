@@ -40,6 +40,7 @@ struct UpstreamConfig {
 
 std::mutex g_cfg_mtx;
 UpstreamConfig g_cfg;
+int g_port = 0;
 
 UpstreamConfig get_cfg() {
     std::lock_guard<std::mutex> lk(g_cfg_mtx);
@@ -595,6 +596,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    g_port = port;
     const std::string ui_html = load_web_ui();
     {
         std::string base;
@@ -697,6 +699,26 @@ int main(int argc, char** argv) {
         if (!usable_base(base)) {
             res.status = 400;
             res.set_content("{\"error\":\"upstream must be an http(s) url\"}", "application/json");
+            return;
+        }
+        int up_port = -1;
+        {
+            const std::size_t s = base.find("://");
+            if (s != std::string::npos) {
+                const std::size_t h0 = s + 3;
+                const std::size_t h1 = base.find('/', h0);
+                const std::string hostport =
+                    base.substr(h0, h1 == std::string::npos ? std::string::npos : h1 - h0);
+                const std::size_t c = hostport.rfind(':');
+                if (c != std::string::npos) up_port = std::atoi(hostport.c_str() + c + 1);
+                else up_port = base.compare(0, 5, "https") == 0 ? 443 : 80;
+            }
+        }
+        if (up_port == g_port) {
+            res.status = 400;
+            res.set_content(
+                "{\"error\":\"refusing to use this server as its own upstream (infinite recursion)\"}",
+                "application/json");
             return;
         }
         {

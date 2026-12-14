@@ -1672,6 +1672,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     sel.innerHTML = '';
     sel.add(new Option('Ollama (local)', 'ollama'));
     sel.add(new Option('Ollama (host machine)', 'ollama-host'));
+    sel.add(new Option('Sophia', 'sophia'));
     sel.add(new Option('OpenAI-compatible', 'custom'));
     for (const p of providersCache) sel.add(new Option(p.name, 'saved:' + p.name));
   }
@@ -1679,6 +1680,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     const v = $('models-provider').value;
     if (v === 'ollama') $('models-base').value = 'http://127.0.0.1:11434/v1';
     else if (v === 'ollama-host') $('models-base').value = 'http://10.88.0.1:11434/v1';
+    else if (v === 'sophia') $('models-base').value = 'http://10.88.0.78:8003/v1';
     else if (v.startsWith('saved:')) {
       const p = providersCache.find((x) => 'saved:' + x.name === v);
       if (p) { $('models-base').value = p.base || ''; $('models-key').value = p.key || ''; }
@@ -1712,9 +1714,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('models-active').textContent = (cur.upstream || 'unset') + (cur.model ? ' · ' + cur.model : '');
     if (cur.upstream) {
       $('models-base').value = cur.upstream;
-      $('models-provider').value = cur.upstream.includes('10.88.0.1:11434')
+      $('models-provider').value = cur.upstream.includes('10.88.0.78:8003')
+        ? 'sophia'
+        : (cur.upstream.includes('10.88.0.1:11434')
         ? 'ollama-host'
-        : (cur.upstream.includes(':11434') ? 'ollama' : 'custom');
+        : (cur.upstream.includes(':11434') ? 'ollama' : 'custom'));
       await fetchModelsUI(true, cur.model);
     } else {
       $('models-base').value = 'http://127.0.0.1:11434/v1';
