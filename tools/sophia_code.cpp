@@ -868,9 +868,9 @@ void on_winch(int) { g_winch.store(true); }
 // Shadow markers: '_' = shadowed space, '^' = block-over-shadow (recessed).
 static const char* k_logo_left[4] = {
     "               █",
-    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█ ▀▀  ▀▀▄",
-    "▀▀▀▄ █__█ █__█ █  █ ██ █^^█",
-    "▀▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ██ █,,█",
+    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█ ▀  ▀▀▄",
+    "▀▀▀▄ █__█ █__█ █  █ █ █^^█",
+    "▀▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ▀ █,,█",
 };
 static const char* k_logo_right[4] = {
     "             ▄     ",
