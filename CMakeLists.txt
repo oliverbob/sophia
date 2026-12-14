@@ -647,4 +647,10 @@ endif()
 # ── harness proxy: standalone OpenAI-compatible upstream forwarder ─────────
 add_executable(sophia_harness tools/harness.cpp)
 target_link_libraries(sophia_harness PRIVATE httplib::httplib nlohmann_json::nlohmann_json)
+
+# ── sophia code: terminal client (sophiacode) ────────────────────────────────
+add_executable(sophia_code tools/sophia_code.cpp)
+target_link_libraries(sophia_code PRIVATE nlohmann_json::nlohmann_json)
+set_target_properties(sophia_code PROPERTIES OUTPUT_NAME sophia)
+install(TARGETS sophia_code RUNTIME DESTINATION bin)
 install(TARGETS sophia_harness RUNTIME DESTINATION bin)
