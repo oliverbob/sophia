@@ -84,7 +84,8 @@ abstraction) is the path to bigger consumer rigs later. First supported GPU: **4
 ## Roadmap
 
 - **Phase 1 (done):** REPL, headless `-p`, agent mode, slash commands, sessions save.
-- **Phase 2:** `@file` mentions, `--resume` of saved sessions, `/add <dir>`.
+- **Phase 2 (done):** `@file` mentions (files inline, dirs list), `/add <path>` persistent
+  context (recursive, capped), `--resume [FILE]` (latest session when FILE omitted).
 - **Phase 3:** skills — `SKILL.md` loaded from `~/.config/sophia-code/skills` and
   `.sophia/skills`, shared with the web UI.
 - **Phase 4:** `/compact` hooked to server compaction, markdown rendering, shell

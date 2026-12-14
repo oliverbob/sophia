@@ -15,6 +15,7 @@
 #include <fstream>
 #include <functional>
 #include <signal.h>
+#include <sstream>
 #include <string>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -210,11 +211,100 @@ bool agent_stream(const Config& cfg, const std::string& task, const std::string&
     return !cancelled;
 }
 
+constexpr std::size_t k_mention_cap = 64 * 1024;
+constexpr std::size_t k_add_file_cap = 8 * 1024;
+constexpr std::size_t k_add_total_cap = 256 * 1024;
+constexpr std::size_t k_add_entries_cap = 400;
+
+std::string read_capped(const std::string& path, std::size_t cap) {
+    std::ifstream f(path, std::ios::binary);
+    std::string out;
+    char buf[8192];
+    std::size_t n = 0;
+    while (out.size() < cap && (n = f.readsome(buf, sizeof(buf))) > 0) out.append(buf, n);
+    return out;
+}
+
+std::string expand_mentions(const std::string& input) {
+    std::string out = input;
+    std::istringstream is(input);
+    std::string tok;
+    while (is >> tok) {
+        if (tok.size() < 2 || tok[0] != '@') continue;
+        std::string p = tok.substr(1);
+        if (p == "~" || p.rfind("~/", 0) == 0) {
+            const char* h = std::getenv("HOME");
+            if (h) p = std::string(h) + p.substr(1);
+        }
+        std::error_code ec;
+        if (std::filesystem::is_directory(p, ec)) {
+            std::string block = "\n\n<" + p + ">\n```\n";
+            int entries = 0;
+            try {
+                for (const auto& e : std::filesystem::directory_iterator(p, ec)) {
+                    if (++entries > 200) {
+                        block += "...[truncated]\n";
+                        break;
+                    }
+                    block += e.path().filename().string() + (e.is_directory() ? "/" : "") + "\n";
+                }
+            } catch (...) {
+            }
+            out += block + "```\n";
+            continue;
+        }
+        if (!std::filesystem::exists(p, ec)) {
+            fprintf(stderr, "sophia: @mention not found: %s\n", p.c_str());
+            continue;
+        }
+        out += "\n\n<" + p + ">\n```\n" + read_capped(p, k_mention_cap) + "```\n";
+    }
+    return out;
+}
+
+void add_path(const std::string& path, std::string& block, std::size_t& total, int depth) {
+    if (total >= k_add_total_cap || depth > 6) return;
+    std::error_code ec;
+    if (std::filesystem::is_directory(path, ec)) {
+        block += "## " + path + "\n";
+        int entries = 0;
+        try {
+            for (const auto& e : std::filesystem::directory_iterator(path, ec)) {
+                if (++entries > k_add_entries_cap) {
+                    block += "...[truncated]\n";
+                    break;
+                }
+                add_path(e.path().string(), block, total, depth + 1);
+            }
+        } catch (...) {
+        }
+        return;
+    }
+    if (!std::filesystem::exists(path, ec)) return;
+    const std::string content = read_capped(path, k_add_file_cap);
+    block += "<" + path + ">\n```\n" + content + "```\n";
+    total += content.size();
+}
+
+std::string latest_session() {
+    std::string picked;
+    std::filesystem::file_time_type best{};
+    std::error_code ec;
+    for (const auto& e :
+         std::filesystem::directory_iterator(home_dir() + "/.local/share/sophia-code/sessions", ec)) {
+        if (e.path().extension() != ".json") continue;
+        const auto t = e.last_write_time(ec);
+        if (ec || t <= best) continue;
+        best = t;
+        picked = e.path().string();
+    }
+    return picked;
+}
+
 void print_banner(const Config& cfg) {
     printf("sophia code (sophiacode) — %s\n", cfg.url.c_str());
     printf("type /help for commands, /exit to quit\n\n");
 }
-
 void print_help() {
     puts("/help              this text");
     puts("/exit, /quit       leave the REPL");
@@ -226,11 +316,22 @@ void print_help() {
     puts("/save [path]       write session JSON (default: sessions dir)");
 }
 
-int repl(const Config& cfg) {
+int repl(const Config& cfg, const std::string& resume_path) {
     Config c = cfg;
-    std::vector<json> messages;
+    std::vector<json> history;
+    std::vector<std::string> contexts;
     bool agent_mode = false;
     print_banner(c);
+    if (!resume_path.empty()) {
+        std::ifstream f(resume_path);
+        json j;
+        if (f && (f >> j) && j.is_object() && j.contains("messages") && j["messages"].is_array()) {
+            history = j["messages"].get<std::vector<json>>();
+            printf("resumed %zu messages from %s\n", history.size(), resume_path.c_str());
+        } else {
+            printf("could not resume %s\n", resume_path.c_str());
+        }
+    }
     char line_buf[8192];
     while (true) {
         fputs(agent_mode ? "sophia(agent)> " : "sophia> ", stdout);
@@ -245,7 +346,7 @@ int repl(const Config& cfg) {
             const std::string arg = sp == std::string::npos ? "" : trim(cmd.substr(sp + 1));
             if (name == "exit" || name == "quit" || name == "q") break;
             if (name == "help") print_help();
-            else if (name == "clear") { messages.clear(); puts("history cleared"); }
+            else if (name == "clear") { history.clear(); contexts.clear(); puts("history and context cleared"); }
             else if (name == "model") { c.model = arg; save_config(c); printf("model: %s\n", arg.empty() ? "(server default)" : arg.c_str()); }
             else if (name == "models") {
                 const json j = json::parse(fetch_text(c.url + "/v1/models"), nullptr, false);
@@ -274,18 +375,29 @@ int repl(const Config& cfg) {
                     ? dir + "/" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".json"
                     : arg;
                 std::ofstream f(path);
-                if (f) f << json{{"url", c.url}, {"messages", messages}}.dump(2);
+                if (f) f << json{{"url", c.url}, {"messages", history}}.dump(2);
                 if (f) printf("saved %s\n", path.c_str());
                 else printf("could not write %s\n", path.c_str());
+            } else if (name == "add") {
+                std::string block;
+                std::size_t total = 0;
+                add_path(arg, block, total, 0);
+                if (total > 0) {
+                    contexts.push_back(block);
+                    printf("added context from %s (%zu bytes)\n", arg.c_str(), total);
+                } else {
+                    printf("nothing added for %s\n", arg.c_str());
+                }
             } else {
                 printf("unknown command: /%s (try /help)\n", name.c_str());
             }
             continue;
         }
 
+        const std::string expanded = expand_mentions(input);
         if (agent_mode) {
             std::string answer;
-            const bool ok = agent_stream(c, input, std::filesystem::current_path().string(),
+            const bool ok = agent_stream(c, expanded, std::filesystem::current_path().string(),
                 [&](const std::string& event, const json& obj) {
                     if (event == "delta") {
                         const std::string piece = obj.value("content", std::string());
@@ -311,8 +423,18 @@ int repl(const Config& cfg) {
             continue;
         }
 
-        messages.push_back({{"role", "user"}, {"content", input}});
-        json body = {{"messages", messages}, {"stream", true}};
+        history.push_back({{"role", "user"}, {"content", expanded}});
+        json msgs = json::array();
+        if (!contexts.empty()) {
+            std::string sys;
+            for (const std::string& b : contexts) {
+                if (!sys.empty()) sys += "\n\n";
+                sys += b;
+            }
+            msgs.push_back({{"role", "system"}, {"content", sys}});
+        }
+        for (const json& m : history) msgs.push_back(m);
+        json body = {{"messages", msgs}, {"stream", true}};
         if (!c.model.empty()) body["model"] = c.model;
         std::string answer;
         const bool ok = chat_stream(c, body, [&](const std::string&, const json& obj) {
@@ -327,12 +449,13 @@ int repl(const Config& cfg) {
         });
         if (!ok) puts("\n  (interrupted)");
         else puts("");
-        if (!answer.empty()) messages.push_back({{"role", "assistant"}, {"content", answer}});
+        if (!answer.empty()) history.push_back({{"role", "assistant"}, {"content", answer}});
     }
     return 0;
 }
 
-int headless(const Config& cfg, const std::string& prompt) {
+int headless(const Config& cfg, const std::string& prompt_in) {
+    const std::string prompt = expand_mentions(prompt_in);
     json body = {{"messages", {json{{"role", "user"}, {"content", prompt}}}}, {"stream", true}};
     if (!cfg.model.empty()) body["model"] = cfg.model;
     std::string answer;
@@ -353,14 +476,18 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_sigint);
     Config cfg = load_config();
     std::string prompt;
+    std::string resume;
     bool headless_mode = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "-p" || a == "--print") headless_mode = true;
         else if (a == "--url" && i + 1 < argc) cfg.url = argv[++i];
         else if (a == "--model" && i + 1 < argc) cfg.model = argv[++i];
+        else if (a == "--resume") {
+            resume = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : latest_session();
+        }
         else if (a == "-h" || a == "--help") {
-            puts("usage: sophia [-p PROMPT] [--url URL] [--model NAME]\n"
+            puts("usage: sophia [-p PROMPT] [--url URL] [--model NAME] [--resume [FILE]]\n"
                  "       sophia            interactive REPL (sophia code / sophiacode)");
             return 0;
         } else if (!a.empty() && a[0] == '-') {
@@ -377,5 +504,5 @@ int main(int argc, char** argv) {
         }
         return headless(cfg, prompt);
     }
-    return repl(cfg);
+    return repl(cfg, resume);
 }
