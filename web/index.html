@@ -1676,8 +1676,21 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     sel.add(new Option('OpenAI-compatible', 'custom'));
     for (const p of providersCache) sel.add(new Option(p.name, 'saved:' + p.name));
   }
+  function setBasePlaceholder(v) {
+    $('models-base').placeholder =
+        v === 'sophia' ? 'http://127.0.0.1:8003/v1'
+      : v === 'ollama-host' ? 'http://10.88.0.1:11434/v1'
+      : v === 'ollama' ? 'http://127.0.0.1:11434/v1'
+      : 'http://host:port/v1';
+  }
+  const effectiveBase = () => {
+    const b = $('models-base').value.trim();
+    if (b) return b;
+    return $('models-provider').value === 'sophia' ? 'http://127.0.0.1:8003/v1' : b;
+  };
   function onProviderChange() {
     const v = $('models-provider').value;
+    setBasePlaceholder(v);
     if (v === 'ollama') $('models-base').value = 'http://127.0.0.1:11434/v1';
     else if (v === 'ollama-host') $('models-base').value = 'http://10.88.0.1:11434/v1';
     else if (v === 'sophia') {
@@ -1692,7 +1705,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     fetchModelsUI(true);
   }
   async function fetchModelsUI(quiet, preselect) {
-    const base = $('models-base').value.trim();
+    const base = effectiveBase();
     const sel = $('models-list');
     const cur = sel.value || preselect || '';
     sel.innerHTML = '';
@@ -1723,14 +1736,16 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         : (cur.upstream.includes('10.88.0.1:11434')
         ? 'ollama-host'
         : (cur.upstream.includes(':11434') ? 'ollama' : 'custom'));
+      setBasePlaceholder($('models-provider').value);
       await fetchModelsUI(true, cur.model);
     } else {
       $('models-base').value = 'http://127.0.0.1:11434/v1';
+      setBasePlaceholder('ollama');
       await fetchModelsUI(true);
     }
   }
   async function applyModel() {
-    const base = $('models-base').value.trim();
+    const base = effectiveBase();
     const model = $('models-list').value;
     if (!base || !model) { $('models-status').textContent = 'base url and model required'; return; }
     try {
@@ -1744,7 +1759,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     } catch (_) { $('models-status').textContent = 'apply failed'; }
   }
   function saveProvider() {
-    const base = $('models-base').value.trim();
+    const base = effectiveBase();
     if (!base) { $('models-status').textContent = 'base url required'; return; }
     const name = base.replace(/^https?:\/\//, '').split('/')[0];
     const list = readProviders().filter((p) => p.name !== name);
@@ -1755,7 +1770,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     $('models-status').textContent = 'saved provider ' + name;
   }
   async function testUpstream() {
-    const base = $('models-base').value.trim();
+    const base = effectiveBase();
     if (!base) { $('models-status').textContent = 'base url required'; return; }
     $('models-status').textContent = 'testing…';
     try {
