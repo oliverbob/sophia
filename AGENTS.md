@@ -20,6 +20,15 @@ Keep the six-layer dependency DAG strictly acyclic:
 - Put each LLM family in `src/models/<family>/` with family-only kernels in `src/models/<family>/kernels/`.
 - Declare explicit CMake targets in [CMakeLists.txt](CMakeLists.txt) with zero `GLOB` or `GLOB_RECURSE` on `src/nn/` or `src/models/`.
 
+## No-Godcode Rule (`tools/harness.cpp` & `tools/sophia_code.cpp`)
+
+The Sophia CLI tools — `sophia_harness` (`tools/harness.cpp`) and `sophia` (`tools/sophia_code.cpp`, separately licensed under [LICENSE-SOPHIA](LICENSE-SOPHIA)) — must not accrete god-code:
+
+- **No god functions.** One function, one job. If a body parses, renders, streams, and dispatches together, split it; treat ~120 lines or a newly-appearing second responsibility as the cue to extract a helper.
+- **No god state.** No sprawling file-scope mutable globals read and written ad hoc by many paths; pass state explicitly or keep it behind a single owner.
+- **No god file.** Keep transport (curl/SSE), agent/tool dispatch, TUI rendering, and input handling as separable concerns. When one outgrows the file, lift it into its own translation unit rather than appending to the monolith.
+- **Refactor, don't append.** Prefer extracting a helper or splitting a section over adding another branch to an existing mega-function.
+
 ## Performance Engineering and Verification Tools
 
 Every PR touching `src/` or `include/` must pass CPU tests, verify runtime `[seppia:perf]` telemetry on GPU, and pass static perf-lint.
