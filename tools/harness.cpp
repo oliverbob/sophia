@@ -86,9 +86,7 @@ bool usable_base(const std::string& base) {
 std::string read_all(FILE* f);
 void note_usage(const json& reply);
 
-bool upstream_chat_once(const json& body, json& out) {
-    const UpstreamConfig cfg = get_cfg();
-    if (cfg.base.empty()) return false;
+bool chat_once_with(const std::string& base, const std::string& key, const json& body, json& out) {
     char tpl[] = "/tmp/sophia-harness-XXXXXX";
     const int tfd = mkstemp(tpl);
     if (tfd < 0) return false;
@@ -100,8 +98,8 @@ bool upstream_chat_once(const json& body, json& out) {
     }
     close(tfd);
     std::string cmd = "curl -sS -m 300";
-    if (!cfg.key.empty()) cmd += " -H 'Authorization: Bearer " + cfg.key + "'";
-    cmd += " --data-binary @" + std::string(tpl) + " '" + cfg.base + "/chat/completions'";
+    if (!key.empty()) cmd += " -H 'Authorization: Bearer " + key + "'";
+    cmd += " --data-binary @" + std::string(tpl) + " '" + base + "/chat/completions'";
     FILE* pipe = popen(cmd.c_str(), "r");
     if (!pipe) {
         unlink(tpl);
@@ -119,6 +117,12 @@ bool upstream_chat_once(const json& body, json& out) {
     if (!out.is_object()) return false;
     note_usage(out);
     return true;
+}
+
+bool upstream_chat_once(const json& body, json& out) {
+    const UpstreamConfig cfg = get_cfg();
+    if (cfg.base.empty()) return false;
+    return chat_once_with(cfg.base, cfg.key, body, out);
 }
 
 struct ActiveGuard {
@@ -628,6 +632,49 @@ int main(int argc, char** argv) {
                               {"max_tokens", kv_max_tokens()}}},
                       {"queue", {{"running", g_active.load()}, {"waiting", 0}}}};
         res.set_content(stats.dump(), "application/json");
+    });
+
+    svr.Post("/v1/upstream/test", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try {
+            body = json::parse(req.body.empty() ? std::string("{}") : req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        const std::string base = body.value("base", std::string());
+        if (!usable_base(base)) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad base url\"}", "application/json");
+            return;
+        }
+        const std::string key = body.value("key", std::string());
+        std::string model = body.value("model", std::string());
+        if (model.empty()) model = get_cfg().model;
+        json probe = {{"messages", json::array({json{{"role", "user"}, {"content", "ping"}}})},
+                      {"stream", false},
+                      {"max_tokens", 1}};
+        if (!model.empty()) probe["model"] = model;
+        const auto t0 = std::chrono::steady_clock::now();
+        json reply;
+        const bool ok = chat_once_with(base, key, probe, reply);
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        json out = {{"ok", ok}, {"latency_ms", ms}};
+        if (!ok) {
+            std::string err;
+            if (reply.contains("error")) {
+                const json& e = reply["error"];
+                err = e.is_object() ? e.value("message", std::string()) : e.get<std::string>();
+            } else if (reply.empty()) {
+                err = "no response from upstream";
+            }
+            out["error"] = err;
+        } else if (reply.contains("usage")) {
+            out["usage"] = reply["usage"];
+        }
+        res.set_content(out.dump(), "application/json");
     });
 
     svr.Get("/v1/upstream", [&](const httplib::Request&, httplib::Response& res) {
