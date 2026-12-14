@@ -711,18 +711,16 @@ std::vector<std::string> pixel_rows(const std::string& word) {
     return rows;
 }
 
-// checkerboard two-tone so pixels read like the opencode dither
-std::string dither_row(const std::string& row, int r) {
+// solid bold pixels (2 cells wide per pixel) — opencode-style, no dither noise
+std::string logo_line(const std::string& row) {
     std::string out;
-    for (std::size_t x = 0; x < row.size(); ++x) {
-        if (row[x] != ' ') {
-            out += ((x + (std::size_t)r) % 2) ? C::pix_dark : C::pix_light;
-            out += "█";
+    for (const char c : row) {
+        if (c != ' ') {
+            out += std::string(C::pix_light) + "██" + C::reset;
         } else {
-            out += ' ';
+            out += "  ";
         }
     }
-    out += C::reset;
     return out;
 }
 
@@ -976,12 +974,12 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const size_t li = start + (size_t)i;
                 if (li < lines.size()) o += lines[li];
                 else if (st.log.empty()) {
-                    static const std::vector<std::string> pix = pixel_rows("sophiacode");
+                    static const std::vector<std::string> pix = pixel_rows("sophia");
                     const int lstart = 2 + (body_h - 7) / 2;
                     if (r >= lstart && r < lstart + 6) {
                         const std::string plain = pix[r - lstart];
-                        const int pad = (W - (int)plain.size()) / 2;
-                        o += std::string(pad > 0 ? pad : 0, ' ') + dither_row(plain, r - lstart);
+                        const int pad = (W - (int)plain.size() * 2) / 2;
+                        o += std::string(pad > 0 ? pad : 0, ' ') + logo_line(plain);
                     } else if (r == lstart + 6) {
                         const std::string tag = "terminal agent for the seppia engine";
                         const int pad = (W - (int)tag.size()) / 2;
