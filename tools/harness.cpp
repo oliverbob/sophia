@@ -12,13 +12,18 @@
 
 #include <atomic>
 #include <atomic>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <ifaddrs.h>
 #include <mutex>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -41,6 +46,19 @@ struct UpstreamConfig {
 std::mutex g_cfg_mtx;
 UpstreamConfig g_cfg;
 int g_port = 0;
+std::vector<std::string> g_own_ips{"127.0.0.1", "0.0.0.0", "localhost"};
+
+void collect_own_ips() {
+    ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return;
+    for (ifaddrs* it = ifa; it != nullptr; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+        char buf[INET_ADDRSTRLEN] = {0};
+        if (inet_ntop(AF_INET, &reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr, buf, sizeof(buf)) == nullptr) continue;
+        g_own_ips.push_back(buf);
+    }
+    freeifaddrs(ifa);
+}
 
 UpstreamConfig get_cfg() {
     std::lock_guard<std::mutex> lk(g_cfg_mtx);
@@ -597,6 +615,7 @@ int main(int argc, char** argv) {
     }
 
     g_port = port;
+    collect_own_ips();
     const std::string ui_html = load_web_ui();
     {
         std::string base;
@@ -702,6 +721,7 @@ int main(int argc, char** argv) {
             return;
         }
         int up_port = -1;
+        std::string up_host;
         {
             const std::size_t s = base.find("://");
             if (s != std::string::npos) {
@@ -710,11 +730,15 @@ int main(int argc, char** argv) {
                 const std::string hostport =
                     base.substr(h0, h1 == std::string::npos ? std::string::npos : h1 - h0);
                 const std::size_t c = hostport.rfind(':');
+                up_host = c == std::string::npos ? hostport : hostport.substr(0, c);
                 if (c != std::string::npos) up_port = std::atoi(hostport.c_str() + c + 1);
                 else up_port = base.compare(0, 5, "https") == 0 ? 443 : 80;
             }
         }
-        if (up_port == g_port) {
+        const bool self_reference =
+            up_port == g_port &&
+            std::find(g_own_ips.begin(), g_own_ips.end(), up_host) != g_own_ips.end();
+        if (self_reference) {
             res.status = 400;
             res.set_content(
                 "{\"error\":\"refusing to use this server as its own upstream (infinite recursion)\"}",
