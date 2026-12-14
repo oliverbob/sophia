@@ -303,6 +303,103 @@ std::string latest_session() {
     return picked;
 }
 
+bool g_color = false;
+
+std::string md_dim(const std::string& s) { return g_color ? "\033[2m" + s + "\033[0m" : s; }
+std::string md_bold(const std::string& s) { return g_color ? "\033[1m" + s + "\033[0m" : s; }
+std::string md_ital(const std::string& s) { return g_color ? "\033[3m" + s + "\033[0m" : s; }
+
+std::string md_inline(const std::string& s) {
+    std::string out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        const char c = s[i];
+        if (c == '`') {
+            const std::size_t j = s.find('`', i + 1);
+            if (j != std::string::npos) {
+                out += md_dim(s.substr(i + 1, j - i - 1));
+                i = j + 1;
+                continue;
+            }
+        } else if (c == '*' && i + 1 < s.size() && s[i + 1] == '*') {
+            const std::size_t j = s.find("**", i + 2);
+            if (j != std::string::npos) {
+                out += md_bold(s.substr(i + 2, j - i - 2));
+                i = j + 2;
+                continue;
+            }
+        } else if (c == '*') {
+            const std::size_t j = s.find('*', i + 1);
+            if (j != std::string::npos) {
+                out += md_ital(s.substr(i + 1, j - i - 1));
+                i = j + 1;
+                continue;
+            }
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+struct MdStream {
+    bool fence = false;
+    std::string buf;
+    void feed(const std::string& piece, std::string& out) {
+        for (const char c : piece) {
+            if (c == '\n') flush(out);
+            else buf += c;
+        }
+    }
+    void flush(std::string& out) {
+        if (buf.empty()) return;
+        if (buf.rfind("```", 0) == 0) {
+            fence = !fence;
+            out += md_dim(buf) + "\n";
+        } else if (fence) {
+            out += md_dim(buf) + "\n";
+        } else if (buf[0] == '#') {
+            std::size_t h = 0;
+            while (h < buf.size() && buf[h] == '#' && h < 6) ++h;
+            while (h < buf.size() && buf[h] == ' ') ++h;
+            out += md_bold(buf.substr(h)) + "\n";
+        } else if (buf.rfind("> ", 0) == 0) {
+            out += md_dim(buf) + "\n";
+        } else {
+            out += md_inline(buf) + "\n";
+        }
+        buf.clear();
+    }
+    void finish(std::string& out) {
+        if (!buf.empty()) {
+            out += md_inline(buf) + "\n";
+            buf.clear();
+        }
+    }
+};
+
+bool chat_oneshot(const Config& cfg, const json& body, std::string& answer) {
+    Proc p = spawn_curl(cfg.url + "/v1/chat/completions", body.dump(), false);
+    if (!p.fp) return false;
+    std::string raw;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p.fp)) > 0) raw.append(buf, n);
+    fclose(p.fp);
+    p.fp = nullptr;
+    reap(p);
+    json j;
+    try {
+        j = json::parse(raw);
+    } catch (...) {
+        return false;
+    }
+    const json choices = j.value("choices", json::array());
+    if (!choices.is_array() || choices.empty()) return false;
+    answer = choices[0].value("message", json::object()).value("content", std::string());
+    return !answer.empty();
+}
+
 void print_banner(const Config& cfg) {
     printf("sophia code (sophiacode) — %s\n", cfg.url.c_str());
     printf("type /help for commands, /exit to quit\n\n");
@@ -315,6 +412,7 @@ void print_help() {
     puts("/models            list models from the server");
     puts("/status            server stats (model, ctx, queue)");
     puts("/agent [on|off]    tool-using agent mode (server-side loop)");
+    puts("/compact           summarize history into a recap message");
     puts("/skills            list skills loaded from skill dirs");
     puts("/save [path]       write session JSON (default: sessions dir)");
 }
@@ -400,6 +498,30 @@ int repl(const Config& cfg, const std::string& resume_path) {
                     for (const auto& s : found)
                         printf("  %-28s %s\n", s.name.c_str(), s.description.c_str());
                 }
+            } else if (name == "compact") {
+                if (history.empty()) {
+                    puts("nothing to compact");
+                } else {
+                    std::string transcript;
+                    for (const json& m : history) {
+                        transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
+                    }
+                    const json cbody = {{"messages",
+                                         {json{{"role", "user"},
+                                               {"content",
+                                                "Summarize this conversation for continuation. "
+                                                "Keep goals, decisions, file paths, and open questions. "
+                                                "Conversation:\n" + transcript}}}},
+                                        {"stream", false}};
+                    std::string recap;
+                    const std::size_t before = history.size();
+                    if (chat_oneshot(c, cbody, recap) && !recap.empty()) {
+                        history = {json{{"role", "system"}, {"content", "[compact recap]\n" + recap}}};
+                        printf("compacted %zu messages into a recap\n", before);
+                    } else {
+                        puts("compaction failed");
+                    }
+                }
             } else {
                 printf("unknown command: /%s (try /help)\n", name.c_str());
             }
@@ -409,13 +531,19 @@ int repl(const Config& cfg, const std::string& resume_path) {
         const std::string expanded = expand_mentions(input);
         if (agent_mode) {
             std::string answer;
+            MdStream md;
+            std::string rendered;
             const bool ok = agent_stream(c, expanded, std::filesystem::current_path().string(),
                 [&](const std::string& event, const json& obj) {
                     if (event == "delta") {
                         const std::string piece = obj.value("content", std::string());
                         answer += piece;
-                        fputs(piece.c_str(), stdout);
-                        fflush(stdout);
+                        md.feed(piece, rendered);
+                        if (!rendered.empty()) {
+                            fputs(rendered.c_str(), stdout);
+                            rendered.clear();
+                            fflush(stdout);
+                        }
                     } else if (event == "tool_call") {
                         printf("\n  \033[2m• %s %s\033[0m\n",
                                obj.value("name", "?").c_str(),
@@ -430,6 +558,11 @@ int repl(const Config& cfg, const std::string& resume_path) {
                         printf("\n  error: %s\n", obj.value("message", "?").c_str());
                     }
                 });
+            md.finish(rendered);
+            if (!rendered.empty()) {
+                fputs(rendered.c_str(), stdout);
+                rendered.clear();
+            }
             if (!ok) puts("\n  (interrupted)");
             else if (!answer.empty()) puts("");
             continue;
@@ -449,16 +582,27 @@ int repl(const Config& cfg, const std::string& resume_path) {
         json body = {{"messages", msgs}, {"stream", true}};
         if (!c.model.empty()) body["model"] = c.model;
         std::string answer;
+        MdStream md;
+        std::string rendered;
         const bool ok = chat_stream(c, body, [&](const std::string&, const json& obj) {
             const json choices = obj.value("choices", json::array());
             if (!choices.is_array() || choices.empty()) return;
             const std::string piece = choices[0].value("delta", json::object()).value("content", std::string());
             if (!piece.empty()) {
                 answer += piece;
-                fputs(piece.c_str(), stdout);
-                fflush(stdout);
+                md.feed(piece, rendered);
+                if (!rendered.empty()) {
+                    fputs(rendered.c_str(), stdout);
+                    rendered.clear();
+                    fflush(stdout);
+                }
             }
         });
+        md.finish(rendered);
+        if (!rendered.empty()) {
+            fputs(rendered.c_str(), stdout);
+            rendered.clear();
+        }
         if (!ok) puts("\n  (interrupted)");
         else puts("");
         if (!answer.empty()) history.push_back({{"role", "assistant"}, {"content", answer}});
@@ -477,8 +621,13 @@ int headless(const Config& cfg, const std::string& prompt_in) {
         const std::string piece = choices[0].value("delta", json::object()).value("content", std::string());
         answer += piece;
     });
-    fputs(answer.c_str(), stdout);
-    if (!answer.empty() && answer.back() != '\n') fputc('\n', stdout);
+    MdStream md;
+    std::string rendered;
+    md.feed(answer, rendered);
+    md.finish(rendered);
+    if (rendered.empty()) rendered = answer;
+    fputs(rendered.c_str(), stdout);
+    if (!rendered.empty() && rendered.back() != '\n') fputc('\n', stdout);
     return ok ? 0 : 2;
 }
 
@@ -486,6 +635,7 @@ int headless(const Config& cfg, const std::string& prompt_in) {
 
 int main(int argc, char** argv) {
     std::signal(SIGINT, on_sigint);
+    g_color = isatty(STDOUT_FILENO) != 0;
     Config cfg = load_config();
     std::string prompt;
     std::string resume;
@@ -495,6 +645,31 @@ int main(int argc, char** argv) {
         if (a == "-p" || a == "--print") headless_mode = true;
         else if (a == "--url" && i + 1 < argc) cfg.url = argv[++i];
         else if (a == "--model" && i + 1 < argc) cfg.model = argv[++i];
+        else if (a == "--print-completions") {
+            const std::string shell =
+                (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : "bash";
+            if (shell == "zsh") {
+                puts(R"ZSH(#compdef sophia
+_arguments \
+  '(-p --print)'{-p,--print}'[print mode]:prompt:' \
+  '--url[server url]:url:' \
+  '--model[model]:model:' \
+  '--resume[resume session]:file:_files' \
+  '(-h --help)'{-h,--help}'[show help]'
+return 0)ZSH");
+            } else {
+                puts(R"BASH(# sophia code (sophiacode) bash completions
+_sophia_complete() {
+    local cur=""
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    COMPREPLY=( $(compgen -W "--print --print --url --model --resume --print-completions -h --help" -- "$cur") )
+    return 0
+}
+complete -F _sophia_complete sophia)BASH");
+            }
+            return 0;
+        }
         else if (a == "--resume") {
             resume = (i + 1 < argc && argv[i + 1][0] != '-') ? argv[++i] : latest_session();
         }

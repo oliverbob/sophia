@@ -56,7 +56,7 @@ sophia> /status
 ```
 
 Slash commands: `/help`, `/exit`, `/quit`, `/clear`, `/model <name>`, `/models`,
-`/status`, `/agent [on|off]`, `/save [path]`.
+`/status`, `/agent [on|off]`, `/add <path>`, `/skills`, `/compact`, `/save [path]`.
 
 Configuration lives in `~/.config/sophia-code/config.json`:
 
@@ -88,8 +88,9 @@ abstraction) is the path to bigger consumer rigs later. First supported GPU: **4
   context (recursive, capped), `--resume [FILE]` (latest session when FILE omitted).
 - **Phase 3 (done):** skills — `SKILL.md` loading server-side and in the harness agent;
   `/skills` lists them in the client.
-- **Phase 4:** `/compact` hooked to server compaction, markdown rendering, shell
-  completions, man page.
+- **Phase 4 (done):** `/compact` (model-summarized recap), markdown rendering in the
+  terminal (fences, headings, inline code/bold/italic; color only on a TTY), shell
+  completions (`sophia --print-completions [bash|zsh]`), man page (`docs/sophia.1`).
 
 ## Skills
 
