@@ -228,7 +228,7 @@ int main(int argc, char** argv) {
     });
 
     svr.Get("/v1/stats", [&](const httplib::Request&, httplib::Response& res) {
-        json stats = {{"model", "harness"},
+        json stats = {{"model", default_model.empty() ? std::string("harness") : default_model},
                       {"has_vision", false},
                       {"queue", {{"running", g_active.load()}, {"waiting", 0}}}};
         res.set_content(stats.dump(), "application/json");

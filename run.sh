@@ -167,7 +167,10 @@ if [ ! -f "$MODEL" ]; then
     if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
   done
   [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no sophia_harness binary" >&2; exit 1; }
-  exec "$HB" --host "$HOST" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}" --port "${PORT:-8003}"
+  HB_ARGS=(--host "$HOST" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}"
+           --port "${PORT:-8003}")
+  [ -n "${HARNESS_MODEL:-}" ] && HB_ARGS+=(--model "$HARNESS_MODEL")
+  exec "$HB" "${HB_ARGS[@]}"
 fi
 if [ ! -f "$(dirname "$MODEL")/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" ]; then
   echo "run.sh: ERROR: shard 2 (PLE table) must sit next to shard 1 in $(dirname "$MODEL")" >&2
