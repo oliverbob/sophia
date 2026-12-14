@@ -7,6 +7,7 @@
 
 #include "seppia/skills.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <array>
@@ -917,14 +918,19 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            const std::string l0 = logo_row(0);
-            const int lwidth = (int)cells(l0, l0.size());
-            const int ltop = (H - 5) / 3;
-            for (int i = 0; i < 5; ++i) {
+            static const char* art[3] = {
+                "█▀▀▀ █▀▀█ █▀▀█ █  █ ▀ █▀█ █▀▀ █▀▀█ █▀▄ █▀▀",
+                " ▀▀▀█ █  █ █  █ █▀▀█ █ █▄▄█ █   █  █ █  █ █▀▀",
+                " ▀▀▀ ▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ▀ ▀  ▀ ▀▀▀ ▀▀▀  ▀▀▀  ▀▀▀",
+            };
+            int lwidth = 0;
+            for (int i = 0; i < 3; ++i)
+                lwidth = std::max(lwidth, (int)cells(art[i], std::strlen(art[i])));
+            for (int i = 0; i < 3; ++i) {
                 const int pad = (W - lwidth) / 2;
                 o += "\033[" + std::to_string((H - 5) / 3 + i) + ";1H" +
-                     std::string(pad > 0 ? pad : 0, ' ') + std::string(C::pix_light) +
-                     logo_row(i) + C::reset;
+                     std::string((W - lwidth) / 2 > 0 ? (size_t)((W - lwidth) / 2) : 0, ' ') +
+                     std::string(C::pix_light) + art[i] + C::reset;
             }
             const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
