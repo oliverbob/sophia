@@ -680,6 +680,8 @@ constexpr const char* green = "\033[38;2;127;216;143m";   // #7fd88f success
 constexpr const char* blue = "\033[38;2;92;156;245m";     // link/info
 constexpr const char* panel = "\033[48;2;37;37;37m";      // #252525 secondary bg
 constexpr const char* darker = "\033[48;2;18;18;18m";     // #121212 darker bg
+constexpr const char* shadow = "\033[48;2;58;58;56m";     // logo shadow tint (bg)
+constexpr const char* shadow_fg = "\033[38;2;58;58;56m";  // logo shadow tint (fg)
 constexpr const char* pix_light = "\033[38;2;224;224;224m";
 constexpr const char* pix_dark = "\033[38;2;106;106;106m";
 constexpr const char* reset = "\033[0m";
@@ -860,6 +862,47 @@ bool read_key(Key& k) {
 std::atomic<bool> g_winch{false};
 void on_winch(int) { g_winch.store(true); }
 
+// ─── opencode-style wordmark ───────────────────────────────────────────────
+// Left word "sophia" (muted) + right word "code" (opencode's glyphs, bold).
+// Row 0 = ascender row (only the 'd' in "code" is marked); rows 1-3 = bodies.
+// Shadow markers: '_' = shadowed space, '^' = block-over-shadow (recessed).
+static const char* k_logo_left[4] = {
+    "",
+    "█▀▀▀ █▀▀█ █▀▀█ █  ▄  ▀    ▀▀▄",
+    "▀▀▀▄ █__█ █__█ █▀▀█  █   █^^█",
+    "▀▀▀▀ ▀▀▀▀ █▀▀▀ █  █  █   █,,█",
+};
+static const char* k_logo_right[4] = {
+    "             ▄     ",
+    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█",
+    "█___ █__█ █__█ █^^^",
+    "▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀",
+};
+
+static void emit_logo_row(std::string& out, const std::string& row,
+                           const std::string& fg) {
+    std::size_t i = 0;
+    while (i < row.size()) {
+        const unsigned char b = static_cast<unsigned char>(row[i]);
+        if (b == '_') {                       // shadowed space
+            out += C::shadow; out += ' '; out += C::reset; ++i;
+        } else if (b == '^') {                // block over shadow
+            out += fg; out += C::shadow; out += "▀"; out += C::reset; ++i;
+        } else if (b == '~') {                // shadow-fg block
+            out += C::shadow_fg; out += "▀"; out += C::reset; ++i;
+        } else if (b == ',') {                // shadow-fg lower block
+            out += C::shadow_fg; out += "▄"; out += C::reset; ++i;
+        } else {
+            const int len = b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1;
+            out += fg; out.append(row, i, len); out += C::reset; i += len;
+        }
+    }
+}
+static std::string seppia_repeat(const std::string& unit, int n) {
+    std::string r; r.reserve((size_t)(n > 0 ? n : 0) * unit.size());
+    for (int k = 0; k < n; ++k) r += unit; return r;
+}
+
 int run(const Config& cfg, const std::string& resume_path) {
     std::signal(SIGWINCH, on_winch);
     g_color = true;
@@ -918,31 +961,26 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            static const char* low[6][5] = {
-                {".###.", "#....", ".##..", "...#.", "###.."},
-                {".###.", "#...#", "#...#", "#...#", ".###."},
-                {"####.", "#...#", "####.", "#....", "#...."},
-                {"#...#", "#...#", "###..", "#..#.", "#...#"},
-                {".#...", ".....", "..#..", ".#...", ".#..."},
-                {".###.", "....#", ".###.", "#..#.", ".###."},
-            };
-            auto rowl = [&](int r) {
-                std::string x;
-                for (int g = 0; g < 6; ++g) {
-                    for (const char c : std::string(low[g][r])) x += (c == '#') ? "█" : " ";
-                    x += " ";
+            const bool full_logo = W >= 51;
+            const int logo_w = full_logo ? 49 : 29;
+            const int lpad = (W - logo_w) / 2;
+            const int ltop = (H - 8) / 3;
+            const std::string fg_l = C::dim;
+            const std::string fg_r = std::string("\033[1m") + C::text;
+            for (int r = 0; r < 4; ++r) {
+                if (!full_logo && r == 0) continue;
+                std::string line;
+                const std::string lrow = k_logo_left[r];
+                emit_logo_row(line, lrow, fg_l);
+                if (full_logo) {
+                    int lc = cells(lrow, lrow.size());
+                    for (; lc < 29; ++lc) line += " ";
+                    line += " ";
+                    emit_logo_row(line, k_logo_right[r], fg_r);
                 }
-                return x;
-            };
-            const std::string l0 = rowl(0);
-            const int lwidth = (int)cells(l0, l0.size()) - 1;
-            for (int i = 0; i < 5; ++i) {
-                const int pad = (W - lwidth) / 2;
-                o += "\033[" + std::to_string((H - 8) / 3 + i) + ";1H" +
-                     std::string((W - lwidth) / 2 > 0 ? (size_t)((W - lwidth) / 2) : 0, ' ') +
-                     std::string(C::pix_light) + rowl(i) + C::reset;
-            }
-            const int cw = std::min(W - 8, 72);
+                o += "\033[" + std::to_string(ltop + r) + ";1H" +
+                     std::string(lpad > 0 ? (size_t)lpad : 0, ' ') + line;
+            }            const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
             const int ctop = (H - 8) / 3 + 7;
             const std::string ph = "Ask anything…  \"What is the tech stack of this project?\"";
@@ -960,7 +998,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                  C::reset;
             // rail terminus + fade row into the background (opencode-style)
             o += "\033[" + std::to_string(ctop + 2) + ";1H" + std::string(cl, ' ') + C::red + "╹" +
-                 std::string(C::dim) + std::string((size_t)(cw - 1 > 0 ? cw - 1 : 0), '▀') + C::reset;
+                 std::string(C::dim) + seppia_repeat("▀", cw - 1 > 0 ? cw - 1 : 0) + C::reset;
             const std::string left = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
             const std::string right = "shift+tab agents   ctrl+p commands";
             o += "\033[" + std::to_string(H) + ";1H" + left;
