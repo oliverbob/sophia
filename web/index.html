@@ -379,6 +379,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
       </div>
 
       <div class="row" style="gap:6px;flex:none">
+        <button id="models-btn" type="button" aria-haspopup="dialog" class="btn">
+          <span data-ico="model"></span><span class="sm-in">Models</span>
+        </button>
         <button id="connect-btn" type="button" aria-haspopup="dialog" class="btn">
           <span data-ico="code"></span><span class="sm-in">Connect</span>
         </button>
@@ -497,6 +500,36 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   </div>
 </div>
 
+<div id="models-modal" class="modal-bg hidden" role="dialog" aria-modal="true" aria-labelledby="models-title">
+  <div class="card modal" style="width:min(560px,92vw)">
+    <div class="row between" style="border-bottom-width:1px;padding-bottom:10px">
+      <span id="models-title" class="sf-label">Models</span>
+      <button id="models-close" type="button" aria-label="Close models dialog" class="btn btn-ghost" data-ico="close"></button>
+    </div>
+    <div class="col" style="gap:10px;margin-top:12px">
+      <div class="row" style="gap:6px">
+        <select id="models-provider" class="field grow" style="font-size:12px"></select>
+        <button id="models-save-provider" type="button" class="btn btn-ghost" title="Save current base url + key as a provider">Save</button>
+      </div>
+      <div class="kv-row"><span class="sf-label kv-k">base url</span>
+        <input id="models-base" class="field grow" style="font-size:12px" placeholder="http://127.0.0.1:11434/v1" spellcheck="false">
+      </div>
+      <div class="kv-row"><span class="sf-label kv-k">api key</span>
+        <input id="models-key" type="password" class="field grow" style="font-size:12px" placeholder="optional" spellcheck="false">
+      </div>
+      <div class="row" style="gap:6px">
+        <select id="models-list" class="field grow" style="font-size:12px"></select>
+        <button id="models-fetch" type="button" class="btn">Fetch</button>
+      </div>
+      <div class="row" style="gap:8px;align-items:center">
+        <button id="models-apply" type="button" class="btn btn-accent">Apply</button>
+        <span id="models-status" class="mono faint" style="font-size:11px"></span>
+      </div>
+      <p class="modal-note" style="margin:0">active: <code id="models-active" class="mono-num">—</code></p>
+    </div>
+  </div>
+</div>
+
 <script>
 (() => {
   const K_SESS = 'sophia.sessions.v1', K_CFG = 'sophia.settings.v1', K_THEME = 'sophia.theme';
@@ -556,6 +589,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const RAMP = ['░', '▒', '▓', '█'];
   const KW = new Set('const let var function return if else for while do switch case break continue class struct enum namespace template typename using typedef auto static inline constexpr consteval noexcept override final virtual public private protected new delete try catch throw import export from default async await yield def lambda pass with as in not and or is True False None true false null nullptr undefined fn pub mut impl trait match loop mod crate ref move where type interface package go defer chan select range map func int float double void bool char size_t int32_t int64_t uint32_t uint64_t uint8_t float16 __global__ __device__ __shared__ __host__ cudaError_t cudaStream_t SELECT FROM WHERE JOIN ORDER GROUP BY LIMIT INSERT UPDATE'.split(' '));
   const ICONS = {
+    model: '<circle cx="12" cy="12" r="3"/><circle cx="5" cy="5" r="2"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="19" r="2"/><circle cx="19" cy="19" r="2"/><path d="m6.5 6.5 3 3m11-3-3 3m-11 8 3-3m11 3-3-3"/>',
     copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
     edit: '<path d="M12 20h9M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/>',
@@ -1625,6 +1659,92 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   const setConnect = (open) => { $('connect-modal').classList.toggle('hidden', !open); if (open) { setParams(false); renderConnect(); } };
 
+  const K_PROVIDERS = 'sophia.providers.v1';
+  const readProviders = () => {
+    try { return JSON.parse(localStorage.getItem(K_PROVIDERS) || '[]'); } catch (_) { return []; }
+  };
+  const writeProviders = (list) => { try { localStorage.setItem(K_PROVIDERS, JSON.stringify(list)); } catch (_) {} };
+  let providersCache = readProviders();
+  function fillProviderSelect() {
+    providersCache = readProviders();
+    const sel = $('models-provider');
+    sel.innerHTML = '';
+    sel.add(new Option('Ollama (local)', 'ollama'));
+    sel.add(new Option('OpenAI-compatible', 'custom'));
+    for (const p of providersCache) sel.add(new Option(p.name, 'saved:' + p.name));
+  }
+  function onProviderChange() {
+    const v = $('models-provider').value;
+    if (v === 'ollama') $('models-base').value = 'http://127.0.0.1:11434/v1';
+    else if (v.startsWith('saved:')) {
+      const p = providersCache.find((x) => 'saved:' + x.name === v);
+      if (p) { $('models-base').value = p.base || ''; $('models-key').value = p.key || ''; }
+    }
+    fetchModelsUI(true);
+  }
+  async function fetchModelsUI(quiet, preselect) {
+    const base = $('models-base').value.trim();
+    if (!quiet) $('models-status').textContent = 'fetching…';
+    try {
+      const res = await apiFetch('/v1/upstream/models?base=' + encodeURIComponent(base), { cache: 'no-store' });
+      const body = res.ok ? await res.json() : null;
+      const list = Array.isArray(body?.data) ? body.data : [];
+      const sel = $('models-list');
+      const cur = sel.value || preselect || '';
+      sel.innerHTML = '';
+      for (const m of list) sel.add(new Option(m.id || m.name, m.id));
+      if (cur && list.some((m) => m.id === cur)) sel.value = cur;
+      $('models-status').textContent = quiet ? '' : list.length + ' models';
+    } catch (_) {
+      if (!quiet) $('models-status').textContent = 'model fetch failed';
+    }
+  }
+  async function loadModelsDialog() {
+    fillProviderSelect();
+    let cur = {};
+    try {
+      const r = await apiFetch('/v1/upstream', { cache: 'no-store' });
+      if (r.ok) cur = await r.json();
+    } catch (_) {}
+    $('models-active').textContent = (cur.upstream || 'unset') + (cur.model ? ' · ' + cur.model : '');
+    if (cur.upstream) {
+      $('models-base').value = cur.upstream;
+      $('models-provider').value = cur.upstream.includes(':11434') ? 'ollama' : 'custom';
+      await fetchModelsUI(true, cur.model);
+    } else {
+      await fetchModelsUI(true);
+    }
+  }
+  async function applyModel() {
+    const base = $('models-base').value.trim();
+    const model = $('models-list').value;
+    if (!base || !model) { $('models-status').textContent = 'base url and model required'; return; }
+    try {
+      const res = await apiFetch('/v1/upstream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upstream: base, model, api_key: $('models-key').value.trim() }),
+      });
+      $('models-status').textContent = res.ok ? 'applied' : 'apply failed (HTTP ' + res.status + ')';
+      if (res.ok) { loadModelsDialog(); pollStats(); }
+    } catch (_) { $('models-status').textContent = 'apply failed'; }
+  }
+  function saveProvider() {
+    const base = $('models-base').value.trim();
+    if (!base) { $('models-status').textContent = 'base url required'; return; }
+    const name = base.replace(/^https?:\/\//, '').split('/')[0];
+    const list = readProviders().filter((p) => p.name !== name);
+    list.push({ name, base, key: $('models-key').value.trim() });
+    writeProviders(list);
+    fillProviderSelect();
+    $('models-provider').value = 'saved:' + name;
+    $('models-status').textContent = 'saved provider ' + name;
+  }
+  const setModels = (open) => {
+    $('models-modal').classList.toggle('hidden', !open);
+    if (open) { setParams(false); setLogs(false); setConnect(false); loadModelsDialog(); }
+  };
+
   for (const el of document.querySelectorAll('[data-ico]')) {
     const [name, size] = el.dataset.ico.split(':');
     el.innerHTML = ico(name, Number(size) || 14);
@@ -1633,6 +1753,9 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   const clicks = {
     'sb-open': () => setSidebar(true), 'sb-close': () => setSidebar(false), backdrop: () => setSidebar(false),
     'new-chat': newChat, 'theme-btn': toggleTheme, 'connect-btn': () => setConnect(true), 'connect-close': () => setConnect(false),
+    'models-btn': () => setModels(true), 'models-close': () => setModels(false),
+    'models-fetch': () => fetchModelsUI(false), 'models-apply': () => applyModel(),
+    'models-save-provider': () => saveProvider(),
     'params-reset': () => { Object.assign(cfg, { temperature: null, topP: null, topK: null, minP: null, presencePenalty: null, frequencyPenalty: null, repeatPenalty: null, seed: null, maxTokens: null, systemPrompt: '' }); saveCfg(); },
     'param-temp-clear': () => { cfg.temperature = null; saveCfg(); },
     'think-btn': () => { cfg.enableThinking = !cfg.enableThinking; saveCfg(); },
@@ -1647,6 +1770,8 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
 
   on('chat-col', 'click', (e) => { const btn = e.target.closest('.code-copy'), pre = btn?.closest('.code-wrap')?.querySelector('pre'); if (pre) copy(pre.textContent || '', btn); });
   on('connect-modal', 'click', (e) => { if (e.target === $('connect-modal')) setConnect(false); });
+  on('models-modal', 'click', (e) => { if (e.target === $('models-modal')) setModels(false); });
+  on('models-provider', 'change', onProviderChange);
   on('logs-btn', 'click', (e) => { e.stopPropagation(); setLogs($('logs-drawer').classList.contains('hidden')); });
   on('params-btn', 'click', (e) => { e.stopPropagation(); setLogs(false); setParams($('params-drawer').classList.contains('hidden')); });
   on('param-temp', 'input', () => { cfg.temperature = Number($('param-temp').value); saveCfg(); });

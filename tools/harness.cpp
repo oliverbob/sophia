@@ -568,8 +568,8 @@ long long kv_max_tokens() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string upstream = "http://127.0.0.1:11434/v1";
-    std::string default_model;
+    std::string cli_upstream;
+    std::string cli_model;
     std::string host = "127.0.0.1";
     int port = 8004;
     for (int i = 1; i < argc; ++i) {
@@ -581,8 +581,8 @@ int main(int argc, char** argv) {
             }
             return argv[++i];
         };
-        if (a == "--upstream") upstream = next("--upstream");
-        else if (a == "--model") default_model = next("--model");
+        if (a == "--upstream") cli_upstream = next("--upstream");
+        else if (a == "--model") cli_model = next("--model");
         else if (a == "--host") host = next("--host");
         else if (a == "--port") port = std::atoi(next("--port").c_str());
         else if (a == "-h" || a == "--help") {
@@ -593,11 +593,11 @@ int main(int argc, char** argv) {
 
     const std::string ui_html = load_web_ui();
     {
-        std::string base = "http://127.0.0.1:11434/v1";
+        std::string base;
         std::string model;
         load_cfg_file(base, model);
-        if (!upstream.empty()) base = upstream;
-        if (!default_model.empty()) model = default_model;
+        if (base.empty()) base = cli_upstream.empty() ? "http://127.0.0.1:11434/v1" : cli_upstream;
+        if (model.empty()) model = cli_model;
         std::lock_guard<std::mutex> lk(g_cfg_mtx);
         g_cfg = UpstreamConfig{base, model, std::string()};
     }
@@ -673,7 +673,10 @@ int main(int argc, char** argv) {
             }
         }
         std::string cmd = "curl -sS";
-        if (!cfg.key.empty()) cmd += " -H 'Authorization: Bearer " + cfg.key + "'";
+        std::string key = cfg.key;
+        const std::string auth = req.get_header_value("Authorization");
+        if (!auth.empty()) key = auth.starts_with("Bearer ") ? auth.substr(7) : auth;
+        if (!key.empty()) cmd += " -H 'Authorization: Bearer " + key + "'";
         cmd += " '" + base + "/models'";
         FILE* f = popen(cmd.c_str(), "r");
         std::string out = f ? read_all(f) : std::string();
