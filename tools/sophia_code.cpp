@@ -684,12 +684,24 @@ constexpr const char* pix_dark = "\033[38;2;106;106;106m";
 constexpr const char* reset = "\033[0m";
 }  // namespace C
 
-// user-provided block-character wordmark
-constexpr const char* k_art[3] = {
-    "█▀▀ █▀▀█ █▀▀█ █  █ ▀ █▀▀█ █▀▀█ █▀▄ █▀▀█",
-    "▀▀█ █  █ █▀▀ █ █▀▀ █ █▀▀█ █    █  █ █  █ █▀▄",
-    "▀▀▀ ▀▀▀ ▀    ▀  ▀ ▀ ▀  ▀ ▀▀▀▀ ▀▀▀ ▀▀  ▀▀▀",
+// uniform 6-wide block glyphs (5 rows), word order s o p h i a c o d e
+constexpr const char* k_glyph[10][5] = {
+    {"█████ ", "█     ", "█████ ", "    █ ", "█████ "},  // s
+    {"█████ ", "█   █ ", "█   █ ", "█   █ ", "█████ "},  // o
+    {"█████ ", "█   █ ", "█████ ", "█     ", "█     "},  // p
+    {"█   █ ", "█   █ ", "█████ ", "█   █ ", "█   █ "},  // h
+    {"  █   ", "      ", "  █   ", "  █   ", "  █   "},  // i
+    {"█████ ", "    █ ", "█████ ", "█   █ ", "█████ "},  // a
+    {"█████ ", "█     ", "█     ", "█     ", "█████ "},  // c
+    {"    █ ", "█████ ", "█   █ ", "█   █ ", "█████ "},  // o
+    {"    █ ", "█████ ", "█   █ ", "█   █ ", "█████ "},  // d
+    {"█████ ", "█   █ ", "█████ ", "█     ", "█████ "},  // e
 };
+std::string logo_row(int r) {
+    std::string s;
+    for (const auto& g : k_glyph) s += g[r];
+    return s;
+}
 
 struct Msg {
     std::string role;  // user | assistant | system | error
@@ -941,13 +953,13 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const size_t li = start + (size_t)i;
                 if (li < lines.size()) o += lines[li];
                 else if (st.log.empty()) {
-                    const int lstart = 2 + (body_h - 5) / 2;
-                    if (r >= lstart && r < lstart + 3) {
-                        const std::string ln = k_art[r - lstart];
-                        const int w = (int)cells(k_art[0], std::strlen(k_art[0]));
+                    const int lstart = 2 + (body_h - 7) / 2;
+                    if (r >= lstart && r < lstart + 5) {
+                        const std::string ln = logo_row(r - lstart);
+                        const int w = (int)cells(ln, ln.size());
                         const int pad = (W - w) / 2;
                         o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::pix_light) + ln + C::reset;
-                    } else if (r == lstart + 3) {
+                    } else if (r == lstart + 5) {
                         const std::string tag = "terminal agent for the seppia engine";
                         const int pad = (W - (int)tag.size()) / 2;
                         o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::dim) + tag + C::reset;
