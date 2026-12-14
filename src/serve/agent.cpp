@@ -361,6 +361,26 @@ ToolOutcome tool_edit_file(const ToolPaths& paths, const Json& args) {
     return {true, "edited " + *path_arg + " (1 replacement)"};
 }
 
+// 1-based file line where an edit's old_string begins, so the client can number
+// diff hunks with real file line numbers. Returns 0 when it can't be determined.
+int edit_old_start_line(const AgentOptions& options, const Json& arguments) {
+    const std::string* path_arg = arg_string(arguments, "path");
+    const std::string* old_string = arg_string(arguments, "old_string");
+    if (path_arg == nullptr || old_string == nullptr || old_string->empty()) return 0;
+    const ToolPaths paths = make_tool_paths(options);
+    if (paths.write_roots.empty()) return 0;
+    const auto file = resolve_tool_path(paths, *path_arg, true);
+    if (!file) return 0;
+    const FileRead read = read_text_file(*file, k_max_read_file_bytes);
+    if (!read.ok) return 0;
+    const std::size_t at = read.text.find(*old_string);
+    if (at == std::string::npos) return 0;
+    int line = 1;
+    for (std::size_t i = 0; i < at; ++i)
+        if (read.text[i] == '\n') ++line;
+    return line;
+}
+
 #ifndef _WIN32
 namespace {
 std::string shell_single_quote(std::string_view s) {
@@ -722,7 +742,7 @@ ToolOutcome tool_web_search(const Json& args) {
 
 }  // namespace
 
-Json agent_tool_schemas(bool include_bash) {
+Json agent_tool_schemas(bool include_bash, bool read_only) {
     Json tools = Json::array();
     tools.push_back(function_schema(
         "read_file", "Read a UTF-8 text file from the workspace. Returns a line window of the file.",
@@ -735,6 +755,7 @@ Json agent_tool_schemas(bool include_bash) {
                                   {"description", "Maximum lines to return (default 2000, max 5000)."}}}}},
              {"required", Json::array({"path"})},
              {"additionalProperties", false}}));
+    if (!read_only) {
     tools.push_back(function_schema(
         "write_file", "Create or overwrite a file in the workspace with the given content.",
         Json{{"type", "object"},
@@ -753,6 +774,7 @@ Json agent_tool_schemas(bool include_bash) {
                    {"new_string", string_property("Replacement text.")}}},
              {"required", Json::array({"path", "old_string", "new_string"})},
              {"additionalProperties", false}}));
+    }
     tools.push_back(function_schema(
         "list_dir", "List directory entries. Omit path for the workspace root.",
         Json{{"type", "object"},
@@ -786,7 +808,7 @@ Json agent_tool_schemas(bool include_bash) {
               Json{{"query", string_property("Search query.")}}},
               {"required", Json::array({"query"})},
               {"additionalProperties", false}}));
-    if (include_bash) {
+    if (include_bash && !read_only) {
         tools.push_back(function_schema(
             "bash",
             "Run a shell command with the workspace as the working directory; stdout and stderr are merged.",
@@ -801,6 +823,8 @@ Json agent_tool_schemas(bool include_bash) {
 
 ToolOutcome agent_execute_tool(std::string_view name, const Json& arguments,
                                const AgentOptions& options) {
+    if (options.read_only && (name == "write_file" || name == "edit_file" || name == "bash"))
+        return fail("read-only (plan) mode: this tool is disabled");
     const ToolPaths paths = make_tool_paths(options);
     if (paths.write_roots.empty()) return fail("agent workspace is unavailable");
     if (name == "list_dir") return tool_list_dir(paths, arguments);
@@ -911,8 +935,14 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
     }
     prompt += "You run inside a native agent harness: the tool calls you emit are executed server-side, and\n"
               "their results are fed back to you automatically, turn after turn, until you answer without tools.\n"
-              "\n"
-              "Environment:\n"
+              "\n" +
+        std::string(options.read_only
+                        ? "Mode: PLAN (read-only). Investigate the codebase, answer questions, and propose "
+                          "a plan; the write and shell tools are disabled, so you cannot modify anything.\n"
+                        : "Mode: BUILD (read-write). You may inspect, create, and modify files and run "
+                          "shell commands.\n") +
+            "\n"
+            "Environment:\n" +
               "- Workspace (your current working directory): " +
         options.workspace.string() +
         "\n  Relative paths resolve here, and `pwd` in bash reports this directory.\n";
@@ -923,8 +953,12 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
     prompt += agent_platform();
     prompt += "\n- Model: ";
     prompt += model_id;
-    prompt += "\n- Tools: list_dir, read_file, write_file, edit_file, set_workspace, web_search, web_fetch";
-    if (options.bash) prompt += ", bash";
+    prompt += options.read_only
+                  ? "\n- Tools: list_dir, read_file, set_workspace, web_search, web_fetch "
+                    "(PLAN mode: read-only — write_file, edit_file, and bash are unavailable)"
+                  : "\n- Tools: list_dir, read_file, write_file, edit_file, set_workspace, web_search, "
+                    "web_fetch";
+    if (options.bash && !options.read_only) prompt += ", bash";
     prompt += "\n- File tools are confined to the workspace roots listed above; skill files listed below are also readable.\n"
               "- Turn budget for this task: at most ";
     prompt += std::to_string(options.max_turns);
@@ -932,11 +966,16 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
               "\n"
               "Rules:\n"
               "- Answer questions about your environment from the block above; verify with tools when it matters.\n"
-              "- If the user asks to change your workspace, call set_workspace with the requested directory; it takes effect immediately and later file tools use it.\n"
-              "- Inspect before editing: list_dir and read_file first, then make the smallest safe change.\n"
-              "- Prefer edit_file for targeted changes; use write_file only for new files or full rewrites.\n"
-              "- You have internet access: for research or anything about current/live events, use web_search to find sources and web_fetch to read pages. Never claim you cannot access the internet.\n";
-    if (options.bash) {
+              "- If the user asks to change your workspace, call set_workspace with the requested directory; it takes effect immediately and later file tools use it.\n";
+    if (options.read_only) {
+        prompt += "- PLAN mode is read-only: gather context and answer; when the user wants changes, "
+                  "describe them as a plan instead of attempting them.\n";
+    } else {
+        prompt += "- Inspect before editing: list_dir and read_file first, then make the smallest safe change.\n"
+                  "- Prefer edit_file for targeted changes; use write_file only for new files or full rewrites.\n";
+    }
+    prompt += "- You have internet access: for research or anything about current/live events, use web_search to find sources and web_fetch to read pages. Never claim you cannot access the internet.\n";
+    if (options.bash && !options.read_only) {
         prompt += "- Use bash for builds, tests, and other shell work; it runs inside the workspace.\n";
     }
     prompt += "- Keep changes consistent with the existing code style.\n"
@@ -1120,6 +1159,12 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
         }
     }
 
+    // optional image attachments: base64 data URIs riding with the task
+    std::vector<std::string> images;
+    if (const auto im = body.find("images"); im != body.end() && im->is_array())
+        for (const Json& v : *im)
+            if (v.is_string()) images.push_back(v.get<std::string>());
+
     AgentOptions run_options = agent_;
     if (const std::string* ws = str_at(body, "workspace")) {
         const auto resolved = resolve_agent_workspace(*ws);
@@ -1133,14 +1178,24 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
     if (session_it != body.end() && !session_it->is_null() && session_it->is_number_integer())
         run_options.session_num = static_cast<int>(std::max(0LL, session_it->get<long long>()));
     if (const std::string* tag = str_at(body, "session_tag")) run_options.session_tag = *tag;
+    if (const auto ro = body.find("read_only"); ro != body.end() && ro->is_boolean())
+        run_options.read_only = ro->get<bool>();
 
     Json messages = Json::array();
     const std::vector<AgentSkill> skills = load_agent_skills(run_options);
     messages.push_back(
         Json{{"role", "system"}, {"content", agent_system_prompt(run_options, model_id_, skills)}});
     for (const Json& message : history) messages.push_back(message);
-    messages.push_back(Json{{"role", "user"}, {"content", *task}});
-    const Json tools = agent_tool_schemas(agent_.bash);
+    if (images.empty()) {
+        messages.push_back(Json{{"role", "user"}, {"content", *task}});
+    } else {
+        Json content = Json::array();
+        content.push_back(Json{{"type", "text"}, {"text", *task}});
+        for (const auto& uri : images)
+            content.push_back(Json{{"type", "image_url"}, {"image_url", Json{{"url", uri}}}});
+        messages.push_back(Json{{"role", "user"}, {"content", content}});
+    }
+    const Json tools = agent_tool_schemas(agent_.bash, run_options.read_only);
     auto run_messages = std::make_shared<Json>(std::move(messages));
 
     res.set_header("Cache-Control", "no-cache");
@@ -1167,6 +1222,7 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
                                      {"roots", roots},
                                      {"max_turns", max_turns},
                                      {"bash", agent_.bash},
+                                     {"read_only", run_options.read_only},
                                      {"tools", tool_names}});
                 TurnEngines engines{fmt_, scheduler_, max_model_len_, sampling_defaults_,
                                     image_options_, structured_outputs_};
@@ -1213,9 +1269,16 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
                     run_messages->push_back(assistant_tool_call_message(result));
                     for (std::size_t i = 0; i < result.tool_calls.size(); ++i) {
                         const text::ToolCall& call = result.tool_calls[i];
-                        transport.event("tool_call",
-                                        Json{{"name", call.name}, {"arguments", call.arguments}});
                         Json arguments = Json::parse(call.arguments, nullptr, false);
+                        // For edit_file, include the edit's starting line so the client
+                        // can render the diff with real file line numbers.
+                        Json tool_call_event =
+                            Json{{"name", call.name}, {"arguments", call.arguments}};
+                        if (call.name == "edit_file") {
+                            const int start_line = edit_old_start_line(run_options, arguments);
+                            if (start_line > 0) tool_call_event["start_line"] = start_line;
+                        }
+                        transport.event("tool_call", tool_call_event);
                         ToolOutcome tool;
                         if (!arguments.is_object()) {
                             tool = fail("tool arguments are not a JSON object");

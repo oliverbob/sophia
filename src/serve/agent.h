@@ -20,6 +20,7 @@ struct AgentOptions {
     std::string session_name;  // unique per-server identity for cross-agent communication
     int session_num = 0;       // client-supplied session ordinal; >0 → "Sophia Agent-<dir>-s<N><tag>"
     std::string session_tag;   // short random suffix appended to the session ordinal (e.g. "as5")
+    bool read_only = false;    // plan mode: read/search tools only, no writes or bash
 };
 
 // Generates a unique session name (e.g. "sophia-3f9a2c") for one agent server instance.
@@ -36,7 +37,7 @@ struct ToolOutcome {
     std::string output;
 };
 
-Json agent_tool_schemas(bool include_bash);
+Json agent_tool_schemas(bool include_bash, bool read_only = false);
 
 ToolOutcome agent_execute_tool(std::string_view name, const Json& arguments,
                                const AgentOptions& options);

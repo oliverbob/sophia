@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <array>
@@ -28,6 +29,7 @@
 #include <functional>
 #include <mutex>
 #include <random>
+#include <set>
 #include <signal.h>
 #include <sstream>
 #include <string>
@@ -128,6 +130,10 @@ std::string sessions_dir() {
 struct Config {
     std::string url = "http://127.0.0.1:8003";
     std::string model;
+    std::string verbosity;    // reasoning effort: low|medium|high|max ("" = server default)
+    long compact_in = 0;      // tokens; >0 → auto-compact once the context exceeds it
+    long compact_out = 4096;  // max chars for a compaction recap
+    std::vector<std::string> recent_models;  // recently selected models, newest first
 };
 
 Config load_config() {
@@ -144,6 +150,14 @@ Config load_config() {
     if (!j.is_object()) return c;
     if (j.contains("url") && j["url"].is_string()) c.url = j["url"].get<std::string>();
     if (j.contains("model") && j["model"].is_string()) c.model = j["model"].get<std::string>();
+    if (j.contains("verbosity") && j["verbosity"].is_string())
+        c.verbosity = j["verbosity"].get<std::string>();
+    if (j.contains("compact_in") && j["compact_in"].is_number_integer())
+        c.compact_in = j["compact_in"].get<long>();
+    if (j.contains("compact_out") && j["compact_out"].is_number_integer())
+        c.compact_out = j["compact_out"].get<long>();
+    if (j.contains("recent_models") && j["recent_models"].is_array())
+        c.recent_models = j["recent_models"].get<std::vector<std::string>>();
     if (const char* env = std::getenv("SOPHIA_URL"); env && *env) c.url = env;
     return c;
 }
@@ -153,7 +167,14 @@ void save_config(const Config& c) {
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
     std::ofstream f(path);
-    if (f) f << json{{"url", c.url}, {"model", c.model}}.dump(2);
+    if (f)
+        f << json{{"url", c.url},
+                  {"model", c.model},
+                  {"verbosity", c.verbosity},
+                  {"compact_in", c.compact_in},
+                  {"compact_out", c.compact_out},
+                  {"recent_models", c.recent_models}}
+                 .dump(2);
 }
 
 struct Proc {
@@ -289,8 +310,12 @@ bool chat_stream(const Config& cfg, const json& body,
 bool agent_stream(const Config& cfg, const std::string& task, const std::string& workspace,
                   const std::function<void(const std::string&, const json&)>& on,
                   const std::vector<json>& history = {},
-                  int session = 0, const std::string& session_tag = "") {
+                  int session = 0, const std::string& session_tag = "",
+                  bool read_only = false, const std::vector<std::string>& images = {}) {
     json body = {{"task", task}, {"workspace", workspace}, {"max_turns", 16}};
+    if (read_only) body["read_only"] = true;
+    if (!images.empty()) body["images"] = images;
+    if (!cfg.verbosity.empty()) body["effort"] = cfg.verbosity;
     if (!history.empty()) body["history"] = history;
     if (session > 0) {
         body["session"] = session;
@@ -321,7 +346,8 @@ std::string read_capped(const std::string& path, std::size_t cap) {
     return out;
 }
 
-std::string expand_mentions(const std::string& input) {
+std::string expand_mentions(const std::string& input,
+                            std::vector<std::string>* missing = nullptr) {
     std::string out = input;
     std::istringstream is(input);
     std::string tok;
@@ -333,6 +359,14 @@ std::string expand_mentions(const std::string& input) {
             if (h) p = std::string(h) + p.substr(1);
         }
         std::error_code ec;
+        // retry with trailing sentence punctuation stripped so "see @a.cpp." still
+        // resolves to "@a.cpp"
+        if (!std::filesystem::exists(p, ec)) {
+            std::string q = p;
+            const std::string k_punct = ".,:;!?)]}\"'";
+            while (!q.empty() && k_punct.find(q.back()) != std::string::npos) q.pop_back();
+            if (!q.empty() && std::filesystem::exists(q, ec)) p = q;
+        }
         if (std::filesystem::is_directory(p, ec)) {
             std::string block = "\n\n<" + p + ">\n```\n";
             int entries = 0;
@@ -350,7 +384,8 @@ std::string expand_mentions(const std::string& input) {
             continue;
         }
         if (!std::filesystem::exists(p, ec)) {
-            fprintf(stderr, "sophia: @mention not found: %s\n", p.c_str());
+            if (missing) missing->push_back(tok);
+            else fprintf(stderr, "sophia: @mention not found: %s\n", p.c_str());
             continue;
         }
         out += "\n\n<" + p + ">\n```\n" + read_capped(p, k_mention_cap) + "```\n";
@@ -419,6 +454,13 @@ std::string md_link(const std::string& s) { return g_color ? "\033[38;2;86;182;1
 // diff view: added lines green, removed red (opencode diff palette, sophia hues)
 std::string md_diff_add(const std::string& s) { return g_color ? "\033[38;2;127;216;143m" + s + "\033[0m" : s; }
 std::string md_diff_del(const std::string& s) { return g_color ? "\033[38;2;224;108;117m" + s + "\033[0m" : s; }
+// full-width bands for diff-fence lines (opencode style): muted dark green for
+// additions, dark maroon for removals — readable code on top, instant skimmability
+std::string md_diff_add_bg() { return g_color ? "\033[48;2;30;52;34m" : std::string(); }
+std::string md_diff_del_bg() { return g_color ? "\033[48;2;58;30;32m" : std::string(); }
+// dark card the diff code view sits on (slightly lifted from the message bg so the
+// block reads as a contained panel); add/del bands paint on top of it
+std::string md_diff_box_bg() { return g_color ? "\033[48;2;24;25;30m" : std::string(); }
 
 // ── LaTeX → Unicode (terminal math) ────────────────────────────────────────
 // Terminals cannot render KaTeX/LaTeX, so convert the notation models actually
@@ -1093,6 +1135,7 @@ namespace C {
 constexpr const char* text = "\033[38;2;224;224;224m";    // #e0e0e0 foreground
 constexpr const char* dim = "\033[38;2;106;106;106m";     // #6a6a6a comment/muted
 constexpr const char* muted = "\033[38;2;154;160;166m";   // #9aa0a6 readable meta (stats)
+constexpr const char* label = "\033[38;2;165;165;160m";   // #a5a5a0 meta headers (Thought / activity)
 constexpr const char* primary = "\033[38;2;250;178;131m"; // #fab283 primary orange
 constexpr const char* secondary = "\033[38;2;92;156;245m"; // #5c9cf5 secondary blue
 constexpr const char* accent = "\033[38;2;157;124;216m";  // #9d7cd8 accent purple
@@ -1100,7 +1143,12 @@ constexpr const char* red = "\033[38;2;224;108;117m";     // #e06c75 error red
 constexpr const char* orange = "\033[38;2;250;178;131m";  // meta = primary
 constexpr const char* green = "\033[38;2;127;216;143m";   // #7fd88f success
 constexpr const char* blue = "\033[38;2;92;156;245m";     // link/info
+constexpr const char* blue_bg = "\033[48;2;92;156;245m";  // #5c9cf5 text-chip highlight
+constexpr const char* red_bg = "\033[48;2;224;108;117m";   // #e06c75 image-chip highlight
+constexpr const char* green_bg = "\033[48;2;127;216;143m";  // #7fd88f image-chip highlight (matches sent [image])
+constexpr const char* ink = "\033[38;2;18;18;18m";        // #121212 fg on light highlights
 constexpr const char* panel = "\033[48;2;37;37;37m";      // #252525 secondary bg
+constexpr const char* sidebar = "\033[48;2;30;30;30m";    // #1e1e1e sidebar bg (a step darker than panel)
 constexpr const char* darker = "\033[48;2;18;18;18m";     // #121212 darker bg
 constexpr const char* shadow = "\033[48;2;58;58;56m";     // logo shadow tint (bg)
 constexpr const char* shadow_fg = "\033[38;2;58;58;56m";  // logo shadow tint (fg)
@@ -1131,6 +1179,7 @@ std::string logo_row(int r) {
 struct ToolUse {
     std::string name;
     std::string note;   // short detail (command/path/etc.) shown when the group is expanded
+    std::string stats;  // "+A -D" line-change summary for file-modifying tools
     bool ok = false;
     bool done = false;
 };
@@ -1142,6 +1191,8 @@ struct Msg {
     bool think_open = false;    // collapsed by default; expanded by clicking the "Thought" header
     std::vector<ToolUse> tools;   // tool calls this turn (rendered as an activity summary)
     bool tools_open = false;      // activity group expanded?
+    // user-message attachments: "file:<path>", "clip:<payload>", "imagefile:<path>"
+    std::vector<std::string> attachments;
 };
 
 struct State {
@@ -1223,6 +1274,83 @@ inline std::string clipboard_paste() {
     return std::string();
 }
 
+// Base64-encode binary data (pasted clipboard images).
+inline std::string b64_encode(const std::string& in) {
+    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((in.size() + 2) / 3 * 4);
+    std::size_t i = 0;
+    while (i + 2 < in.size()) {
+        const unsigned char a = in[i], b = in[i + 1], c = in[i + 2];
+        out += {t[a >> 2], t[((a << 4) | (b >> 4)) & 63], t[((b << 2) | (c >> 6)) & 63],
+                t[c & 63]};
+        i += 3;
+    }
+    const std::size_t rem = in.size() - i;
+    if (rem == 1) {
+        const unsigned char a = in[i];
+        out += {t[a >> 2], t[(a << 4) & 63], '=', '='};
+    } else if (rem == 2) {
+        const unsigned char a = in[i], b = in[i + 1];
+        out += {t[a >> 2], t[((a << 4) | (b >> 4)) & 63], t[(b << 2) & 63], '='};
+    }
+    return out;
+}
+
+// Decode base64 (inverse of b64_encode); skips padding and invalid characters.
+inline std::string b64_decode(const std::string& in) {
+    static int tbl[256];
+    static bool init = false;
+    if (!init) {
+        for (int i = 0; i < 256; ++i) tbl[i] = -1;
+        static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (int i = 0; t[i]; ++i) tbl[(unsigned char)t[i]] = i;
+        init = true;
+    }
+    std::string out;
+    int val = 0, bits = 0;
+    for (char c : in) {
+        const int v = tbl[(unsigned char)c];
+        if (v < 0) continue;
+        val = (val << 6) | v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out += (char)((val >> bits) & 0xFF);
+        }
+    }
+    return out;
+}
+// Keyboard-initiated pastes only — bracketed paste carries text, never images.
+inline std::string clipboard_image() {
+    struct Tool {
+        const char* cmd;
+        const char* mime;
+    };
+    static const Tool tools[] = {
+        {"wl-paste --type image/png", "image/png"},
+        {"wl-paste --type image/jpeg", "image/jpeg"},
+        {"xclip -selection clipboard -t image/png -o", "image/png"},
+        {"xclip -selection clipboard -t image/jpeg -o", "image/jpeg"},
+    };
+    for (const Tool& t : tools) {
+        FILE* p = popen(t.cmd, "r");
+        if (!p) continue;
+        std::string out;
+        char buf[16384];
+        size_t n;
+        bool big = false;
+        while ((n = fread(buf, 1, sizeof(buf), p)) > 0) {
+            out.append(buf, n);
+            if (out.size() > 16u * 1024 * 1024) break;  // 16 MiB raw cap
+        }
+        const int rc = pclose(p);
+        if (out.size() <= 16u * 1024 * 1024 && rc == 0 && !out.empty())
+            return std::string("IMG:") + t.mime + ":" + b64_encode(out);
+    }
+    return std::string();
+}
+
 // One tab = one independent conversation. Tabs are switched from the tab bar and
 // persisted to tabs.json so they survive restarts.
 struct Tab {
@@ -1239,15 +1367,17 @@ struct Tab {
     long ctx_tokens = 0;
     int session_num = 0;      // persistent session ordinal (drives "Sophia Agent-<dir>-s<N>")
     std::string session_tag;  // short random suffix, stable for this session's lifetime
+    std::string cwd;          // workspace root for this session ("" = launch dir)
 };
 
 inline json msg_to_json(const Msg& m) {
     json tools = json::array();
     for (const auto& t : m.tools)
-        tools.push_back(json{{"name", t.name}, {"note", t.note}, {"ok", t.ok}, {"done", t.done}});
-    return json{{"role", m.role}, {"text", m.text}, {"meta", m.meta},
+        tools.push_back(json{{"name", t.name}, {"note", t.note}, {"stats", t.stats},
+                             {"ok", t.ok},     {"done", t.done}});
+    return json{{"role", m.role},   {"text", m.text},        {"meta", m.meta},
                 {"reasoning", m.reasoning}, {"think_open", m.think_open},
-                {"tools", tools}, {"tools_open", m.tools_open}};
+                {"tools", tools}, {"tools_open", m.tools_open}, {"attachments", m.attachments}};
 }
 inline Msg msg_from_json(const json& j) {
     Msg m;
@@ -1261,21 +1391,28 @@ inline Msg msg_from_json(const json& j) {
             ToolUse t;
             t.name = tj.value("name", std::string());
             t.note = tj.value("note", std::string());
+            t.stats = tj.value("stats", std::string());
             t.ok = tj.value("ok", false);
             t.done = tj.value("done", false);
             m.tools.push_back(t);
         }
     m.tools_open = j.value("tools_open", false);
+    if (j.contains("attachments") && j["attachments"].is_array())
+        m.attachments = j["attachments"].get<std::vector<std::string>>();
     return m;
 }
 inline json tab_to_json(const Tab& t) {
     json log = json::array();
     for (const auto& m : t.log) log.push_back(msg_to_json(m));
+    // image chips persist as placeholders — base64 blobs don't belong in tabs.json
+    json pastes = json::array();
+    for (const auto& p : t.pastes)
+        pastes.push_back(p.rfind("IMG:", 0) == 0 ? std::string("[image]") : p);
     return json{{"id", t.id}, {"title", t.title}, {"history", t.history}, {"log", log},
                 {"contexts", t.contexts}, {"input", t.input}, {"caret", t.caret},
-                {"pastes", t.pastes},
+                {"pastes", pastes},
                 {"scroll", t.scroll}, {"plan_mode", t.plan_mode}, {"ctx_tokens", t.ctx_tokens},
-                {"session_num", t.session_num}, {"session_tag", t.session_tag}};
+                {"session_num", t.session_num}, {"session_tag", t.session_tag}, {"cwd", t.cwd}};
 }
 inline Tab tab_from_json(const json& j) {
     Tab t;
@@ -1297,6 +1434,7 @@ inline Tab tab_from_json(const json& j) {
     t.ctx_tokens = j.value("ctx_tokens", (long)0);
     t.session_num = j.value("session_num", 0);
     t.session_tag = j.value("session_tag", std::string());
+    t.cwd = j.value("cwd", std::string());
     return t;
 }
 
@@ -1421,23 +1559,59 @@ std::string clip_cols(const std::string& s, std::size_t w) {
 // Composer paste chips: a pasted payload never lands in the input as raw text.
 // Instead one control byte (1..31, skipping '\n'/'\r' — bytes the composer can
 // never receive from the keyboard or a UTF-8 string) indexes the tab's paste
-// store. The chip renders as a reverse-video label ([Text] / [~Pasted N lines])
-// and expands to the full payload when the prompt is submitted.
+// store. The chip renders as a blue highlight ([Text · N lines]) and expands to
+// the full payload on submit.
 inline bool is_paste_marker(unsigned char u) { return u >= 1 && u <= 31 && u != 10 && u != 13; }
 inline int paste_slot(unsigned char u) { return (int)u - (u > 9 ? 2 : 1); }
 inline unsigned char paste_marker(int slot) { return (unsigned char)(slot < 9 ? slot + 1 : slot + 2); }
 
 inline std::string paste_label(const std::string& text) {
+    if (text.rfind("IMG:", 0) == 0) {  // clipboard image: IMG:<mime>:<base64>
+        const std::size_t c = text.find(':', 4);
+        if (c == std::string::npos) return "[Image]";
+        const std::size_t bytes = (text.size() - c - 1) * 3 / 4;  // approx decoded size
+        if (bytes >= 1024 * 1024)
+            return "[Image · " + std::to_string(bytes / (1024 * 1024)) + " MB]";
+        return "[Image · " + std::to_string((bytes + 1023) / 1024) + " KB]";
+    }
     std::size_t lines = 1;
     for (char c : text) if (c == '\n') ++lines;
-    if (lines <= 1) return "[Text]";
-    return "[~Pasted " + std::to_string(lines) + " lines]";
+    return "[Text · " + std::to_string(lines) + (lines == 1 ? " line]" : " lines]");
 }
 
 inline std::string paste_chip(int slot, const std::vector<std::string>& pastes) {
     const std::string label =
         slot >= 0 && slot < (int)pastes.size() ? paste_label(pastes[slot]) : std::string("[Text]");
-    return "\033[7m" + label + "\033[0m";
+    // Highlight; the trailing reset is followed by re-applying the composer's
+    // panel bg + text fg, else text after the chip falls back to the terminal's
+    // default background (a different black than the panel). Images get red,
+    // text gets blue.
+    return std::string(slot >= 0 && slot < (int)pastes.size() &&
+                               pastes[slot].rfind("IMG:", 0) == 0
+                           ? C::green_bg
+                           : C::blue_bg) +
+           C::ink + label + C::reset + C::panel + C::text;
+}
+
+// Render literal "[image]" placeholders in green. Each match is consumed from
+// the source string and the scan advances past it, so the inserted escape
+// sequences are never rescanned (rescanning would loop forever).
+inline std::string green_image_tags(const std::string& in) {
+    std::string res;
+    res.reserve(in.size());
+    std::size_t pos = 0;
+    while (true) {
+        const std::size_t p = in.find("[image]", pos);
+        if (p == std::string::npos) break;
+        res += in.substr(pos, p - pos);
+        // foreground-only restore (C::text) — a full reset would also clear the
+        // row's panel background, leaving the following text on the terminal's
+        // darker default background
+        res += std::string(C::green) + "[image]" + C::text;
+        pos = p + 7;
+    }
+    res += in.substr(pos);
+    return res;
 }
 
 inline std::string chips_display(const std::string& s, const std::vector<std::string>& pastes) {
@@ -1448,7 +1622,9 @@ inline std::string chips_display(const std::string& s, const std::vector<std::st
         if (is_paste_marker(u)) out += paste_chip(paste_slot(u), pastes);
         else out += c;
     }
-    return out;
+    // literal "[image]" placeholders (e.g. after an editor round-trip or history
+    // recall) render green, same as in sent messages
+    return green_image_tags(out);
 }
 
 inline std::string expand_pastes(const std::string& s, const std::vector<std::string>& pastes) {
@@ -1458,7 +1634,12 @@ inline std::string expand_pastes(const std::string& s, const std::vector<std::st
         const unsigned char u = (unsigned char)c;
         if (is_paste_marker(u)) {
             const int slot = paste_slot(u);
-            if (slot >= 0 && slot < (int)pastes.size()) out += pastes[slot];
+            if (slot >= 0 && slot < (int)pastes.size()) {
+                const std::string& p = pastes[slot];
+                // image payloads expand to a placeholder; the data rides along
+                // separately (see submit) as a multimodal content part
+                out += p.rfind("IMG:", 0) == 0 ? std::string("[image]") : p;
+            }
         } else out += c;
     }
     return out;
@@ -1626,51 +1807,74 @@ std::vector<std::string> split_row(const std::string& line) {
     return cells;
 }
 
-// Render parsed table rows (row 0 = header) as aligned, gutter-separated columns.
+// Render parsed table rows (row 0 = header) as a bordered grid (opencode style):
+// ┌─┬─┐ top, ├─┼─┤ header separator, ├─┼─┤ mid, └─┴─┘ bottom, │ cell separators.
+// Cells are padded to a uniform width per column; the header row is bold.
 void render_table(const std::vector<std::vector<std::string>>& rows, int width,
                   std::vector<std::string>& out) {
     if (rows.empty()) return;
     std::size_t ncols = 0;
     for (const auto& r : rows) ncols = std::max(ncols, r.size());
     if (ncols == 0) return;
+
+    // Measure each column from its raw cells, then cap the total to the width.
     std::vector<std::size_t> cw(ncols, 0);
-    for (const auto& r : rows)
-        for (std::size_t c = 0; c < r.size(); ++c)
-            cw[c] = std::max(cw[c], disp_width(r[c]));
-    const std::size_t gutters = 2 * (ncols - 1);
+    for (std::size_t r = 0; r < rows.size(); ++r)
+        for (std::size_t c = 0; c < rows[r].size(); ++c)
+            cw[c] = std::max(cw[c], disp_width(rows[r][c]));
+    // A row is: │ + for each cell [ ' ' + content + ' ' + │ ]  =>  1 + 3*ncols chars of
+    // border/padding beyond the cell content. Shrink the widest columns first,
+    // proportionally, until the table fits the available width.
     std::size_t total = 0;
     for (auto w : cw) total += w;
-    if (ncols > 1 && total + gutters > (std::size_t)width) {
-        const std::size_t cap = std::max<std::size_t>(4, ((std::size_t)width - gutters) / ncols);
-        for (auto& w : cw) if (w > cap) w = cap;
-    }
-    std::vector<std::vector<std::string>> styled(rows.size(), std::vector<std::string>(ncols));
-    std::vector<std::size_t> fw(ncols, 0);
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-        for (std::size_t c = 0; c < ncols; ++c) {
-            if (c < rows[r].size()) {
-                std::string cell = clip_cols(rows[r][c], cw[c]);
-                cell = (r == 0) ? md_bold(cell) : md_inline(cell);
-                styled[r][c] = cell;
-            }
-            fw[c] = std::max(fw[c], disp_width(styled[r][c]));
+    const std::size_t border = 1 + 3 * ncols;
+    if (total + border > (std::size_t)width) {
+        std::size_t excess = total + border - (std::size_t)width;
+        while (excess > 0) {
+            std::size_t widest = 0;
+            for (std::size_t c = 1; c < ncols; ++c)
+                if (cw[c] > cw[widest]) widest = c;
+            if (cw[widest] <= 4) break;  // keep cells readable
+            const std::size_t take = std::min(excess, cw[widest] - 4);
+            cw[widest] -= take;
+            excess -= take;
         }
     }
+
+    // Build styled cells (header bold, body inline-markdown), padded to column width.
+    std::vector<std::vector<std::string>> styled(rows.size(), std::vector<std::string>(ncols));
     for (std::size_t r = 0; r < rows.size(); ++r) {
-        std::string line;
         for (std::size_t c = 0; c < ncols; ++c) {
-            if (c) line += "  ";
-            line += styled[r][c];
-            if (fw[c] > disp_width(styled[r][c]))
-                line += std::string(fw[c] - disp_width(styled[r][c]), ' ');
+            std::string cell = c < rows[r].size() ? clip_cols(rows[r][c], cw[c]) : std::string();
+            cell = (r == 0) ? md_bold(cell) : md_inline(cell);
+            const int pad = (int)cw[c] - disp_width(cell);
+            if (pad > 0) cell += std::string((std::size_t)pad, ' ');
+            styled[r][c] = cell;
+        }
+    }
+
+    // Border helper: a run of `n` box-drawing dashes between two junction glyphs.
+    auto border_row = [&](const char* left, const char* mid, const char* right) {
+        std::string s = std::string(C::dim) + left;
+        for (std::size_t c = 0; c < ncols; ++c) {
+            s += hline((int)cw[c] + 2);  // ' ' + content + ' '
+            s += (c + 1 < ncols) ? std::string(mid) : right;
+        }
+        s += C::reset;
+        return s;
+    };
+
+    out.push_back(border_row("┌", "┬", "┐"));
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        std::string line = std::string(C::dim) + "│" + C::reset;
+        for (std::size_t c = 0; c < ncols; ++c) {
+            line += " " + styled[r][c] + " ";
+            line += (c + 1 < ncols) ? (std::string(C::dim) + "│" + C::reset) : std::string();
         }
         out.push_back(line);
-        if (r == 0) {
-            std::size_t tw = gutters;
-            for (auto w : fw) tw += w;
-            out.push_back(md_dim(hline((int)tw)));
-        }
+        if (r == 0) out.push_back(border_row("├", "┼", "┤"));
     }
+    out.push_back(border_row("└", "┴", "┘"));
 }
 
 // Line-level LCS diff of `a` -> `b`. Each output line is prefixed with ' '
@@ -1712,11 +1916,61 @@ std::vector<std::string> line_diff(const std::string& a, const std::string& b) {
     return out;
 }
 
-// Unified-diff block for an `edit` tool call; rendered by render_md's ```diff fence.
+// Builds the wire-format diff block for an `edit_file` tool call; consumed by
+// render_diff_block (via render_md's ```diff fence). `start_line` is the 1-based file
+// line where old_str begins (0 = unknown). Each line encodes its kind plus its file
+// line number(s) so the renderer can lay out a two-column (old | new) view with
+// correct numbering on both sides:
+//   C <old> <new> | <content>   context (present in both files)
+//   D <old>         | <content>   removed line
+//   A <new>         | <content>   added line
+// Runs of 4+ consecutive added/removed lines collapse into one "N lines" summary so
+// large edits stay skimmable. The header carries the path plus the +/− line counts.
 std::string format_edit_diff(const std::string& path, const std::string& old_str,
-                             const std::string& new_str) {
-    std::string out = "▸ edit " + path + "\n```diff\n";
-    for (const auto& l : line_diff(old_str, new_str)) out += l + "\n";
+                             const std::string& new_str, int start_line) {
+    const std::vector<std::string> d = line_diff(old_str, new_str);
+    int add = 0, rem = 0;
+    for (const auto& l : d) {
+        if (!l.empty() && l[0] == '+') ++add;
+        else if (!l.empty() && l[0] == '-') ++rem;
+    }
+    struct Row { char kind; int a, b; std::string content; };  // C: a=old,b=new; D: a=old; A: b=new
+    std::vector<Row> rows;
+    const bool number = start_line > 0;
+    int ln_old = start_line, ln_new = start_line;
+    for (std::size_t i = 0; i < d.size();) {
+        const char sign = d[i].empty() ? ' ' : d[i][0];
+        if (sign == '+' || sign == '-') {
+            std::size_t j = i;
+            while (j < d.size() && !d[j].empty() && d[j][0] == sign) ++j;
+            const std::size_t run = j - i;
+            if (run >= 4) {  // collapsed summary row
+                if (sign == '+') { rows.push_back(Row{'A', ln_old, ln_new, std::to_string(run) + " lines"}); ln_new += (int)run; }
+                else { rows.push_back(Row{'D', ln_old, ln_new, std::to_string(run) + " lines"}); ln_old += (int)run; }
+            } else {
+                for (std::size_t k = i; k < j; ++k) {
+                    const std::string c = d[k].size() > 1 ? d[k].substr(1) : std::string();
+                    if (sign == '+') { rows.push_back(Row{'A', ln_old, ln_new, c}); ++ln_new; }
+                    else { rows.push_back(Row{'D', ln_old, ln_new, c}); ++ln_old; }
+                }
+            }
+            i = j;
+        } else {  // context line
+            const std::string content = d[i].size() > 1 ? d[i].substr(1) : std::string();
+            rows.push_back(Row{'C', ln_old, ln_new, content});
+            ++ln_old;
+            ++ln_new;
+            ++i;
+        }
+    }
+    std::string out = "**Edit** `" + path + "`  +" + std::to_string(add) + " -" +
+                      std::to_string(rem) + "\n```diff\n";
+    const auto num = [&](int v) { return number ? std::to_string(v) : std::string("-1"); };
+    for (const auto& r : rows) {
+        if (r.kind == 'C') out += "C " + num(r.a) + " " + num(r.b) + " | " + r.content + "\n";
+        else if (r.kind == 'D') out += "D " + num(r.a) + " | " + r.content + "\n";
+        else out += "A " + num(r.b) + " | " + r.content + "\n";
+    }
     out += "```\n";
     return out;
 }
@@ -1738,8 +1992,551 @@ inline std::string tool_note(const json& parsed, const std::string& raw_args) {
     return s;
 }
 
+// Map server tool names to short opencode-style labels shown in the activity feed.
+inline std::string tool_display(const std::string& nm) {
+    if (nm == "read_file") return "read";
+    if (nm == "write_file") return "write";
+    if (nm == "edit_file") return "edit";
+    if (nm == "list_dir") return "ls";
+    if (nm == "web_search") return "search";
+    if (nm == "web_fetch") return "fetch";
+    if (nm == "set_workspace") return "cd";
+    return nm;
+}
+
+// "+A -D" line-change summary for file-modifying tools (empty for the rest).
+inline std::string tool_stats(const std::string& nm, const json& parsed) {
+    if (!parsed.is_object()) return {};
+    if (nm == "edit_file") {
+        const auto df = line_diff(parsed.value("old_string", std::string()),
+                                parsed.value("new_string", std::string()));
+        int add = 0, del = 0;
+        for (const auto& l : df) {
+            if (!l.empty() && l[0] == '+') ++add;
+            else if (!l.empty() && l[0] == '-') ++del;
+        }
+        return "+" + std::to_string(add) + " -" + std::to_string(del);
+    }
+    if (nm == "write_file") {
+        const std::string c = parsed.value("content", std::string());
+        int lines = 0;
+        for (char ch : c)
+            if (ch == '\n') ++lines;
+        if (!c.empty() && c.back() != '\n') ++lines;
+        return "+" + std::to_string(lines);
+    }
+    return {};
+}
+
+// Color a "+A -D" stat string: additions green, deletions red.
+inline std::string color_stats(const std::string& s) {
+    std::string out;
+    for (char ch : s) {
+        if (ch == '+') out += C::green;
+        else if (ch == '-') out += C::red;
+        out += ch;
+    }
+    return out + C::reset;
+}
+
+// Deterministic FNV-1a hash — same input always hashes the same, so a tab's
+// gradient color can be "random" yet stable across restarts (tab ids persist).
+inline unsigned long long fnv1a(const std::string& s) {
+    unsigned long long h = 1469598103934665603ULL;
+    for (const char* p = s.c_str(); *p; ++p) {
+        h ^= (unsigned char)(*p);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+// Calm peak color for a tab's animated gradient, derived from its persisted id:
+// each tab gets its own hue, but the same tab always gets the same hue. Hues are
+// confined to one cool blue→violet band (not the full 360° wheel) so the tabs read
+// as one spectrum instead of a rainbow.
+inline void tab_peak_rgb(const std::string& id, int& r, int& g, int& b) {
+    const int hue = 205 + (int)(fnv1a(id) % 70);  // 205..274 — azure→blue→violet
+    const int s = 420;                       // saturation ‰ (0.42) — calm, not neon
+    const int v = 200;                       // peak brightness on the 0..255 channel scale
+    const int hh = hue / 60;                 // HSV sector 0..5
+    const int f = (hue % 60) * 1000 / 60;    // fraction within the sector, ‰
+    const int p = v * (1000 - s) / 1000;
+    const int q = v * (1000 - s * f / 1000) / 1000;
+    const int t = v * (1000 - s * (1000 - f) / 1000) / 1000;
+    switch (hh) {
+        case 0: r = v; g = t; b = p; break;
+        case 1: r = q; g = v; b = p; break;
+        case 2: r = p; g = v; b = t; break;
+        case 3: r = p; g = q; b = v; break;
+        case 4: r = t; g = p; b = v; break;
+        default: r = v; g = p; b = q; break;
+    }
+}
+
+// Busy-tab background: one soft band of light drifts slowly left→right→left
+// (ping-pong) across the tab — a single wave, no fast repeating pattern. The
+// peak color is assigned per tab from its id (see tab_peak_rgb).
+// Pure integer arithmetic (no <cmath>). UTF-8 aware: per displayed character.
+inline std::string gradient_bg(const std::string& s, long now_ms, int ar, int ag, int ab,
+                               bool dim_last = false) {
+    const int dr = 38, dg = 42, db = 56;  // base — dark slate, matches the strip
+    int n = 0;
+    for (std::size_t k = 0; k < s.size();) {
+        const unsigned char c = (unsigned char)s[k];
+        std::size_t len = 1;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        if (k + len > s.size()) len = 1;
+        k += len;
+        ++n;
+    }
+    if (n < 1) n = 1;
+    // Ping-pong sweep: the band travels left->right, then back right->left, at a
+    // calm constant speed (~1 col / 256 ms). A triangle wave keeps the band on
+    // screen the whole time -- no off-screen gap -- so the tab always reads alive.
+    const long travel = (long)n * 256;             // one-way distance, in 1/256 cols
+    const long period = (travel > 0) ? 2 * travel : 1;
+    const long pos = now_ms % period;              // speed: 1 unit per ms
+    const long center = (pos < travel) ? pos : (period - pos);
+    std::string out;
+    std::size_t i = 0;
+    int col = 0;
+    while (i < s.size()) {
+        const unsigned char c = (unsigned char)s[i];
+        std::size_t len = 1;
+        if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        if (i + len > s.size()) len = 1;
+        long d = (long)col * 256 - center;
+        if (d < 0) d = -d;
+        int v = 0;
+        if (d < 768) v = 1000 - (int)(d * 1000 / 768);  // soft single hump
+        const int r = dr + (ar - dr) * v / 1000;
+        const int g = dg + (ag - dg) * v / 1000;
+        const int b = db + (ab - db) * v / 1000;
+        if (dim_last && col == n - 1) out += "\033[2m";  // dim the trailing × glyph
+        out += "\033[48;2;" + std::to_string(r) + ";" + std::to_string(g) + ";" +
+               std::to_string(b) + "m";
+        out.append(s, i, len);
+        i += len;
+        ++col;
+    }
+    return out;
+}
+
 // Render markdown into ANSI-colored lines wrapped to `width`. Preserves paragraph
 // breaks, code fences, headings, lists, blockquotes, and inline bold/italic/code.
+// A link detected inside a rendered markdown line: visible column span
+// [col0, col1) (0-based, col1 exclusive) plus the link target text.
+struct MdLink {
+    int col0;
+    int col1;
+    std::string url;
+};
+// A link mapped to the screen: row (1-based) + column span, for click hit-testing.
+struct ClickLink {
+    int row;
+    int col0;
+    int col1;
+    std::string url;
+};
+
+// Scan one rendered (ANSI-colored) line for links — http(s)/ftp/file URLs and
+// absolute/~ paths — wrap each in underline + link blue, and record its visible
+// column span. ANSI escapes pass through untouched; a link never spans an escape.
+std::string style_md_links(const std::string& s, std::vector<MdLink>& out) {
+    if (s.find("http") == std::string::npos && s.find("ftp") == std::string::npos &&
+        s.find("file:") == std::string::npos && s.find('/') == std::string::npos)
+        return s;  // no link candidate at all
+    const std::string ON = "\033[4;38;2;92;156;245m";  // underline + #5c9cf5
+    const std::string OFF = "\033[24;39m";             // underline off, default fg
+    auto is_scheme = [&](std::size_t i) {
+        return s.compare(i, 8, "https://") == 0 || s.compare(i, 7, "http://") == 0 ||
+               s.compare(i, 7, "file://") == 0 || s.compare(i, 6, "ftp://") == 0;
+    };
+    std::string res;
+    res.reserve(s.size() + 32);
+    std::size_t i = 0, vis = 0;
+    char prev = 0;  // last visible byte (0 = line start)
+    auto alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    while (i < s.size()) {
+        if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '[') {  // copy an escape verbatim
+            std::size_t j = i + 2;
+            while (j < s.size() && !(s[j] >= 0x40 && s[j] <= 0x7E)) ++j;
+            if (j < s.size()) ++j;
+            res.append(s, i, j - i);
+            i = j;
+            continue;
+        }
+        bool cand = false, is_path = false;
+        if (prev == 0 || !alnum(prev)) {  // only at a token boundary
+            if (is_scheme(i)) cand = true;
+            else if ((s[i] == '/' && prev != '<') ||  // a `/` right after '<' closes a tag (</tag>), not a path
+                     (s[i] == '~' && i + 1 < s.size() && s[i + 1] == '/')) {
+                cand = true;
+                is_path = true;
+            }
+        }
+        if (cand) {
+            std::size_t j = i;
+            while (j < s.size()) {
+                const char c = s[j];
+                if (j + 1 < s.size() && c == '\033' && s[j + 1] == '[') break;  // escape ends it
+                if ((unsigned char)c <= ' ') break;                             // whitespace/control
+                if (c == '<' || c == '>' || c == '"' || c == '\'' || c == ')' || c == ']') break;
+                ++j;
+            }
+            while (j > i && (s[j - 1] == '.' || s[j - 1] == ',' || s[j - 1] == ';' ||
+                             s[j - 1] == ':' || s[j - 1] == '!' || s[j - 1] == '?'))
+                --j;  // trim trailing sentence punctuation
+            const std::size_t len = j - i;
+            bool ok = len > 0;
+            if (is_path && ((s[i] == '/' && len < 2) || (s[i] == '~' && len < 3))) ok = false;
+            if (ok) {
+                const std::string url = s.substr(i, len);
+                const int w = (int)disp_width(url);
+                res += ON;
+                res.append(s, i, len);
+                res += OFF;
+                out.push_back({(int)vis, (int)(vis + w), url});
+                vis += w;
+                prev = s[j - 1];
+                i = j;
+                continue;
+            }
+        }
+        {  // copy one UTF-8 character
+            const unsigned char c0 = (unsigned char)s[i];
+            std::size_t len = 1;
+            if ((c0 & 0xE0) == 0xC0) len = 2;
+            else if ((c0 & 0xF0) == 0xE0) len = 3;
+            else if ((c0 & 0xF8) == 0xF0) len = 4;
+            if (i + len > s.size()) len = 1;
+            res.append(s, i, len);
+            prev = s[i];
+            ++vis;
+            i += len;
+        }
+    }
+    return res;
+}
+
+// ── rich code view ──────────────────────────────────────────────────────────
+// Code fences (```lang … ```) render as a contained card: dark background, a
+// dimmed line-number gutter, and lightweight syntax colouring (strings,
+// comments, numbers, keywords). The highlighter is deliberately conservative —
+// worst case is a slightly off colour, never mangled code.
+
+namespace codehl {
+
+inline bool lang_hashes_comments(const std::string& lang) {
+    static const char* const kHash[] = {"python", "python", "py",  "python3", "py3", "ruby",
+                                        "rb",     "sh",      "shell", "bash",  "zsh", "fish",
+                                        "yaml",   "yml",     "toml", "perl",   "R",   "r",
+                                        "makefile", "make", "dockerfile", "dockerfile", "elixir",
+                                        "ex",     "exs",     "julia", "nim",   "npm", "npm"};
+    for (const char* l : kHash)
+        if (lang == l) return true;
+    return false;
+}
+
+inline bool is_keyword(const std::string& w) {
+    static const char* const kKw[] = {
+        "if",   "else",   "elif",   "then",   "return", "for",    "while",  "do",
+        "break", "continue", "switch", "case", "default", "goto",  "class",  "struct",
+        "enum", "typedef", "union", "const",  "static", "void",   "bool",   "boolean",
+        "int",  "float",  "double", "char",   "long",   "short",  "unsigned", "signed",
+        "sizeof", "new",  "delete", "this",   "super",  "public", "private", "protected",
+        "virtual", "override", "final", "abstract", "template", "namespace", "using",
+        "import", "export", "def",  "lambda", "None",   "True",   "False",  "true",
+        "false", "nil",   "null",   "optional", "function", "fn",  "func",   "var",
+        "let",  "mut",    "ref",    "async",  "await",  "yield",  "try",    "catch",
+        "except", "throw", "throws", "finally", "raise", "match", "impl",   "trait",
+        "pub",  "crate",  "mod",    "defer",  "go",     "chan",   "interface", "package",
+        "require", "module", "typeof", "instanceof", "operator", "friend", "explicit",
+        "mutable", "auto", "inline", "extern", "register", "volatile", "sealed"};
+    for (const char* k : kKw)
+        if (w == k) return true;
+    return false;
+}
+
+}  // namespace codehl
+
+inline bool hl_id_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+inline bool hl_id_body(char c) { return hl_id_start(c) || (c >= '0' && c <= '9'); }
+
+struct CodeHlState { bool in_block = false; };  // carries /* */ state across lines
+
+// Colour one source line. `st` carries block-comment state across lines and is
+// updated in place. Conservative: strings, comments, numbers, keywords; everything
+// else passes through in the default foreground.
+std::string highlight_code_line(const std::string& ln, CodeHlState& st, const std::string& lang) {
+    if (!g_color) return ln;
+    const std::string DIM = "\033[38;2;110;114;118m";   // comments
+    const std::string STR = "\033[38;2;127;216;143m";  // strings
+    const std::string NUM = "\033[38;2;245;167;66m";  // numbers
+    const std::string KW  = "\033[38;2;157;124;216m";  // keywords
+    const std::string R   = "\033[0m";
+    std::string out;
+    out.reserve(ln.size() + 16);
+    auto seg = [&](const char* col, const std::string& s) { out += col; out += s; out += "\033[39m"; };
+    std::size_t i = 0, n = ln.size();
+    while (i < n) {
+        if (st.in_block) {
+            const std::size_t e = ln.find("*/", i);
+            if (e == std::string::npos) { seg(DIM.c_str(), ln.substr(i)); i = n; }
+            else { seg(DIM.c_str(), ln.substr(i, e + 2 - i)); i = e + 2; st.in_block = false; }
+            continue;
+        }
+        const char c = ln[i];
+        if (c == '/' && i + 1 < n && ln[i + 1] == '/') { seg(DIM.c_str(), ln.substr(i)); break; }
+        if (c == '/' && i + 1 < n && ln[i + 1] == '*') {
+            const std::size_t e = ln.find("*/", i + 2);
+            if (e == std::string::npos) { seg(DIM.c_str(), ln.substr(i)); st.in_block = true; break; }
+            seg(DIM.c_str(), ln.substr(i, e + 2 - i)); i = e + 2; continue;
+        }
+        if (c == '-' && i + 1 < n && ln[i + 1] == '-') { seg(DIM.c_str(), ln.substr(i)); break; }
+        if (c == '#' && codehl::lang_hashes_comments(lang)) { seg(DIM.c_str(), ln.substr(i)); break; }
+        if (c == '"' || c == '\'' || c == '`') {
+            const char q = c;
+            std::size_t j = i + 1;
+            while (j < n) {
+                if (ln[j] == '\\') { j += 2; continue; }
+                if (ln[j] == q) { ++j; break; }
+                ++j;
+            }
+            seg(STR.c_str(), ln.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (c >= '0' && c <= '9') {
+            std::size_t j = i;
+            while (j < n && ((ln[j] >= '0' && ln[j] <= '9') || ln[j] == '.' || ln[j] == '_' ||
+                   ln[j] == 'x' || ln[j] == 'X' || (ln[j] >= 'a' && ln[j] <= 'f') ||
+                   (ln[j] >= 'A' && ln[j] <= 'F'))) ++j;
+            seg(NUM.c_str(), ln.substr(i, j - i));
+            i = j;
+            continue;
+        }
+        if (hl_id_start(c)) {
+            std::size_t j = i;
+            while (j < n && hl_id_body(ln[j])) ++j;
+            const std::string w = ln.substr(i, j - i);
+            if (codehl::is_keyword(w)) seg(KW.c_str(), w);
+            else out += w;
+            i = j;
+            continue;
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+// Collapse state for code views: keys (content hashes) of blocks the user has
+// expanded. Long blocks start collapsed; this tracks the exceptions. Session-scoped.
+std::set<std::string> g_code_expanded;
+// render_md's side channel: each entry is (output-line index, block key) for a code
+// block's expand/collapse toggle, consumed by the draw loop right after the call.
+std::vector<std::pair<int, std::string>> g_code_toggles;
+// Each rendered code block's (first output-line index, height, key), so a click anywhere
+// inside the block can activate live-edit mode for it.
+std::vector<std::array<int, 2>> /*placeholder*/ g_code_block_dummy;
+struct CodeBlockRegion { int start; int height; std::string key; };
+std::vector<CodeBlockRegion> g_code_blocks;
+
+// Live in-place code editing. When a code block is activated (clicked), its content is
+// loaded here and edited composer-style; render_code_block renders `buf` instead of the
+// original lines while `key` matches, drawing a cursor at `caret`.
+struct CodeEdit {
+    bool active = false;
+    std::string key;          // block identity (content hash) this edit belongs to
+    std::string buf;          // edited content
+    std::size_t caret = 0;    // byte offset into buf
+    std::vector<std::string> undo, redo;  // buf snapshots
+    std::string path;         // file to save to (when known)
+    void push_undo() { undo.push_back(buf); if (undo.size() > 200) undo.erase(undo.begin()); redo.clear(); }
+};
+CodeEdit g_code_edit;
+
+// Renders a buffered code fence as a contained card: dark card background, a dimmed
+// line-number gutter, and syntax-coloured source. Mirrors the diff card so code and
+// diffs read as the same family of views. Blocks longer than kCodeCollapseAt are
+// collapsible: collapsed they show the first kCodePreview lines plus a toggle row;
+// `key` identifies the block against `expanded`, and the toggle row's index (within
+// the returned vector) is written to *toggle_row, or -1 when not collapsible.
+std::vector<std::string> render_code_block(const std::vector<std::string>& lines,
+                                           const std::string& lang, int width,
+                                           const std::set<std::string>& expanded,
+                                           const std::string& key, int* toggle_row) {
+    *toggle_row = -1;
+    if (lines.empty() || width < 8) return {};
+    constexpr std::size_t kCodeCollapseAt = 14, kCodePreview = 6;
+    const bool collapsible = lines.size() > kCodeCollapseAt;
+    const bool is_open = !collapsible || expanded.count(key) > 0;
+    const std::size_t shown = (collapsible && !is_open) ? kCodePreview : lines.size();
+    int numw = 0;
+    for (std::size_t t = lines.size(); t > 0; t /= 10) ++numw;
+    if (numw == 0) numw = 1;
+    const std::string box = md_diff_box_bg();
+    const std::string R = "\033[0m";
+    const int pad = 1;                 // card side padding
+    const int gutter = numw + 1;       // line number + trailing space
+    const int code_w = width - 2 * pad - gutter - 1;
+    std::vector<std::string> out;
+    out.push_back(box + std::string((size_t)width, ' ') + R);  // top margin
+    CodeHlState st;
+    for (std::size_t i = 0; i < shown; ++i) {
+        const std::string num = std::to_string(i + 1);
+        const std::string padnum = std::string(numw - num.size(), ' ') + num;
+        std::string hl = highlight_code_line(lines[i], st, lang);
+        if (code_w > 0 && (int)disp_width(hl) > code_w)
+            hl = clip_cols(hl, (size_t)(code_w - 1)) + "…";
+        std::string line = box + std::string((size_t)pad, ' ') +
+                           "\033[2m" + padnum + "\033[22m" + " " + hl;
+        const int vis = pad + numw + 1 + (int)disp_width(hl);
+        if (vis < width) line += std::string((size_t)(width - vis), ' ');
+        line += R;
+        out.push_back(line);
+    }
+    if (collapsible) {
+        const std::string label =
+            is_open ? std::string("▾  click to collapse")
+                    : "▸  +" + std::to_string(lines.size() - kCodePreview) + " lines  ·  click to expand";
+        std::string line = box + std::string((size_t)pad, ' ') + std::string(C::dim) + label;
+        const int vis = pad + (int)disp_width(label);
+        if (vis < width) line += std::string((size_t)(width - vis), ' ');
+        line += C::reset + R;
+        out.push_back(line);
+        *toggle_row = (int)out.size() - 1;
+    }
+    out.push_back(box + std::string((size_t)width, ' ') + R);  // bottom margin
+    return out;
+}
+
+// Renders a buffered ```diff block (the wire format emitted by format_edit_diff) as
+// a contained code card. When the available width is >= 100 columns — opencode's
+// MIN_SPLIT_WIDTH — it lays the diff out as two side-by-side columns (old file left,
+// new on the right), each with its own dimmed line-number gutter; removed lines get a
+// maroon band on the left, added lines an olive band on the right. Narrower widths fall
+// back to a single banded column. The whole block sits on a dark card with side padding
+// so the code reads as a distinct view rather than floating text.
+std::vector<std::string> render_diff_block(const std::vector<std::string>& lines, int width) {
+    struct Entry { char kind; int oldn, newnum; std::string content; };
+    std::vector<Entry> es;
+    for (const auto& ln : lines) {
+        Entry e{'C', -1, -1};
+        if (ln.size() > 1 && (ln[0] == 'C' || ln[0] == 'D' || ln[0] == 'A') && ln[1] == ' ') {
+            const std::size_t bar = ln.find('|');
+            const std::string head = (bar == std::string::npos) ? ln.substr(1) : ln.substr(1, bar - 1);
+            e.content = (bar == std::string::npos) ? std::string() : ln.substr(bar + 1);
+            std::vector<long> nums;  // integer fields before the '|'
+            long cur = 0;
+            bool in = false;
+            for (char c : head) {
+                if (c >= '0' && c <= '9') { cur = cur * 10 + (c - '0'); in = true; }
+                else { if (in) { nums.push_back(cur); cur = 0; in = false; } }
+            }
+            if (in) nums.push_back(cur);
+            e.kind = ln[0];
+            if (e.kind == 'C' && nums.size() >= 2) { e.oldn = (int)nums[0]; e.newnum = (int)nums[1]; }
+            else if (e.kind == 'D' && nums.size() >= 1) { e.oldn = (int)nums[0]; e.newnum = (int)nums[0]; }
+            else if (e.kind == 'A' && nums.size() >= 1) { e.newnum = (int)nums[0]; e.oldn = (int)nums[0]; }
+        } else {
+            // plain unified line (model-authored): sign + content, no numbering
+            e.kind = (ln.empty() || ln[0] == ' ') ? 'C' : (ln[0] == '-' ? 'D' : (ln[0] == '+' ? 'A' : 'C'));
+            e.content = ln.empty() ? std::string() : ln.substr(1);
+        }
+        es.push_back(e);
+    }
+    if (es.empty() || width < 12) return {};
+
+    int numw = 1;
+    for (const auto& e : es) {
+        if (e.oldn >= 0) numw = std::max(numw, (int)std::to_string(e.oldn).size());
+        if (e.newnum >= 0) numw = std::max(numw, (int)std::to_string(e.newnum).size());
+    }
+    const std::string box = md_diff_box_bg();
+    const std::string addbg = md_diff_add_bg();
+    const std::string delbg = md_diff_del_bg();
+    const std::string R = "\033[0m";
+    std::vector<std::string> out;
+    const auto cardrow = [&]() { return box + std::string((size_t)width, ' ') + R; };
+    out.push_back(cardrow());  // top margin of the card
+
+    const auto clipnum = [&](int n) {
+        if (n < 0) return std::string((size_t)numw, ' ');
+        const std::string s = std::to_string(n);
+        return std::string((size_t)numw - s.size(), ' ') + s;
+    };
+    const auto clip = [](const std::string& s, int w) {
+        if (w <= 0) return std::string();
+        if ((int)disp_width(s) <= w) return s;
+        return clip_cols(s, (size_t)(w - 1)) + "…";
+    };
+
+    const bool split = width >= 100;  // opencode's MIN_SPLIT_WIDTH
+    if (split) {
+        const int pad = 1, gap = 3;
+        const int pane_w = (width - 2 * pad - gap) / 2;
+        const int right_pad = width - pad - gap - 2 * pane_w;  // absorb remainder → card is exactly `width`
+        const int code_w = pane_w - numw - 2;  // room for "<num> <content>"
+        const auto cell = [&](int num, const std::string& content, const std::string& bg) {
+            const std::string c = clip(content, code_w);
+            std::string s = bg + " " + "\033[2m" + clipnum(num) + "\033[22m" + " " + c;
+            const int vis = 1 + numw + 1 + (int)disp_width(c);
+            if (vis < pane_w) s += std::string((size_t)(pane_w - vis), ' ');
+            return s;
+        };
+        const auto blankcell = [&]() { return box + std::string((size_t)pane_w, ' '); };
+        for (std::size_t i = 0; i < es.size();) {
+            if (es[i].kind == 'C') {  // context: same content, both columns
+                out.push_back(box + std::string(pad, ' ') +
+                              cell(es[i].oldn, es[i].content, box) +
+                              box + std::string(gap, ' ') +
+                              cell(es[i].newnum, es[i].content, box) +
+                              box + std::string(right_pad, ' ') + R);
+                ++i;
+            } else {  // a run of removes/adds: pair them row by row
+                std::vector<const Entry*> dels, adds;
+                while (i < es.size() && es[i].kind != 'C') {
+                    (es[i].kind == 'D' ? dels : adds).push_back(&es[i]);
+                    ++i;
+                }
+                const std::size_t n = std::max(dels.size(), adds.size());
+                for (std::size_t r = 0; r < n; ++r) {
+                    const std::string L = r < dels.size() ? cell(dels[r]->oldn, dels[r]->content, delbg) : blankcell();
+                    const std::string Rt = r < adds.size() ? cell(adds[r]->newnum, adds[r]->content, addbg) : blankcell();
+                    out.push_back(box + std::string(pad, ' ') + L + box + std::string(gap, ' ') + Rt +
+                                  box + std::string(right_pad, ' ') + R);
+                }
+            }
+        }
+    } else {
+        // single-column fallback: banded lines on the card
+        for (const auto& e : es) {
+            const std::string bg = (e.kind == 'D') ? delbg : (e.kind == 'A') ? addbg : box;
+            const char marker = (e.kind == 'D') ? '-' : (e.kind == 'A') ? '+' : ' ';
+            const int n = (e.kind == 'A') ? e.newnum : e.oldn;
+            const std::string c = clip(e.content, width - numw - 6);
+            std::string line = bg + " " + std::string(1, marker) + " " +
+                               "\033[2m" + clipnum(n) + "\033[22m" + " | " + c;
+            const int vis = 1 + 1 + 1 + numw + 3 + (int)disp_width(c);
+            if (vis < width) line += std::string((size_t)(width - vis), ' ');
+            line += R;
+            out.push_back(line);
+        }
+    }
+    out.push_back(cardrow());  // bottom margin of the card
+    return out;
+}
+
 std::vector<std::string> render_md(const std::string& text, int width) {
     std::vector<std::string> out;
     std::vector<std::string> src;
@@ -1758,32 +2555,46 @@ std::vector<std::string> render_md(const std::string& text, int width) {
     }
     bool fence = false;
     bool diff_fence = false;
+    std::string fence_lang;             // language tag of the open fence
+    std::vector<std::string> diff_buf;  // collects ```diff lines for render_diff_block
+    std::vector<std::string> code_buf;  // collects plain code-fence lines for render_code_block
+    g_code_toggles.clear();             // repopulated below; the draw loop consumes it per call
     for (std::size_t si = 0; si < src.size(); ++si) {
         const std::string& ln = src[si];
         if (ln.rfind("```", 0) == 0) {
             if (fence) {
+                if (diff_fence) {
+                    if (!diff_buf.empty())
+                        for (const auto& s : render_diff_block(diff_buf, width)) out.push_back(s);
+                    diff_buf.clear();
+                } else if (!code_buf.empty()) {
+                    std::string joined;
+                    for (const auto& c : code_buf) { joined += c; joined += '\n'; }
+                    const std::string key = std::to_string(std::hash<std::string>{}(joined));
+                    int toggle_rel = -1;
+                    auto block = render_code_block(code_buf, fence_lang, width, g_code_expanded, key, &toggle_rel);
+                    const int base = (int)out.size();
+                    for (const auto& s : block) out.push_back(s);
+                    if (toggle_rel >= 0) g_code_toggles.push_back({base + toggle_rel, key});
+                    code_buf.clear();
+                }
                 fence = false;
                 diff_fence = false;
+                fence_lang.clear();
             } else {
                 fence = true;
                 std::string lang = ln.substr(3);
                 std::size_t b = 0, e = lang.size();
                 while (b < e && lang[b] == ' ') ++b;
                 while (e > b && lang[e - 1] == ' ') --e;
-                diff_fence = (lang.substr(b, e - b) == "diff");
+                fence_lang = lang.substr(b, e - b);
+                diff_fence = (fence_lang == "diff");
             }
             continue;
         }
         if (fence) {
-            if (diff_fence) {
-                std::string colored;
-                if (!ln.empty() && ln[0] == '+') colored = md_diff_add(ln);
-                else if (!ln.empty() && ln[0] == '-') colored = md_diff_del(ln);
-                else colored = ln;
-                for (const auto& w : wrap_ansi(colored, width)) out.push_back(w);
-            } else {
-                for (const auto& w : wrap_ansi(md_dim(ln), width)) out.push_back(w);
-            }
+            if (diff_fence) diff_buf.push_back(ln);  // rendered as a block once the fence closes
+            else code_buf.push_back(ln);
             continue;
         }
         if (ln.empty()) {
@@ -1848,6 +2659,20 @@ std::vector<std::string> render_md(const std::string& text, int width) {
         }
         for (const auto& w : wrap_ansi(md_inline(ln), width)) out.push_back(w);
     }
+    if (fence) {  // unterminated fence: flush whatever we buffered
+        if (diff_fence) {
+            for (const auto& s : render_diff_block(diff_buf, width)) out.push_back(s);
+        } else if (!code_buf.empty()) {
+            std::string joined;
+            for (const auto& c : code_buf) { joined += c; joined += '\n'; }
+            const std::string key = std::to_string(std::hash<std::string>{}(joined));
+            int toggle_rel = -1;
+            auto block = render_code_block(code_buf, fence_lang, width, g_code_expanded, key, &toggle_rel);
+            const int base = (int)out.size();
+            for (const auto& s : block) out.push_back(s);
+            if (toggle_rel >= 0) g_code_toggles.push_back({base + toggle_rel, key});
+        }
+    }
     if (out.empty()) out.push_back("");
     return out;
 }
@@ -1880,23 +2705,42 @@ struct Key {
                 Enter, NewLine, Backspace, Delete, Esc, Char, WheelUp, WheelDown, MouseDown,
                 MouseRightDown, Paste } code = None;
     char ch = 0;
+    bool shift = false;  // Shift held with a Ctrl+letter (kitty protocol); distinguishes Ctrl+Shift+Z
     int mx = 0;
     int my = 0;
     std::string paste;  // bracketed-paste payload; empty for keyboard-initiated paste
 };
 
 bool read_key(Key& k) {
+    // One-byte pushback: when an ESC turns out not to start a sequence (e.g. the
+    // user pressed Esc then an arrow quickly), the byte after the ESC is pushed
+    // back so the next read_key() decodes it instead of leaking "[B" into input.
+    static int g_kb_pushback = -1;
     unsigned char c = 0;
-    const ssize_t r = read(STDIN_FILENO, &c, 1);
-    if (r != 1) {
-        if (r == 0 || (r < 0 && errno == EINTR)) { k.code = Key::None; return true; }  // tick/resize: repaint
-        return false;  // EOF/error
+    if (g_kb_pushback >= 0) {
+        c = (unsigned char)g_kb_pushback;
+        g_kb_pushback = -1;
+    } else {
+        const ssize_t r = read(STDIN_FILENO, &c, 1);
+        if (r != 1) {
+            if (r == 0 || (r < 0 && errno == EINTR)) { k.code = Key::None; return true; }  // tick/resize: repaint
+            return false;  // EOF/error
+        }
     }
     if (c == 27) {
         unsigned char c2 = 0, c3 = 0;
-        if (read(STDIN_FILENO, &c2, 1) != 1) { k.code = Key::None; return true; }
+        const ssize_t r2 = read(STDIN_FILENO, &c2, 1);
+        if (r2 != 1) {
+            // No second byte within the VTIME window: this was a standalone Esc.
+            k.code = Key::Esc;
+            return true;
+        }
         if (c2 == '\r') { k.code = Key::NewLine; return true; }  // Alt+Enter
-        if (c2 != '[' && c2 != 'O') { k.code = Key::Esc; return true; }
+        if (c2 != '[' && c2 != 'O') {
+            k.code = Key::Esc;
+            g_kb_pushback = c2;  // not a sequence: let the next read_key() see it
+            return true;
+        }
         if (read(STDIN_FILENO, &c3, 1) != 1) { k.code = Key::None; return true; }
         if (c2 == '[' && c3 == 'Z') { k.code = Key::ShiftTab; return true; }
         if (c2 == '[' && c3 == 'M') {  // X10 mouse (legacy): ESC [ M <btn> <col> <row>
@@ -1970,9 +2814,11 @@ bool read_key(Key& k) {
                 if (code == 13) { k.code = (shift || alt) ? Key::NewLine : Key::Enter; return true; }
                 if (code == 127) { k.code = Key::Backspace; return true; }
                 if (code == 27) { k.code = Key::Esc; return true; }
-                if (code == 9) { k.code = Key::None; return true; }  // Tab: unused
-                if (ctrl && code >= 'a' && code <= 'z') {
-                    const int ctl = code - 96;
+                if (code == 9) { k.code = Key::Char; k.ch = 9; return true; }  // Tab: slash-menu completion
+                if (ctrl && ((code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z'))) {
+                    const int lower = (code >= 'A' && code <= 'Z') ? code + 32 : code;
+                    const int ctl = lower - 96;
+                    k.shift = shift;  // lets the app tell Ctrl+Shift+X from Ctrl+X (redo, etc.)
                     if (ctl == 10) k.code = Key::NewLine;  // Ctrl+J
                     else if (ctl == 22) k.code = Key::Paste;  // Ctrl+V
                     else { k.code = Key::Char; k.ch = (char)ctl; }
@@ -2123,6 +2969,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     st.cwd = std::filesystem::current_path(ec).string();
     const std::string home = home_dir();
     if (st.cwd.rfind(home, 0) == 0) st.cwd = "~" + st.cwd.substr(home.size());
+    const std::string launch_cwd = st.cwd;  // fallback for tabs with no saved workspace
     {
         FILE* p = popen("git rev-parse --abbrev-ref HEAD 2>/dev/null", "r");
         if (p) {
@@ -2168,6 +3015,48 @@ int run(const Config& cfg, const std::string& resume_path) {
     if (active_tab < 0 || active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
     std::string title;
     int scroll = 0;
+    // undo/redo snapshots of (log, history) taken before each prompt is sent
+    struct Snap {
+        std::vector<Msg> log;
+        std::vector<json> history;
+        int before = 0;  // log size when taken = index the next user message gets
+    };
+    std::vector<Snap> undo_stack, redo_stack;
+    // Composer undo/redo (Ctrl+Z / Ctrl+Shift+Z): snapshots of the draft text,
+    // caret, and paste chips. Independent of the message-level undo_stack above.
+    struct ComposerSnap {
+        std::string input;
+        std::size_t caret = 0;
+        std::vector<std::string> pastes;
+    };
+    std::vector<ComposerSnap> cundo, credoo;
+    auto composer_push_undo = [&]() {
+        cundo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
+        if (cundo.size() > 200) cundo.erase(cundo.begin());
+        credoo.clear();
+    };
+    auto composer_undo = [&]() {
+        if (cundo.empty()) return;
+        credoo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
+        const ComposerSnap s = cundo.back();
+        cundo.pop_back();
+        st.input = s.input;
+        st.caret = s.caret;
+        st.pastes = s.pastes;
+    };
+    auto composer_redo = [&]() {
+        if (credoo.empty()) return;
+        cundo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
+        const ComposerSnap s = credoo.back();
+        credoo.pop_back();
+        st.input = s.input;
+        st.caret = s.caret;
+        st.pastes = s.pastes;
+    };
+    auto composer_reset = [&]() {
+        cundo.clear();
+        credoo.clear();
+    };
     {
         const Tab& t = tabs[active_tab];
         title = t.title;
@@ -2180,6 +3069,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         scroll = t.scroll;
         st.plan_mode = t.plan_mode;
         st.ctx_tokens = t.ctx_tokens;
+        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
     }
     auto stash_current = [&]() {
         Tab& t = tabs[active_tab];
@@ -2193,6 +3083,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         t.scroll = scroll;
         t.plan_mode = st.plan_mode;
         t.ctx_tokens = st.ctx_tokens;
+        t.cwd = st.cwd;
     };
     auto load_active = [&]() {
         const Tab& t = tabs[active_tab];
@@ -2206,12 +3097,16 @@ int run(const Config& cfg, const std::string& resume_path) {
         scroll = t.scroll;
         st.plan_mode = t.plan_mode;
         st.ctx_tokens = t.ctx_tokens;
+        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
+        composer_reset();  // fresh composer undo history for the newly-loaded tab
     };
     auto switch_tab = [&](int i) {
         if (i == active_tab || i < 0 || i >= (int)tabs.size()) return;
         stash_current();
         active_tab = i;
         load_active();
+        undo_stack.clear();
+        redo_stack.clear();
     };
     auto new_tab = [&]() {
         stash_current();
@@ -2221,6 +3116,8 @@ int run(const Config& cfg, const std::string& resume_path) {
         tabs.push_back(t);
         active_tab = (int)tabs.size() - 1;
         load_active();
+        undo_stack.clear();
+        redo_stack.clear();
         g_session_epoch.fetch_add(1);
     };
     auto close_tab = [&](int i) {
@@ -2270,11 +3167,47 @@ int run(const Config& cfg, const std::string& resume_path) {
     };
     std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
     std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
+    std::vector<std::pair<int, int>> user_rows;     // (screen row, msg idx) of sent user messages
+    std::vector<std::pair<int, std::string>> code_rows;  // (screen row, block key) of code-view toggles
     // copy-button hit regions: {screen row, col start, col end, msg idx} of the "[ copy ]" pill
     std::vector<std::array<int, 4>> copy_rows;
+    int copied_msg = -1;  // msg idx whose pill shows the "✓ copied" tick
+    std::chrono::steady_clock::time_point copied_tp{};
+    bool copied_attach = false;  // attachment pill shows the "✓ copied" tick
+    std::chrono::steady_clock::time_point copied_attach_tp{};
+    std::vector<std::array<int, 5>> attach_rows;  // {row, col0, col1, msg idx, kind}
+    std::vector<ClickLink> link_rows;  // clickable links (URLs / file paths) mapped to screen
     int jump_row = -1;                             // row of the "Jump to latest" button (-1 = hidden)
     bool palette = false;
     int pal_sel = 0;
+    bool slash_open = false;       // '/' command menu floating above the composer
+    int slash_sel = 0;             // highlighted menu row
+    std::vector<std::pair<std::string, std::string>> slash_matches;  // filtered commands
+    bool slash_dismissed = false;  // Esc closes the menu until the input changes again
+    std::string slash_dismissed_on;  // input text at dismissal
+    bool sidebar_on = true;          // /sidebar toggles the right sidebar
+    bool settings_open = false;      // /settings overlay
+    int settings_sel = 0;            // highlighted settings row
+    bool settings_add = false;       // inline "add context path" input
+    std::string settings_add_buf;
+    // interactive model picker (/models): search + recents + server models
+    bool model_picker_open = false;
+    std::string mp_query;                 // live search text
+    std::vector<std::string> mp_available;  // ids fetched from /v1/models
+    std::vector<std::string> mp_ids;      // filtered, ordered ids to show
+    std::vector<bool> mp_ids_recent;      // parallel: id came from recents
+    std::vector<std::string> mp_rows;     // "H:label" header or "M:<id>" row
+    std::vector<int> mp_row_idx;          // parallel: index into mp_ids, or -1 for headers
+    int mp_sel = 0;                       // highlighted index into mp_ids
+    bool msg_menu_open = false;      // per-message action menu
+    int msg_menu_msg = -1;           // log index of the target message
+    int msg_menu_sel = 0;            // highlighted menu item
+    int msg_menu_x = 0, msg_menu_y = 0;
+    bool mention_open = false;       // '@' file picker floating above the composer
+    int mention_sel = 0;             // highlighted picker row
+    std::vector<std::string> mention_cands;  // filtered candidate paths
+    bool mention_dismissed = false;  // Esc closes the picker until the token changes
+    std::string mention_dismissed_on;  // token text at dismissal
     bool quit = false;
     std::string busy_status;  // live agent activity for the footer: "Thinking…", "Processing…", "Writing…"
     bool stream_agent = false;    // true while the in-flight stream is the /v1/agent loop
@@ -2291,9 +3224,260 @@ int run(const Config& cfg, const std::string& resume_path) {
     const std::vector<std::pair<std::string, std::string>> pal_cmds = {
         {"new session", "new"},     {"/help", "help"},
         {"/clear", "clear"},        {"/compact", "compact"},
-        {"/models", "models"},      {"/status", "status"},
-        {"/skills", "skills"},      {"/save", "save"},
-        {"/mode", "mode"},        {"/exit", "exit"},
+        {"/models", "models"},      {"/connect", "connect"},
+        {"/webui", "webui"},        {"/status", "status"},
+        {"/settings", "settings"},  {"/skills", "skills"},
+        {"/save", "save"},          {"/mode", "mode"},
+        {"/exit", "exit"},
+    };
+
+    // '/' menu entries: {command, description}. The menu opens whenever the
+    // composer starts with '/' and narrows as you type (opencode style).
+    const std::vector<std::pair<std::string, std::string>> slash_cmds = {
+        {"compact", "summarize the conversation into a recap"},
+        {"models", "list models the server offers"},
+        {"model", "switch the active model"},
+        {"connect", "check or change the server connection"},
+        {"webui", "open the web UI in a browser"},
+        {"status", "server and KV cache status"},
+        {"clear", "clear this conversation"},
+        {"mode", "toggle plan / build mode"},
+        {"undo", "undo the last exchange"},
+        {"redo", "redo an undone exchange"},
+        {"rename", "rename this session"},
+        {"share", "copy the transcript to the clipboard"},
+        {"editor", "edit the prompt in $EDITOR"},
+        {"history", "list saved sessions"},
+        {"sidebar", "show or hide the sidebar"},
+        {"skills", "list loaded skills"},
+        {"add", "add a file or directory to context"},
+        {"save", "save the session to a file"},
+        {"settings", "open the settings overlay"},
+        {"new", "open a new session tab"},
+        {"help", "show all commands"},
+        {"exit", "quit sophia"},
+    };
+
+    auto to_lower = [](std::string s) {
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32;
+        return s;
+    };
+    // prefix matches first, then substring matches; empty query keeps master order
+    auto slash_filter = [&](const std::string& query) {
+        std::vector<std::pair<std::string, std::string>> out;
+        const std::string q = to_lower(query);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& e : slash_cmds) {
+                const std::string name = to_lower(e.first);
+                const bool hit = q.empty()
+                                    ? pass == 0
+                                    : pass == 0 ? name.rfind(q, 0) == 0
+                                                          : name.find(q) != std::string::npos;
+                if (hit) out.push_back(e);
+            }
+        }
+        return out;
+    };
+    // recompute the menu from the composer contents; runs every tick before draw
+    auto sync_slash = [&]() {
+        if (slash_dismissed && st.input != slash_dismissed_on) slash_dismissed = false;
+        slash_open = !slash_dismissed && st.caret >= 1 && !st.input.empty() &&
+                     st.input[0] == '/' && st.input.find(' ') == std::string::npos;
+        if (slash_open) {
+            slash_matches = slash_filter(st.input.substr(1, st.caret - 1));
+            if (slash_sel >= (int)slash_matches.size()) slash_sel = 0;
+        }
+    };
+    // floating box anchored above the composer: full composer width with the
+    // same left ┃ bar as the composer, so it reads as an extension of the input
+    // panel; `bottom` is the row of the menu's bottom border (just above the composer)
+    auto draw_slash_menu = [&](std::string& o, int bottom, int left, int width) {
+        if (!slash_open || width < 6) return;
+        int rows = slash_matches.empty() ? 1 : (int)slash_matches.size();
+        int top = bottom - rows - 1;  // borders at `top` and `top + rows + 1` == bottom
+        if (top < 2) { top = 2; rows = bottom - 3; }
+        if (rows < 1) return;
+        const std::string bar = std::string(C::dim) + "║" + C::reset + C::panel +
+                                std::string((size_t)(width - 2), ' ') +
+                                std::string(C::dim) + "║" + C::reset;
+        o += "\033[" + std::to_string(top) + ";" + std::to_string(left) + "H" + bar;
+        const int avail = width - 4;  // dim ║ borders + 2-space indent
+        for (int i = 0; i < rows; ++i) {
+            std::string row;
+            if (i >= (int)slash_matches.size()) {
+                row = std::string(C::dim) + "no matching commands" + C::reset;
+            } else {
+                const bool sel = i == slash_sel;
+                const std::string& name = slash_matches[(size_t)i].first;
+                const std::string& desc = slash_matches[(size_t)i].second;
+                row = sel ? std::string(C::red) + "▸ " + C::text + "/" + name + C::reset
+                          : std::string(C::dim) + "  /" + name;
+                if (!desc.empty()) row += std::string(C::dim) + "  " + desc + C::reset;
+            }
+            int used = (int)disp_width(row);
+            if (used > avail) {
+                row = clip_cols(row, (std::size_t)(avail - 1)) + "…";
+                used = avail - 1;
+            }
+            const int pad = avail - used > 0 ? avail - used : 0;
+            o += "\033[" + std::to_string(top + 1 + i) + ";" + std::to_string(left) + "H" +
+                 std::string(C::dim) + "║" + C::reset + C::panel + "  " + row +
+                 std::string(C::panel) + std::string((size_t)pad, ' ') +
+                 std::string(C::dim) + "║" + C::reset;
+        }
+        o += "\033[" + std::to_string(bottom) + ";" + std::to_string(left) + "H" + bar;
+    };
+
+    // '@' file picker: the token under the caret, when it starts with '@'
+    auto mention_token = [&]() -> std::string {
+        std::size_t start = st.input.find_last_of(" \n", st.caret > 0 ? st.caret - 1 : 0);
+        start = (start == std::string::npos) ? 0 : start + 1;
+        if (st.caret < start) return "";
+        const std::string tok = st.input.substr(start, st.caret - start);
+        return (!tok.empty() && tok[0] == '@') ? tok : std::string();
+    };
+    // candidates for the query typed after '@': shallow listing when the query
+    // contains '/', otherwise a capped recursive walk of the cwd
+    auto mention_filter = [&](const std::string& query) {
+        std::vector<std::pair<std::string, std::string>> cands;  // {display path, basename}
+        std::error_code ec;
+        const std::size_t sl = query.rfind('/');
+        if (sl != std::string::npos) {
+            const std::string dir = query.substr(0, sl + 1);
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                if (ec) break;
+                const std::string nm = e.path().filename().string();
+                cands.push_back({dir + nm + (e.is_directory() ? "/" : ""), nm});
+            }
+        } else {
+            static const char* k_skip[] = {".git",    "node_modules", "build",      "dist",
+                                           "target",  "__pycache__",  ".venv",      "venv",
+                                           ".tox",    ".mypy_cache",  ".pytest_cache", "coverage",
+                                           ".next",   "vendor",       "third_party"};
+            std::filesystem::recursive_directory_iterator rit(".", ec), end;
+            int visited = 0;
+            for (; rit != end; rit.increment(ec)) {
+                if (++visited > 6000) break;
+                bool skip = false;
+                for (const auto& part : rit->path()) {
+                    const std::string pn = part.string();
+                    for (const char* s : k_skip)
+                        if (pn == s) {
+                            skip = true;
+                            break;
+                        }
+                    if (skip) break;
+                }
+                if (skip) {
+                    if (rit->is_directory(ec)) rit.pop();  // don't descend into junk
+                    continue;
+                }
+                const bool isdir = rit->is_directory(ec);
+                if (!isdir && !rit->is_regular_file(ec)) continue;
+                std::string rel = rit->path().string();  // "./x/y"
+                if (rel.size() > 2) rel = rel.substr(2);
+                cands.push_back({rel + (isdir ? "/" : ""), rit->path().filename().string()});
+                if (cands.size() > 6000) break;
+            }
+        }
+        // rank: basename prefix > basename substring > path substring > fuzzy
+        const std::string q = to_lower(query);
+        const auto fuzzy = [&q](const std::string& s) {
+            if (q.size() < 2) return false;  // single chars: substring rank suffices
+            std::size_t i = 0;
+            for (char c : s)
+                if (i < q.size() && c == q[i]) ++i;
+            return i == q.size();
+        };
+        std::vector<std::pair<int, std::string>> ranked;
+        for (const auto& c : cands) {
+            const std::string bn = to_lower(c.second);
+            int r;
+            if (q.empty()) r = 2;
+            else if (bn.rfind(q, 0) == 0) r = 0;
+            else if (bn.find(q) != std::string::npos) r = 1;
+            else if (to_lower(c.first).find(q) != std::string::npos) r = 1;
+            else if (fuzzy(bn)) r = 2;
+            else continue;
+            ranked.push_back({r, c.first});
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second.size() < b.second.size();
+        });
+        std::vector<std::string> out;
+        for (std::size_t i = 0; i < ranked.size() && i < 12; ++i) out.push_back(ranked[i].second);
+        return out;
+    };
+    // recompute the picker from the composer contents; runs every tick before draw
+    auto sync_mention = [&]() {
+        const std::string tok = mention_token();
+        if (tok.empty()) {
+            mention_open = false;
+            mention_cands.clear();
+            return;
+        }
+        if (mention_dismissed && tok == mention_dismissed_on) {
+            mention_open = false;
+            return;
+        }
+        mention_dismissed = false;
+        mention_open = true;
+        mention_cands = mention_filter(tok.substr(1));
+        if (mention_sel >= (int)mention_cands.size()) mention_sel = 0;
+    };
+    // replace the '@token' with the chosen path; directories stay open for more
+    auto mention_insert = [&](const std::string& path) {
+        const std::string tok = mention_token();
+        const std::size_t start = st.caret - tok.size();
+        const bool is_dir = !path.empty() && path.back() == '/';
+        const std::string ins = is_dir ? "@" + path : "@" + path + " ";
+        composer_push_undo();
+        st.input.replace(start, tok.size(), ins);
+        st.caret = start + ins.size();
+        if (!is_dir) {
+            mention_dismissed = true;
+            mention_dismissed_on = "@" + path;
+            mention_open = false;
+            mention_cands.clear();
+        }
+    };
+    // floating '@' picker box, same style as the slash menu
+    auto draw_mention_menu = [&](std::string& o, int bottom, int left, int width) {
+        if (!mention_open || width < 6) return;
+        int rows = mention_cands.empty() ? 1 : (int)mention_cands.size();
+        int top = bottom - rows - 1;
+        if (top < 2) {
+            top = 2;
+            rows = bottom - 3;
+        }
+        if (rows < 1) return;
+        const std::string bar = std::string(C::dim) + "║" + C::reset + C::panel +
+                                std::string((size_t)(width - 2), ' ') +
+                                std::string(C::dim) + "║" + C::reset;
+        o += "\033[" + std::to_string(top) + ";" + std::to_string(left) + "H" + bar;
+        const int avail = width - 4;  // dim ║ borders + 2-space indent
+        for (int i = 0; i < rows; ++i) {
+            std::string row;
+            if (i >= (int)mention_cands.size()) {
+                row = std::string(C::dim) + "no matching files" + C::reset;
+            } else {
+                const bool sel = i == mention_sel;
+                row = sel ? std::string(C::red) + "▸ " + C::text + mention_cands[(size_t)i] + C::reset
+                          : std::string(C::dim) + "  " + mention_cands[(size_t)i];
+            }
+            int used = (int)disp_width(row);
+            if (used > avail) {
+                row = clip_cols(row, (std::size_t)(avail - 1)) + "…";
+                used = avail - 1;
+            }
+            const int pad = avail - used > 0 ? avail - used : 0;
+            o += "\033[" + std::to_string(top + 1 + i) + ";" + std::to_string(left) + "H" +
+                 std::string(C::dim) + "║" + C::reset + C::panel + "  " + row +
+                 std::string(C::panel) + std::string((size_t)pad, ' ') +
+                 std::string(C::dim) + "║" + C::reset;
+        }
+        o += "\033[" + std::to_string(bottom) + ";" + std::to_string(left) + "H" + bar;
     };
 
     auto draw = [&]() {
@@ -2301,10 +3485,35 @@ int run(const Config& cfg, const std::string& resume_path) {
         const long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
-        // busy animation: red block comet sweeping left→right (opencode-style), tail fades behind
-        static const char* k_busy[] = {"██····", "▒██···", "·▒██··", "··▒██·", "···▒██"};
-        const int busy_i = (int)((now_ms / 150) % 5);
-        const char* spin = k_busy[busy_i];
+        // Busy indicator: a row of 12 squares with a bright head sweeping back
+        // and forth and a fading green trail behind it (opencode's "knight rider"
+        // motion). The head ping-pongs across the row; cells just behind it fade
+        // through the trail, the rest stay a dim ember.
+        const int k_cells = 12;
+        const int k_trail = 5;
+        const int k_cycle = 2 * (k_cells - 1);
+        const int k_step = (int)((now_ms / 70) % k_cycle);
+        const bool k_right = k_step < k_cells;
+        const int k_head = k_right ? k_step : (k_cycle - k_step);
+        std::string busy_bar;
+        for (int c = 0; c < k_cells; ++c) {
+            const int dist = k_right ? (k_head - c) : (c - k_head);
+            double inten = 0.0;
+            if (dist >= 0 && dist < k_trail) inten = 1.0 - (double)dist / (double)k_trail;
+            // Muted spring-green comet — a deep-ember green rising to a softer,
+            // eye-friendly green head (toned down from the electric version).
+            const int rr = (int)(14 + 44 * inten);
+            const int gg = (int)(46 + 126 * inten);
+            const int bb = (int)(32 + 52 * inten);
+            busy_bar += "\033[38;2;" + std::to_string(rr) + ";" + std::to_string(gg) + ";" +
+                        std::to_string(bb) + "m\u25A0";
+        }
+        busy_bar += "\033[0m";
+        // braille spinner that cycles on the tab owning the in-flight stream
+        static const char* k_tab_spin[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
+                                           "⠴", "⠦", "⠧", "⠇", "⠏"};
+        const char* tab_spin = k_tab_spin[(int)((now_ms / 100) % 10)];
+        const bool any_stream = g_stream_running.load() && !stream_tab_id.empty();
         std::string o;
         // tab bar (row 1): one segment per session; active tab uses the live title, "+" opens a
         // new tab. Shared by the welcome and chat views so the bar is always reachable.
@@ -2319,8 +3528,9 @@ int run(const Config& cfg, const std::string& resume_path) {
                 sum += lw[i];
             }
             std::vector<int> aw = lw;  // allocated widths (shrunk when tight)
-            // fixed chrome: 3 cols/tab (" x "), 3/separator, 3 for the trailing "  +"
-            const long overhead = 3LL * n + 3 * (n > 0 ? n - 1 : 0) + 3;
+            // fixed chrome: 3 cols/tab (" x "), 3/separator, 3 for the trailing "  +",
+            // plus 2 cols for the busy spinner when a stream is in flight
+            const long overhead = 3LL * n + 3 * (n > 0 ? n - 1 : 0) + 3 + (any_stream ? 2 : 0);
             // if everything fits render full labels; otherwise shrink labels
             // (distributed) so no tab is silently dropped
             bool shrink = false;
@@ -2356,14 +3566,33 @@ int run(const Config& cfg, const std::string& resume_path) {
                     label = clip_cols(full, (std::size_t)(aw[i] - 1)) + "…";
                 }
                 const int seg_start = col;
-                o += (active ? std::string("\033[1m") + std::string(C::text) : std::string(C::dim)) +
-                     " " + label + " " + (active ? std::string(C::reset) : std::string());
+                const bool busy_tab = any_stream && tabs[i].id == stream_tab_id;
+                // spinner sits on the LEFT edge of the tab
+                if (busy_tab) {
+                    o += std::string(C::secondary) + tab_spin + " ";
+                    col += 2;
+                }
+                // tab body: the label AND its × close button ride one background —
+                // an animated gradient when busy, a raised tile when active, a
+                // recessed one when idle — so the whole tab reads as a single
+                // physical unit instead of plain text with a floating ×
+                if (busy_tab) {
+                    int pr = 70, pg = 104, pb = 150;  // fallback blue
+                    tab_peak_rgb(tabs[(size_t)i].id, pr, pg, pb);
+                    o += std::string("\033[1m") + C::text +
+                         gradient_bg(" " + label + " × ", now_ms, pr, pg, pb, true) + C::reset;
+                } else if (active) {
+                    o += std::string("\033[48;2;44;46;58m\033[1m") + C::text + " " + label + " " +
+                         std::string(C::dim) + "× " + C::reset;
+                } else {
+                    o += std::string("\033[48;2;28;26;32m") + std::string(C::dim) + " " + label +
+                         " × " + C::reset;
+                }
                 col += 2 + (int)disp_width(label);
                 tab_hits.push_back({seg_start, col, i});  // label click → switch
                 const int x0 = col;
-                o += std::string(C::dim) + "×";
-                col += 1;
-                close_hits.push_back({x0, col, i});  // × click → close tab
+                col += 2;  // × glyph + trailing padding already drawn above, on the tab background
+                close_hits.push_back({x0, col, i});      // × click → close tab
                 if (i + 1 < n) {
                     o += std::string(C::dim) + " │ ";
                     col += 3;
@@ -2479,7 +3708,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                  C::reset + C::panel + std::string((size_t)(cw - 1 > 0 ? cw - 1 : 0), ' ') + C::reset;
             // prompt footer under the box
             const std::string loc = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
-            const std::string hints = "shift+tab agents   ctrl+p commands";
+            const std::string hints = "shift+tab agents   / commands   @ files   ctrl+p";
             o += "\033[" + std::to_string(ctop + w_vis +4) + ";1H" + std::string(cl, ' ') + C::dim + loc;
             if (cw >= (int)loc.size() + (int)hints.size() + 2)
                 o += std::string((size_t)(cw - loc.size() - hints.size()), ' ') + hints;
@@ -2491,6 +3720,8 @@ int run(const Config& cfg, const std::string& resume_path) {
                      std::string((size_t)(W - 2 - (int)ver.size()), ' ') + std::string(C::dim) + ver +
                      C::reset;
             }
+            draw_slash_menu(o, ctop - 1, cl + 1, cw);
+            draw_mention_menu(o, ctop - 1, cl + 1, cw);
             draw_ctx_menu();
             // place the cursor at the caret's line/column inside the (scrolled) composer
             int wcl = w_caret_line - w_first;
@@ -2501,26 +3732,50 @@ int run(const Config& cfg, const std::string& resume_path) {
             write(STDOUT_FILENO, o.data(), o.size());
             return;
         }
-        std::vector<std::string> ilines;
+        // hide the sidebar on narrow/tight terminals so the main pane stays readable
+        const int side_w = (st.log.empty() || W < 100 || !sidebar_on) ? 0 : 30;
+        const int main_w = W - side_w - 1;
+        // Composer input, soft-wrapped to the available width so typing past the edge
+        // flows to the next line instead of clipping. Paste chips stay atomic (never
+        // split). Also tracks the caret's display line/col so the cursor lands on the
+        // right wrapped row. `caret_line`/`first_line` are both in display-row units,
+        // so the scroll + cursor math below is unchanged.
+        const int wrap_w = main_w - 3 > 0 ? main_w - 3 : 1;
+        std::vector<std::string> dlines;
+        int caret_line = 0, caret_col = 0;
         {
+            std::vector<std::string> segs;
             std::string cur;
-            for (char ch : st.input) {
-                if (ch == '\n') { ilines.push_back(chips_display(cur, st.pastes)); cur.clear(); }
-                else cur += ch;
-            }
-            ilines.push_back(chips_display(cur, st.pastes));
-        }
-        const int nl = (int)ilines.size();
-        // caret line/col within the input (computed once; reused for scroll window + cursor)
-        int caret_line = 0, caret_col = 0;  // caret_col = display col within the caret's line
-        {
-            for (std::size_t i = 0; i < st.caret && i < st.input.size(); ++i) {
-                if (st.input[i] == '\n') { ++caret_line; caret_col = 0; continue; }
+            int cur_w = 0, cl = -1, cc = 0;
+            std::size_t i = 0;
+            while (i < st.input.size()) {
                 const unsigned char u = (unsigned char)st.input[i];
-                if (is_paste_marker(u)) caret_col += (int)disp_width(paste_chip(paste_slot(u), st.pastes));
-                else if ((u & 0xC0) != 0x80) ++caret_col;
+                if (u == '\n') {
+                    if ((int)i == (int)st.caret) { cl = (int)segs.size(); cc = cur_w; }
+                    segs.push_back(cur); cur.clear(); cur_w = 0; ++i; continue;
+                }
+                int uw = 1;
+                std::size_t ulen = 1;
+                if (is_paste_marker(u)) {
+                    uw = (int)disp_width(paste_chip(paste_slot(u), st.pastes));
+                } else if ((u & 0xC0) == 0x80) {
+                    ++i; continue;  // stray UTF-8 continuation byte
+                } else if (u >= 0xF0) ulen = 4;
+                else if (u >= 0xE0) ulen = 3;
+                else if (u >= 0xC0) ulen = 2;
+                if (cur_w + uw > wrap_w && !cur.empty()) { segs.push_back(cur); cur.clear(); cur_w = 0; }
+                if ((int)i == (int)st.caret) { cl = (int)segs.size(); cc = cur_w; }
+                cur.append(st.input, i, ulen);
+                cur_w += uw;
+                i += ulen;
             }
+            segs.push_back(cur);
+            if (cl < 0) { cl = (int)segs.size() - 1; cc = cur_w; }  // caret at end of input
+            caret_line = cl; caret_col = cc;
+            dlines.reserve(segs.size());
+            for (const auto& s : segs) dlines.push_back(chips_display(s, st.pastes));
         }
+        const int nl = (int)dlines.size();
         // opencode caps the composer at max(6, height/3) rows; scroll past that, caret stays visible
         const int max_lines = std::max(6, H / 3);
         const int vis = nl < max_lines ? nl : max_lines;
@@ -2530,11 +3785,11 @@ int run(const Config& cfg, const std::string& resume_path) {
             if (first_line < 0) first_line = 0;
             if (first_line > nl - max_lines) first_line = nl - max_lines;
         }
-        const int composer_top = H - vis - 5;   // composer panel: top pad + input + gap + meta + bottom pad
+        // composer panel: top pad + input + gap + meta + bottom pad. Sits directly
+        // above the footer stack: token-usage row (H-1), then the processing /
+        // busy-indicator row (H) — so the animation reads as coming after the tokens.
+        const int composer_top = H - vis - 5;
         const int body_h = composer_top - 4;    // row 2 is a margin below the tab bar; message rows shrink to fit, plus a gap row for "Jump to latest"
-        // hide the sidebar on narrow/tight terminals so the main pane stays readable
-        const int side_w = (st.log.empty() || W < 100) ? 0 : 30;
-        const int main_w = W - side_w - 1;
         // true when a stream is running AND the user is viewing the tab that owns it
         const auto stream_busy_here = [&]() {
             return !stream_tab_id.empty() && g_stream_running.load() && active_tab >= 0 &&
@@ -2544,13 +3799,19 @@ int run(const Config& cfg, const std::string& resume_path) {
         std::vector<std::pair<int, int>> thought_hdrs;   // (line index, msg index) of "Thought" headers
         std::vector<std::pair<int, int>> activity_hdrs;  // (line index, msg idx) of activity summaries
         std::vector<std::pair<int, int>> copy_hdrs;     // (line index, msg idx) of "[ copy ]" pills
+        std::vector<std::pair<int, int>> user_hdrs;    // (line index, msg idx) of sent user messages
+        std::vector<std::pair<int, std::string>> code_hdrs;  // (line index, block key) of code-view toggles
+        std::vector<std::array<int, 5>> attach_hdrs;  // {line, msg, col0, col1, kind}
+        std::vector<ClickLink> link_hdrs;            // links found in rendered lines {line, col0, col1, url}
         for (size_t mi = 0; mi < st.log.size(); ++mi) {
             const Msg& m = st.log[mi];
             if (m.role == "user") {
                 // sent message rendered as a full-width composer-style box: blue ┃ bar +
                 // panel background stretching to the pane edge, with top/bottom padding
                 // rows so it reads as a distinct block (matches the input composer)
-                std::vector<std::string> wl = wrap(strip_md(m.text), std::max(8, main_w - 4));
+                user_hdrs.push_back({(int)lines.size(), (int)mi});
+                std::string us = green_image_tags(strip_md(m.text));
+                std::vector<std::string> wl = wrap_ansi(us, std::max(8, main_w - 4));
                 if (wl.empty()) wl.push_back("");
                 const std::string padrow = std::string(C::blue) + "┃" + C::reset + C::panel +
                                            std::string((size_t)std::max(0, main_w - 1), ' ') +
@@ -2564,26 +3825,88 @@ int run(const Config& cfg, const std::string& resume_path) {
                                     (pad > 0 ? std::string((size_t)pad, ' ') : std::string()) +
                                     C::reset);
                 }
+                if (!m.attachments.empty()) {
+                    lines.push_back(padrow);  // gap between the message text and the chips
+                    // attachment chips (file / clipboard), styled as clickable buttons.
+                    // Each chip is a self-contained background block and the row keeps
+                    // the panel background between chips, so the message box's background
+                    // stays consistent (a bare reset would drop it to the terminal default).
+                    bool has_file = false, has_clip = false;
+                    for (const auto& a : m.attachments) {
+                        if (a.rfind("file:", 0) == 0)
+                            has_file = true;   // @-mentioned file
+                        else
+                            has_clip = true;   // pasted content: clip: text or imagefile: image
+                    }
+                    const bool tick =
+                        copied_attach &&
+                        std::chrono::steady_clock::now() - copied_attach_tp <
+                            std::chrono::milliseconds(2500);
+                    const std::string chip_bg = "\033[48;2;52;60;78m";  // slate button fill
+                    std::string styled;
+                    std::string plain;
+                    int col = 4;  // chips align with the message text (┃ + 2-space indent)
+                    bool first = true;
+                    auto chip = [&](const char* label, int kind) {
+                        if (!first) {
+                            styled += "  ";
+                            plain += "  ";
+                            col += 2;
+                        }
+                        first = false;
+                        const std::string s = std::string(" ") + label + " ";
+                        styled += chip_bg + std::string(C::text) + s + C::reset + C::panel;
+                        plain += s;
+                        attach_hdrs.push_back(
+                            {(int)lines.size(), (int)mi, col, col + (int)s.size(), kind});
+                        col += (int)s.size();
+                    };
+                    if (has_file) chip("file", 0);
+                    if (has_clip) chip("clipboard", 1);
+                    if (tick) {
+                        styled += std::string(C::green) + "  ✓" + C::reset;
+                        plain += "  ✓";
+                    }
+                    const int used = (int)disp_width(plain) + 2;  // +2 for the ┃ indent
+                    const int pad = (main_w - 1) - used > 0 ? (main_w - 1) - used : 0;
+                    lines.push_back(std::string(C::blue) + "┃" + C::reset + C::panel + "  " +
+                                    styled + std::string(C::panel) +
+                                    std::string((size_t)pad, ' ') + C::reset);
+                }
                 lines.push_back(padrow);  // bottom padding
                 lines.push_back("");      // gap to the next message
             } else {
                 if (!m.reasoning.empty()) {
                     thought_hdrs.push_back({(int)lines.size(), (int)mi});
-                    lines.push_back(std::string(C::dim) + (m.think_open ? "▾" : "▸") +
+                    lines.push_back(std::string(C::label) + (m.think_open ? "▾" : "▸") +
                                     " Thought" + C::reset);
                     if (m.think_open) {
-                        for (auto& l : wrap(strip_md(m.reasoning), main_w - 3))
-                            lines.push_back(std::string(C::dim) + "▎ " + C::reset +
-                                            std::string(C::muted) + l + C::reset);
+                        // preserve the reasoning's line/paragraph structure: wrap each
+                        // source line on its own and keep blank lines as breaks — wrap()
+                        // alone collapses every newline into one continuous flow
+                        std::istringstream is(strip_md(m.reasoning));
+                        std::string ln;
+                        while (std::getline(is, ln)) {
+                            if (ln.empty()) {
+                                lines.push_back("");
+                                continue;
+                            }
+                            for (const auto& w : wrap(ln, main_w - 3))
+                                lines.push_back(std::string(C::dim) + "▎ " + C::reset +
+                                                std::string(C::muted) + w + C::reset);
+                        }
                     }
                 }
                 if (!m.tools.empty()) {
                     activity_hdrs.push_back({(int)lines.size(), (int)mi});
                     int n_read = 0, n_cmd = 0, n_edit = 0, n_tool = 0;
                     for (const auto& t : m.tools) {
-                        if (t.name == "read") ++n_read;
-                        else if (t.name == "bash" || t.name == "shell" || t.name == "command") ++n_cmd;
-                        else if (t.name == "edit" || t.name == "write" || t.name == "patch") ++n_edit;
+                        if (t.name == "read" || t.name == "read_file") ++n_read;
+                        else if (t.name == "bash" || t.name == "shell" || t.name == "command")
+                            ++n_cmd;
+                        else if (t.name == "edit" || t.name == "write" || t.name == "patch" ||
+                                 t.name == "edit_file" || t.name == "write_file")
+                            ++n_edit;
                         else ++n_tool;
                     }
                     auto plural = [](int n, const char* s) {
@@ -2599,26 +3922,64 @@ int run(const Config& cfg, const std::string& resume_path) {
                         if (i) label += ", ";
                         label += parts[i];
                     }
-                    lines.push_back(std::string(C::dim) + (m.tools_open ? "−" : "+") + " " +
+                    lines.push_back(std::string(C::label) + (m.tools_open ? "−" : "+") + " " +
                                     label + C::reset);
                     if (m.tools_open) {
-                        for (const auto& t : m.tools) {
+                        for (std::size_t ti = 0; ti < m.tools.size(); ++ti) {
+                            const auto& t = m.tools[ti];
                             const char* mark = t.done ? (t.ok ? "✓" : "✗") : "…";
-                            lines.push_back(std::string(C::dim) + "    " + mark + " " + t.name +
-                                            (t.note.empty() ? std::string() : "  " + t.note) + C::reset);
+                            std::string row = std::string(C::dim) + "  " + mark + "  " + C::reset +
+                                              std::string(C::secondary) + tool_display(t.name) +
+                                              C::reset;
+                            if (!t.note.empty())
+                                row += "  " + std::string(C::text) + t.note + C::reset;
+                            if (!t.stats.empty()) row += "  " + color_stats(t.stats);
+                            lines.push_back(row);
                         }
                     }
                 }
                 if (!m.reasoning.empty() || !m.tools.empty())
                     lines.push_back("");  // keep the meta block clear of the response
-                for (auto& l : render_md(m.text, main_w - 2))
-                    lines.push_back(l);
+                {
+                    // render markdown, then underline + click-enable any links in it.
+                    // Code/diff cards (recognisable by their card background) are emitted
+                    // verbatim — never link-styled — because `/`, `<tag>` and URLs inside
+                    // code would otherwise be mis-detected as paths/links and painted blue.
+                    auto mdlines = render_md(m.text, main_w - 2);
+                    const int md_base = (int)lines.size();
+                    const std::string card_bg = md_diff_box_bg();
+                    for (auto& l : mdlines) {
+                        const int li = (int)lines.size();
+                        if (!card_bg.empty() && l.find(card_bg) != std::string::npos) {
+                            lines.push_back(l);
+                            continue;
+                        }
+                        std::vector<MdLink> mds;
+                        const std::string styled = style_md_links(l, mds);
+                        lines.push_back(styled);
+                        for (const auto& md : mds)
+                            link_hdrs.push_back({li, md.col0, md.col1, md.url});
+                    }
+                    for (const auto& tg : g_code_toggles)
+                        code_hdrs.push_back({md_base + tg.first, tg.second});
+                }
                 if (!m.text.empty()) {
                     lines.push_back("");  // breathe between the response and its actions
-                    // per-response action row: "[ copy ]" pill; click to copy the response
-                    copy_hdrs.push_back({(int)lines.size(), (int)mi});
-                    lines.push_back(std::string(C::panel) + std::string(C::secondary) + " copy " +
-                                    C::reset);
+                    // per-response action pill: a compact single-line button with even
+                    // horizontal padding (" Copy ") and no extra vertical padding, so the
+                    // spacing around the label stays equal. Clicking it copies the
+                    // response, then a green "✓ copied" tick shows briefly.
+                    const bool show_tick =
+                        copied_msg == mi &&
+                        std::chrono::steady_clock::now() - copied_tp <
+                            std::chrono::milliseconds(2500);
+                    std::string pill = std::string(C::panel) + std::string(C::secondary) +
+                                       " Copy " + C::reset;
+                    if (show_tick)
+                        pill += std::string(C::green) + "  ✓ copied" + C::reset;
+                    const int top = (int)lines.size();
+                    lines.push_back(pill);
+                    copy_hdrs.push_back({top, (int)mi});
                 }
                 if (!m.meta.empty()) {
                     lines.push_back("");  // gap between the response and the inference details
@@ -2626,6 +3987,20 @@ int run(const Config& cfg, const std::string& resume_path) {
                 }
                 lines.push_back("");
             }
+        }
+        // opencode-style "Thinking…" indicator at the bottom of the conversation:
+        // while the stream is in flight and this tab owns it, show the live status
+        // (Thinking… / Writing… / Processing…) with a small rotating-dots spinner,
+        // so it reads as the newest entry in the transcript.
+        if (stream_busy_here()) {
+            static const char* k_dot[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
+                                          "⠴", "⠦", "⠧", "⠇", "⠏"};
+            const char* dot = k_dot[(int)((now_ms / 100) % 10)];
+            const std::string think_label =
+                busy_status.empty() ? std::string("Thinking…") : busy_status;
+            lines.push_back("");
+            lines.push_back("  " + std::string(C::green) + dot + C::reset + "  " +
+                            std::string(C::muted) + think_label + C::reset);
         }
         // clamp scroll to the actual scrollable range so "Jump to latest" never
         // appears when all content already fits (wheel/page keys can set scroll
@@ -2647,11 +4022,35 @@ int run(const Config& cfg, const std::string& resume_path) {
             const int sr = ah.first - (int)start + 3;
             if (sr >= 3 && sr <= 2 + body_h) activity_rows.push_back({sr, ah.second});
         }
+        user_rows.clear();
+        for (const auto& uh : user_hdrs) {
+            const int sr = uh.first - (int)start + 3;
+            if (sr >= 3 && sr <= 2 + body_h) user_rows.push_back({sr, uh.second});
+        }
+        code_rows.clear();
+        for (const auto& ch : code_hdrs) {
+            const int sr = ch.first - (int)start + 3;
+            if (sr >= 3 && sr <= 2 + body_h) code_rows.push_back({sr, ch.second});
+        }
         // map "[ copy ]" pills to screen rows + column span so a click copies that response
         copy_rows.clear();
         for (const auto& ch : copy_hdrs) {
             const int sr = ch.first - (int)start + 3;
-            if (sr >= 3 && sr <= 2 + body_h) copy_rows.push_back({sr, 1, 7, ch.second});
+            if (sr >= 3 && sr <= 2 + body_h) copy_rows.push_back({sr, 1, 12, ch.second});
+        }
+        attach_rows.clear();
+        for (const auto& ah : attach_hdrs) {
+            const int sr = ah[0] - (int)start + 3;
+            if (sr >= 3 && sr <= 2 + body_h)
+                attach_rows.push_back({sr, ah[2], ah[3], ah[1], ah[4]});
+        }
+        // map links to screen rows; body lines draw at column 1, so visible col p
+        // lands at screen column p+1 (mouse columns are 1-based)
+        link_rows.clear();
+        for (const auto& lh : link_hdrs) {
+            const int sr = lh.row - (int)start + 3;
+            if (sr >= 3 && sr <= 2 + body_h)
+                link_rows.push_back({sr, lh.col0 + 1, lh.col1 + 1, lh.url});
         }
         std::vector<std::string> side;
         if (side_w > 0) {
@@ -2662,6 +4061,16 @@ int run(const Config& cfg, const std::string& resume_path) {
             side.push_back(fmt_commas(st.ctx_tokens) + " tokens");
             if (st.ctx_max > 0)
                 side.push_back(std::to_string(st.ctx_tokens * 100 / st.ctx_max) + "% used");
+        }
+        // license notice pinned to the bottom of the sidebar, above the cwd row
+        std::vector<std::string> lic;
+        if (side_w > 0) {
+            static const std::string k_license =
+                "Sophia Code is BUSL-1.1 Licensed by Bob Reyes @oliverbob on github. "
+                "Non-commercial or small business use only for companies not exceeding "
+                "$1M capital. For usage beyond $1M business, requires an enterprise license.";
+            for (const auto& l : wrap(std::string(k_license), side_w - 4))
+                lic.push_back(std::string(C::dim) + l + C::reset);
         }
         jump_row = -1;
         for (int r = 1; r <= H; ++r) {
@@ -2682,7 +4091,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                     const int lead = main_w - blen > 0 ? main_w - blen : 0;
                     jump_row = r;
                     o += std::string((size_t)lead, ' ') +
-                         std::string(C::panel) + std::string(C::secondary) + btn + C::reset;
+                         std::string(C::secondary) + btn + C::reset;
                 }
             } else if (r == composer_top) {
                 // composer panel: top padding row (welcome-screen composer style)
@@ -2702,7 +4111,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                     }
                     content = std::string(C::dim) + phc + C::reset;
                 } else
-                    content = clip_cols(ilines[first_line + li], (std::size_t)(main_w - 3));
+                    content = clip_cols(dlines[first_line + li], (std::size_t)(main_w - 3));
                 const int used = (int)disp_width(content);
                 const int pad = main_w - 3 - used;
                 o += std::string(C::blue) + "┃" + C::reset + C::panel + "  " +
@@ -2726,45 +4135,49 @@ int run(const Config& cfg, const std::string& resume_path) {
                 o += std::string(C::blue) + "┃" + C::reset + C::panel +
                      std::string((size_t)(main_w - 1), ' ') + C::reset;
             } else if (r == H - 1) {
-                if (stream_busy_here()) {
-                    // current task: what the agent is doing right now
-                    o += std::string(C::muted) +
-                         (busy_status.empty() ? std::string("Thinking…") : busy_status) + C::reset;
-                }
+                // breathing room between the composer and the footer (intentionally blank)
             } else if (r == H) {
-                // main-area footer: busy indicator (or usage) left, key hints right
-                const std::string right = "shift+tab agents   ctrl+p commands";
+                // footer, left→right: token usage, then (when busy) the processing
+                // animation + status, then key hints right-aligned.
+                const std::string usage = st.ctx_tokens > 0
+                                              ? fmt_short(st.ctx_tokens) + " (" +
+                                                    std::to_string(st.ctx_tokens * 100 / st.ctx_max) + "%)"
+                                              : std::string();
+                o += std::string(C::text) + usage + C::reset;
+                int left_w = (int)disp_width(usage);
                 if (stream_busy_here()) {
-                    o += std::string(C::red) + spin + C::reset + " " +
-                         std::string(C::dim) + "esc interrupt" + C::reset;
-                    const int left_w = (int)disp_width(spin) + 1 + (int)disp_width("esc interrupt");
-                    const int gap = main_w - left_w - (int)right.size();
-                    if (gap >= 2) o += std::string((size_t)gap, ' ') + right;
-                } else {
-                    const std::string usage = st.ctx_tokens > 0
-                                                  ? fmt_short(st.ctx_tokens) + " (" +
-                                                        std::to_string(st.ctx_tokens * 100 / st.ctx_max) + "%)"
-                                              : "";
-                    o += std::string(C::dim) + usage;
-                    const int gap = main_w - (int)usage.size() - (int)right.size();
-                    if (gap >= 2) o += std::string((size_t)gap, ' ') + right;
+                    const std::string status =
+                        busy_status.empty() ? std::string("Thinking…") : busy_status;
+                    o += "  " + busy_bar + "  " + std::string(C::muted) + status + C::reset +
+                         "  " + std::string(C::dim) + "esc interrupt" + C::reset;
+                    left_w += 2 + (int)disp_width(busy_bar) + 2 + (int)disp_width(status) + 2 +
+                              (int)disp_width("esc interrupt");
                 }
+                const std::string right = "shift+tab agents   / commands   @ files   ctrl+p";
+                const int gap = main_w - left_w - (int)right.size();
+                if (gap >= 2) o += std::string((size_t)gap, ' ') + right;
                 o += C::reset;
             }
             // sidebar: full-height right column, padded like opencode (1 top/bottom, 2 left/right)
             if (side_w > 0) {
                 const int si = r - 2;
+                const int lic_top = H - 2 - (int)lic.size();  // first row of the license block
                 std::string content;
-                if (si >= 1 && si - 1 < (int)side.size())
+                if (!lic.empty() && lic_top >= 3 && r >= lic_top && r < H - 2)
+                    content = lic[(size_t)(r - lic_top)];
+                else if (si >= 1 && si - 1 < (int)side.size())
                     content = side[si - 1];
                 else if (r == H - 1)
                     content = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
                 int pad = side_w - 2 - (int)disp_width(content);
                 if (pad < 0) pad = 0;
-                o += "\033[" + std::to_string(W - side_w + 1) + "G" + std::string(C::panel) + "  " +
-                     content + std::string(C::panel) + std::string((size_t)pad, ' ') + C::reset;
+                o += "\033[" + std::to_string(W - side_w + 1) + "G" + std::string(C::sidebar) + "  " +
+                     content + std::string(C::sidebar) + std::string((size_t)pad, ' ') + C::reset;
             }
-        }        if (palette) {
+        }
+        draw_slash_menu(o, composer_top - 1, 1, main_w);
+        draw_mention_menu(o, composer_top - 1, 1, main_w);
+        if (palette) {
             const int bw = 34;
             const int bx = (W - bw) / 2;
             const int by = (H - (int)pal_cmds.size() - 2) / 2;
@@ -2778,6 +4191,152 @@ int run(const Config& cfg, const std::string& resume_path) {
                     o += std::string(C::panel) + (sel ? std::string(C::red) + "▸ " : "   ") +
                          (sel ? std::string(C::text) : std::string(C::dim)) + pal_cmds[ci].first +
                          C::reset + std::string((size_t)(bw - 4), ' ') + C::reset;
+                }
+            }
+        }
+        if (model_picker_open) {
+            int bw = W - 4;
+            if (bw > 64) bw = 64;
+            if (bw < 20) bw = W > 0 ? W : 20;
+            const int bx = W > bw ? (W - bw) / 2 : 0;
+            std::vector<std::string> srow_text;  // plain text per row
+            std::vector<char> srow_kind;         // 0 = chrome, 1 = section header, 2 = model
+            srow_text.push_back("Search: " +
+                                (mp_query.empty() ? std::string("type to filter…") : mp_query) + " █");
+            srow_kind.push_back(0);
+            int sel_srow = -1;
+            for (std::size_t i = 0; i < mp_rows.size(); ++i) {
+                if (mp_rows[i].rfind("H:", 0) == 0) {
+                    srow_text.push_back(mp_rows[i].substr(2));
+                    srow_kind.push_back(1);
+                } else {
+                    const std::string id = mp_rows[i].substr(2);
+                    if (mp_row_idx[i] == mp_sel) sel_srow = (int)srow_text.size();
+                    srow_text.push_back(id);
+                    srow_kind.push_back(2);
+                }
+            }
+            srow_text.push_back("up/down move · enter switch · esc close");
+            srow_kind.push_back(0);
+            const int sh = (int)srow_text.size() + 2;
+            const int by = H > sh + 4 ? (H - sh) / 2 : 2;
+            for (int e = 0; e < 2; ++e) {
+                const int rr = (e == 0) ? by : by + (int)srow_text.size() + 1;
+                o += "\033[" + std::to_string(rr) + ";" + std::to_string(bx + 1) + "H" +
+                     std::string(C::panel) + std::string((size_t)bw, ' ') + C::reset;
+            }
+            for (std::size_t i = 0; i < srow_text.size(); ++i) {
+                std::string prefix, open, col;
+                if (i == 0) {
+                    open = "\033[1m";
+                    col = C::text;
+                } else if (srow_kind[i] == 1) {
+                    col = C::dim;
+                } else if (srow_kind[i] == 2 && (int)i == sel_srow) {
+                    prefix = "▸ ";
+                    open = "\033[1m";
+                    col = C::text;
+                } else {
+                    prefix = "  ";
+                    col = C::text;
+                }
+                std::string content = " " + prefix + srow_text[i];  // 1-col inner padding
+                const int avail = bw - 2;                           // padding both sides
+                if ((int)disp_width(content) > avail)
+                    content = clip_cols(content, (std::size_t)(avail - 1)) + "…";
+                const int cw = (int)disp_width(content);
+                const int pad = bw - cw > 0 ? bw - cw : 0;
+                o += "\033[" + std::to_string(by + 1 + (int)i) + ";" + std::to_string(bx + 1) +
+                     "H" + std::string(C::panel) + open + col + content + C::reset +
+                     std::string(C::panel) + std::string((size_t)pad, ' ') + C::reset;
+            }
+        }
+        if (settings_open) {
+            const int bw = 60;
+            const int bx = W > bw ? (W - bw) / 2 : 0;
+            auto fmt_k = [](long v) {
+                if (v >= 1048576 && v % 1048576 == 0) return std::to_string(v / 1048576) + "M";
+                if (v >= 1024) return std::to_string(v / 1024) + "k";
+                return std::to_string(v);
+            };
+            std::vector<std::string> srows;
+            srows.push_back("Sophia settings");
+            srows.push_back("Verbosity        " +
+                            (st.cfg.verbosity.empty() ? std::string("off") : st.cfg.verbosity) +
+                            "   (left/right)");
+            srows.push_back("Compact input    " +
+                            (st.cfg.compact_in > 0 ? fmt_k(st.cfg.compact_in) + " tokens"
+                                                   : std::string("off")) +
+                            "   (left/right)");
+            srows.push_back("Compact output   " + fmt_k(st.cfg.compact_out) + " chars   (left/right)");
+            srows.push_back("Contexts (" + std::to_string(st.contexts.size()) + "):");
+            for (const auto& c : st.contexts) {
+                std::string label = c;
+                const std::size_t nl = c.find('\n');
+                if (nl != std::string::npos) label = c.substr(0, nl);
+                srows.push_back("  " + clip_cols(label, 42) + "  (" +
+                                std::to_string((c.size() + 1023) / 1024) + " KB)");
+            }
+            if (settings_add)
+                srows.push_back("  add context: " + settings_add_buf + "█");
+            else
+                srows.push_back("  + add context   (Enter)");
+            srows.push_back("  Esc close · x deletes a context");
+            const int sh = (int)srows.size() + 2;
+            const int by = H > sh + 4 ? (H - sh) / 2 : 2;
+            for (int i = 0; i < 2; ++i) {
+                const int r = (i == 0) ? by : by + (int)srows.size() + 1;
+                o += "\033[" + std::to_string(r) + ";" + std::to_string(bx + 1) + "H" +
+                     std::string(C::panel) + std::string((size_t)bw, ' ') + C::reset;
+            }
+            for (std::size_t i = 0; i < srows.size(); ++i) {
+                std::string text = srows[i];
+                const int avail = bw - 4;
+                if ((int)disp_width(text) > bw - 4)
+                    text = clip_cols(text, (std::size_t)(avail - 1)) + "…";
+                const bool is_sel = i >= 1 && (int)i - 1 == settings_sel &&
+                                    (int)i - 1 < (int)st.contexts.size() + 5;
+                std::string row;
+                if (i == 0)
+                    text = std::string("\033[1m") + C::text + text + C::reset;
+                else if (is_sel)
+                    text = std::string(C::red) + "▸ " + C::text + text + C::reset;
+                else
+                    text = std::string("  ") + C::dim + text + C::reset;
+                const int tw = (int)disp_width(srows[i]);
+                const int pad = bw - 2 - tw > 0 ? bw - 2 - tw : 0;
+                o += "\033[" + std::to_string(by + 1 + (int)i) + ";" + std::to_string(bx + 1) + "H" +
+                     std::string(C::panel) + text + std::string(C::panel) +
+                     std::string((size_t)pad, ' ') + C::reset;
+            }
+        }
+        if (msg_menu_open) {
+            static const char* k_msg_items[] = {
+                "Copy message text",
+                "Revert message and changes after it",
+                "Fork a new session from here",
+            };
+            const int mw = 38;
+            for (int i = 0; i < 6; ++i) {
+                o += "\033[" + std::to_string(msg_menu_y + i) + ";" + std::to_string(msg_menu_x) +
+                     "H";
+                if (i == 0 || i == 5) {
+                    o += std::string(C::panel) + std::string((size_t)38, ' ') + C::reset;
+                } else if (i == 1) {
+                    const std::string t = clip_cols("Message actions", 34);
+                    o += std::string(C::panel) + std::string("\033[1m") + C::text + t + C::reset +
+                         std::string(C::panel) + std::string((size_t)(36 - (int)disp_width(t)), ' ') +
+                         C::reset;
+                } else {
+                    const int item = i - 2;
+                    const bool sel = item == msg_menu_sel;
+                    const std::string t = clip_cols(k_msg_items[item], 34);
+                    const int tw = (int)disp_width(t);
+                    o += std::string(C::panel) +
+                         (sel ? std::string(C::red) + "▸ " + C::text
+                              : std::string("  ") + C::dim) +
+                         t + C::reset + std::string(C::panel) +
+                         std::string((size_t)(tw < 36 ? 36 - tw : 0), ' ') + C::reset;
                 }
             }
         }
@@ -2809,19 +4368,230 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (f) f << json{{"url", st.cfg.url}, {"messages", st.history}}.dump(2);
     };
 
+    // Summarize the history into one system recap; returns a status string for logging
+    auto do_compact = [&](const std::string& why = "") -> std::string {
+        if (st.history.empty()) return "nothing to compact";
+        std::string transcript;
+        for (const json& m : st.history)
+            transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
+        std::string ask = "Summarize this conversation for continuation. "
+                          "Keep goals, decisions, file paths, and open questions.\n";
+        if (st.cfg.compact_out > 0)
+            ask += "Keep the recap under " + std::to_string(st.cfg.compact_out) + " characters.\n";
+        const json cbody = {{"messages", {json{{"role", "user"}, {"content", ask + transcript}}}},
+                            {"stream", false}};
+        std::string recap;
+        const std::size_t before = st.history.size();
+        if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
+            if (st.cfg.compact_out > 0 && (long)recap.size() > st.cfg.compact_out)
+                recap.resize((std::size_t)st.cfg.compact_out);
+            // The recap must ride back to the server as conversation history, but
+            // the agent endpoint only accepts user|assistant history entries (it
+            // 400-rejects "system"), and the send path filters to those too. Store
+            // it as a user message tagged as a recap: it becomes the compressed
+            // context for every following turn.
+            st.history = {json{{"role", "user"}, {"content", "[compact recap]\n" + recap}}};
+            st.ctx_tokens = (long)recap.size() / 4;  // rough estimate; corrected next round-trip
+            st.log.push_back(Msg{"system",
+                                 "compacted " + std::to_string(before) + " messages into a recap" +
+                                     (why.empty() ? std::string() : " (" + why + ")"),
+                                 ""});
+            return "compacted";
+        }
+        return "compaction failed";
+    };
+
+    // Rebuild the model-picker rows from recents + server models, filtered by mp_query.
+    auto rebuild_model_rows = [&]() {
+        std::string q = mp_query;
+        for (char& c : q) c = (char)std::tolower((unsigned char)c);
+        auto match = [&q](const std::string& s) {
+            if (q.empty()) return true;
+            std::string h = s;
+            for (char& c : h) c = (char)std::tolower((unsigned char)c);
+            return h.find(q) != std::string::npos;
+        };
+        mp_ids.clear();
+        mp_ids_recent.clear();
+        std::vector<std::string> seen;
+        auto add = [&](const std::string& id, bool recent) {
+            if (id.empty()) return;
+            for (const auto& s : seen)
+                if (s == id) return;
+            if (!match(id)) return;
+            seen.push_back(id);
+            mp_ids.push_back(id);
+            mp_ids_recent.push_back(recent);
+        };
+        for (const auto& id : st.cfg.recent_models) add(id, true);
+        for (const auto& id : mp_available) add(id, false);
+        mp_rows.clear();
+        mp_row_idx.clear();
+        bool hdr_recent = false, hdr_avail = false;
+        for (std::size_t i = 0; i < mp_ids.size(); ++i) {
+            if (mp_ids_recent[i] && !hdr_recent) {
+                mp_rows.push_back("H:Recent");
+                mp_row_idx.push_back(-1);
+                hdr_recent = true;
+            }
+            if (!mp_ids_recent[i] && !hdr_avail) {
+                mp_rows.push_back("H:Models");
+                mp_row_idx.push_back(-1);
+                hdr_avail = true;
+            }
+            mp_rows.push_back("M:" + mp_ids[i]);
+            mp_row_idx.push_back((int)i);
+        }
+        if (mp_sel >= (int)mp_ids.size()) mp_sel = mp_ids.empty() ? 0 : (int)mp_ids.size() - 1;
+        if (mp_sel < 0) mp_sel = 0;
+    };
+
     // slash-command handling shared with palette
     auto run_command = [&](const std::string& name, const std::string& arg) -> bool {
         if (name == "exit" || name == "quit" || name == "q") { quit = true; return true; }
         std::string out;
-        if (name == "help") out = "commands: /help /clear /model /models /status /mode /compact /skills /save /add /exit";
-        else if (name == "clear") { st.history.clear(); st.log.clear(); st.contexts.clear(); out = "history cleared"; }
+        if (name == "help")
+            out = "commands: /help /clear /model /models /connect /webui /settings /status /mode "
+                  "/compact /undo /redo /rename /share /editor /history /sidebar /skills /save "
+                  "/add /exit  (type / for the menu)";
+        else if (name == "clear") { st.history.clear(); st.log.clear(); st.contexts.clear(); undo_stack.clear(); redo_stack.clear(); out = "history cleared"; }
         else if (name == "model") { st.cfg.model = arg; save_config(st.cfg); out = "model: " + (arg.empty() ? "(server default)" : arg); }
         else if (name == "models") {
+            mp_available.clear();
             const json j = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
-            if (j.is_discarded()) out = "could not reach server";
-            else {
-                for (const json& m : j.value("data", json::array())) out += "  " + m.value("id", "?") + "\n";
+            if (j.is_discarded()) {
+                out = "could not reach server";
+            } else {
+                for (const json& m : j.value("data", json::array())) {
+                    const std::string id = m.value("id", std::string());
+                    if (!id.empty()) mp_available.push_back(id);
+                }
+                // offer the current selection too, in case the server didn't echo it
+                if (!st.cfg.model.empty()) mp_available.push_back(st.cfg.model);
+                mp_query.clear();
+                mp_sel = 0;
+                rebuild_model_rows();
+                model_picker_open = true;
             }
+        } else if (name == "connect") {
+            if (!arg.empty()) {
+                st.cfg.url = arg;
+                save_config(st.cfg);
+            }
+            const json cj = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
+            out = cj.is_discarded() ? "not reachable: " + st.cfg.url
+                                    : "connected to " + st.cfg.url;
+        } else if (name == "webui") {
+            // the server embeds web/index.html and serves it at GET /; 0.0.0.0 is
+            // the bind address, so point the browser at localhost instead
+            std::string url = st.cfg.url;
+            if (url.rfind("http://0.0.0.0", 0) == 0) url = "http://localhost" + url.substr(15);
+            bool safe = !url.empty();
+            for (char c : url)
+                if (!isalnum((unsigned char)c) && c != '.' && c != ':' && c != '/' && c != '-')
+                    safe = false;
+            if (!safe) {
+                out = "server URL has unsupported characters: " + st.cfg.url;
+            } else if (json::parse(fetch_text(url + "/health"), nullptr, false).is_discarded()) {
+                out = "server not reachable at " + url + " — start it with ./run.sh";
+            } else {
+                const std::string cmd =
+                    "xdg-open '" + url + "' >/dev/null 2>&1 || open '" + url + "' >/dev/null 2>&1";
+                const int rc = std::system(cmd.c_str());
+                out = "opening " + url +
+                      (rc == 0 ? "" : " — no browser launcher found, open it manually");
+            }
+        } else if (name == "rename") {
+            if (arg.empty()) {
+                renaming = true;
+                rename_idx = active_tab;
+                rename_buf = title;
+                out = "type a new title, Enter to confirm";
+            } else {
+                title = arg;
+                if (active_tab >= 0 && active_tab < (int)tabs.size())
+                    tabs[(size_t)active_tab].title = arg;
+                out = "session renamed: " + arg;
+            }
+        } else if (name == "undo" || name == "redo") {
+            if (g_stream_running.load()) {
+                out = "wait for the current response (esc interrupts)";
+            } else if (name == "undo" && undo_stack.empty()) {
+                out = "nothing to undo";
+            } else if (name == "redo" && redo_stack.empty()) {
+                out = "nothing to redo";
+            } else {
+                auto& from = (name == "undo") ? undo_stack : redo_stack;
+                auto& to = (name == "undo") ? redo_stack : undo_stack;
+                if (from.empty()) out = "nothing to " + name;
+                else {
+                    to.push_back(Snap{st.log, st.history});
+                    st.log = from.back().log;
+                    st.history = from.back().history;
+                    from.pop_back();
+                    out = (name == "undo") ? "undid the last exchange" : "redone";
+                }
+            }
+        } else if (name == "share") {
+            if (st.log.empty()) {
+                out = "nothing to share";
+            } else {
+                std::string tr;
+                for (const auto& m : st.log)
+                    if (m.role == "user" || m.role == "assistant")
+                        tr += m.role + ": " + m.text + "\n\n";
+                copy_to_clipboard(tr);
+                out = "transcript copied to clipboard";
+            }
+        } else if (name == "editor") {
+            const char* ed = std::getenv("EDITOR");
+            const std::string path = (std::filesystem::temp_directory_path() /
+                                      ("sophia-input-" + std::to_string((long)getpid()) + ".txt"))
+                                         .string();
+            {
+                std::ofstream f(path);
+                f << expand_pastes(st.input, st.pastes);
+            }
+            const int rc =
+                std::system(((ed && *ed ? std::string(ed) : std::string("vi")) + " '" + path + "'").c_str());
+            std::string edited;
+            {
+                std::ifstream f(path);
+                edited.assign(std::istreambuf_iterator<char>(f),
+                             std::istreambuf_iterator<char>());
+            }
+            std::remove(path.c_str());
+            if (rc != 0) {
+                out = "editor exited with " + std::to_string(rc);
+            } else {
+                if (!edited.empty() && edited.back() == '\n') edited.pop_back();
+                st.input = edited;
+                st.caret = st.input.size();
+                st.pastes.clear();
+                out = "input updated from the editor";
+            }
+        } else if (name == "history") {
+            std::vector<std::pair<std::filesystem::file_time_type, std::string>> files;
+            std::error_code ec;
+            for (const auto& e : std::filesystem::directory_iterator(sessions_dir(), ec)) {
+                if (e.path().extension() == ".json")
+                    files.push_back({e.last_write_time(ec), e.path().filename().string()});
+            }
+            if (files.empty()) {
+                out = "no saved sessions yet";
+            } else {
+                std::sort(files.begin(), files.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+                int n = 0;
+                for (const auto& f : files) {
+                    if (n++ >= 10) break;
+                    out += "  " + f.second + "\n";
+                }
+                out += "resume one with: sophia --resume <file>";
+            }
+        } else if (name == "sidebar") {
+            sidebar_on = !sidebar_on;
+            out = sidebar_on ? "sidebar shown" : "sidebar hidden";
         } else if (name == "status") {
             const json j = json::parse(fetch_text(st.cfg.url + "/v1/stats"), nullptr, false);
             if (j.is_discarded()) out = "could not reach server";
@@ -2852,26 +4622,50 @@ int run(const Config& cfg, const std::string& resume_path) {
             if (total > 0) { st.contexts.push_back(block); out = "added " + arg + " (" + std::to_string(total) + " bytes)"; }
             else out = "nothing added for " + arg;
         } else if (name == "compact") {
-            if (st.history.empty()) out = "nothing to compact";
-            else {
-                std::string transcript;
-                for (const json& m : st.history)
-                    transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
-                const json cbody = {{"messages", {json{{"role", "user"},
-                                              {"content", "Summarize this conversation for continuation. "
-                                              "Keep goals, decisions, file paths, and open questions.\n" + transcript}}}},
-                                    {"stream", false}};
-                std::string recap;
-                const std::size_t before = st.history.size();
-                if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
-                    st.history = {json{{"role", "system"}, {"content", "[compact recap]\n" + recap}}};
-                    st.log.push_back(Msg{"system", "compacted " + std::to_string(before) + " messages into a recap", ""});
-                    out = "compacted";
-                } else out = "compaction failed";
-            }
+            out = do_compact();
+        } else if (name == "settings") {
+            settings_open = true;
+            settings_sel = 0;
+            return true;
         } else out = "unknown command: /" + name;
         st.log.push_back(Msg{"system", out, ""});
         return false;
+    };
+
+    // actions for the per-message menu (click a sent user message)
+    auto run_msg_menu = [&]() {
+        if (msg_menu_msg < 0 || msg_menu_msg >= (int)st.log.size()) return;
+        if (msg_menu_sel == 0) {
+            copy_to_clipboard(st.log[(size_t)msg_menu_msg].text);
+        } else if (msg_menu_sel == 1) {
+            // revert: restore the snapshot taken right before this message
+            int k = -1;
+            for (int j = 0; k < 0 && j < (int)undo_stack.size(); ++j)
+                if (undo_stack[(size_t)j].before == msg_menu_msg) k = j;
+            if (k < 0) {
+                st.log.push_back(
+                    Msg{"system", "cannot revert: no snapshot for this message", ""});
+            } else {
+                redo_stack.push_back(Snap{st.log, st.history, (int)st.log.size()});
+                st.log = undo_stack[(size_t)k].log;
+                st.history = undo_stack[(size_t)k].history;
+                undo_stack.erase(undo_stack.begin() + k, undo_stack.end());
+                st.log.push_back(Msg{"system", "reverted to before this message", ""});
+            }
+        } else {
+            // fork: new session seeded with the conversation up to this message
+            std::vector<Msg> keep_log(st.log.begin(),
+                                      st.log.begin() + (std::size_t)(msg_menu_msg + 1));
+            std::size_t nuser = 0;
+            for (const auto& m : keep_log)
+                if (m.role == "user") ++nuser;
+            std::vector<json> keep_hist(
+                st.history.begin(),
+                st.history.begin() + std::min(2 * nuser, st.history.size()));
+            new_tab();
+            st.log = keep_log;
+            st.history = keep_hist;
+        }
     };
 
     // Interrupt the in-flight stream: set the cancel flag AND kill curl so the
@@ -2902,15 +4696,18 @@ int run(const Config& cfg, const std::string& resume_path) {
             busy_status = "Processing…";
             const std::string tname = obj.value("name", std::string("?"));
             const std::string targs = obj.value("arguments", std::string());
+            const int start_line = obj.value("start_line", 0);
             const json parsed = json::parse(targs, nullptr, false);
-            if (tname == "edit" && parsed.is_object() && parsed.contains("old_string") &&
-                parsed.contains("new_string")) {
+            if ((tname == "edit" || tname == "edit_file") && parsed.is_object() &&
+                parsed.contains("old_string") && parsed.contains("new_string")) {
                 st.log.back().text +=
                     "\n" + format_edit_diff(parsed.value("path", std::string("?")),
                                               parsed.value("old_string", std::string()),
-                                              parsed.value("new_string", std::string()));
+                                              parsed.value("new_string", std::string()),
+                                              start_line);
             }
-            st.log.back().tools.push_back(ToolUse{tname, tool_note(parsed, targs), false, false});
+            st.log.back().tools.push_back(ToolUse{tname, tool_note(parsed, targs),
+                                                  tool_stats(tname, parsed), false, false});
         } else if (ev == "tool_result") {
             if (!st.log.back().tools.empty()) {
                 st.log.back().tools.back().ok = obj.value("ok", false);
@@ -2920,6 +4717,15 @@ int run(const Config& cfg, const std::string& resume_path) {
             st.log.back().text += "\nerror: " + obj.value("message", std::string("?")) + "\n";
         } else if (ev == "usage") {
             st.ctx_tokens = obj.value("total_tokens", st.ctx_tokens);
+        } else if (ev == "workspace_changed") {
+            // the agent called set_workspace: reflect the new root in the sidebar
+            // and welcome screen (both read st.cwd) and in later requests
+            std::string ws = obj.value("workspace", std::string());
+            if (!ws.empty()) {
+                const std::string h = home_dir();
+                if (!h.empty() && ws.rfind(h, 0) == 0) ws = "~" + ws.substr(h.size());
+                st.cwd = ws;
+            }
         }
     };
 
@@ -2935,8 +4741,8 @@ int run(const Config& cfg, const std::string& resume_path) {
                  model_disp.c_str(), el.count(),
                  el.count() > 0 ? (double)gen / el.count() : 0.0);
         if (stream_agent) {
-            st.log.back().meta = std::string(C::orange) + "Build" + C::reset +
-                                 std::string(C::muted) + tail + C::reset;
+            st.log.back().meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
+                                     C::reset + std::string(C::muted) + tail + C::reset;
             if (!st.log.back().text.empty()) {
                 st.ctx_tokens +=
                     (long)(stream_expanded.size() / 4) + (long)st.log.back().text.size() / 4;
@@ -3012,9 +4818,52 @@ int run(const Config& cfg, const std::string& resume_path) {
     auto submit = [&]() {
         if (g_stream_running.load()) return;  // one stream at a time; Esc/Ctrl-C cancels it
         std::string raw = expand_pastes(st.input, st.pastes);  // chips → full payload
+        // collect attachments before the chips expand away: image data URIs,
+        // clipboard payloads, on-disk copies of images, and @file mentions
+        std::vector<std::string> imgs;
+        std::vector<std::string> attachments;
+        std::error_code pec;
+        const std::string pdir = home_dir() + "/.config/sophia-code/pastes";
+        std::filesystem::create_directories(pdir, pec);
+        int img_n = 0;
+        const long img_ts = (long)std::chrono::system_clock::now().time_since_epoch().count();
+        for (std::size_t i = 0; i < st.input.size(); ++i) {
+            const unsigned char u = (unsigned char)st.input[i];
+            if (!is_paste_marker(u)) continue;
+            const int slot = paste_slot(u);
+            if (slot < 0 || slot >= (int)st.pastes.size()) continue;
+            const std::string& p = st.pastes[slot];
+            const std::size_t c = p.find(':', 4);
+            if (p.rfind("IMG:", 0) == 0 && c != std::string::npos) {
+                imgs.push_back("data:" + p.substr(4, c - 4) + ";base64," + p.substr(c + 1));
+                // keep an on-disk copy so the sent message can reference it later
+                const std::string mime = p.substr(4, c - 4);
+                const std::string path =
+                    pdir + "/img-" + std::to_string(img_ts) + "-" + std::to_string(img_n++) +
+                    (mime == "image/jpeg" ? ".jpg" : ".png");
+                std::ofstream f(path, std::ios::binary);
+                if (f) f << b64_decode(p.substr(c + 1));
+                attachments.push_back("imagefile:" + path);
+            } else {
+                attachments.push_back("clip:" + p);
+            }
+        }
+        {  // @file mentions (deduplicated, in order of appearance)
+            std::istringstream is(raw);
+            std::string tok;
+            while (is >> tok) {
+                if (tok.size() < 2 || tok[0] != '@') continue;
+                const std::string path = tok.substr(1);
+                bool seen = false;
+                for (const auto& a : attachments)
+                    if (a == "file:" + path) { seen = true; break; }
+                if (!seen) attachments.push_back("file:" + path);
+            }
+        }
         st.input.clear();
         st.pastes.clear();
         st.caret = 0;
+        composer_reset();  // message sent — start the composer undo history fresh
         scroll = 0;
         if (raw.empty()) return;
         prompt_hist.push_back(raw);
@@ -3033,9 +4882,26 @@ int run(const Config& cfg, const std::string& resume_path) {
             g_title_req_epoch.store(g_session_epoch.load());
             request_ai_title(st.cfg, raw, g_session_epoch.load());
         }
-        st.log.push_back(Msg{"user", raw, ""});
-        const std::string expanded = expand_mentions(raw);
-        st.history.push_back({{"role", "user"}, {"content", expanded}});
+        if (st.cfg.compact_in > 0 && st.ctx_tokens > st.cfg.compact_in)
+            do_compact("auto: over the " + std::to_string(st.cfg.compact_in) + " token limit");
+        undo_stack.push_back(Snap{st.log, st.history, (int)st.log.size()});
+        if (undo_stack.size() > 25) undo_stack.erase(undo_stack.begin());
+        redo_stack.clear();
+        st.log.push_back(Msg{.role = "user", .text = raw, .attachments = attachments});
+        std::vector<std::string> missing_mentions;
+        std::string expanded = expand_mentions(raw, &missing_mentions);
+        if (!imgs.empty()) {
+            // multimodal content array — the server parses image_url parts
+            json content = json::array();
+            content.push_back({{"type", "text"}, {"text", expanded}});
+            for (const auto& uri : imgs)
+                content.push_back({{"type", "image_url"}, {"image_url", {{"url", uri}}}});
+            st.history.push_back({{"role", "user"}, {"content", content}});
+        } else {
+            st.history.push_back({{"role", "user"}, {"content", expanded}});
+        }
+        for (const auto& mm : missing_mentions)
+            st.log.push_back(Msg{"system", "@mention not found: " + mm, ""});
         stream_expanded = expanded;
         stream_t0 = std::chrono::steady_clock::now();
         stream_agent = !st.plan_mode;
@@ -3051,56 +4917,54 @@ int run(const Config& cfg, const std::string& resume_path) {
         // Run the blocking stream on a worker thread; it pushes normalized
         // events to the queue and the main loop drains them, so the UI keeps
         // rendering and reading keys while the agent is busy.
-        if (!st.plan_mode) {  // Build: server-side agent loop (tools + workspace)
+        {  // both modes run the server-side agent loop; plan mode is read-only
             std::vector<json> hist;
             for (std::size_t i = 0; i + 1 < st.history.size(); ++i) {
                 const std::string role = st.history[i].value("role", std::string());
-                if (role == "user" || role == "assistant")
-                    hist.push_back({{"role", role}, {"content", st.history[i].value("content", std::string())}});
+                if (role != "user" && role != "assistant") continue;
+                // content may be a string or a multimodal array; the agent loop
+                // takes text only (images ride along in plan mode)
+                std::string content;
+                const json& mc = st.history[i].at("content");
+                if (mc.is_string()) content = mc.get<std::string>();
+                else if (mc.is_array())
+                    for (const auto& part : mc)
+                        if (part.is_object() && part.value("type", std::string()) == "text")
+                            content += part.value("text", std::string());
+                hist.push_back({{"role", role}, {"content", content}});
             }
-            const std::string ws = std::filesystem::current_path().string();
+            // workspace the agent operates in: st.cwd (launch dir, or whatever
+            // set_workspace last moved it to), expanded back to an absolute path
+            std::string ws = st.cwd;
+            if (ws.empty()) {
+                ws = std::filesystem::current_path().string();
+            } else if (ws == "~") {
+                ws = home_dir();
+            } else if (ws.rfind("~/", 0) == 0) {
+                ws = home_dir() + ws.substr(1);
+            }
             const int sess = (active_tab >= 0 && active_tab < (int)tabs.size())
                                  ? tabs[(size_t)active_tab].session_num : 0;
             const std::string sess_tag = (active_tab >= 0 && active_tab < (int)tabs.size())
                                              ? tabs[(size_t)active_tab].session_tag : std::string();
-            stream_agent = true;
-            stream_worker = std::thread([cfg = st.cfg, expanded, hist, ws, sess, sess_tag]() {
-                const bool ok = agent_stream(cfg, expanded, ws,
-                    [](const std::string& ev, const json& obj) { push_stream_event(ev, obj); },
-                    hist, sess, sess_tag);
-                g_stream_running.store(false);
-                std::lock_guard<std::mutex> lk(g_strm_mtx);
-                g_strm_q.push_back(StreamEv{"__done__", json{{"ok", ok}}});
-            });
-        } else {  // Plan: plain chat completions
-            json msgs = json::array();
+            // /add contexts ride along as a task preamble (the agent endpoint has
+            // no system-context parameter)
+            std::string task = expanded;
             if (!st.contexts.empty()) {
-                std::string sys;
+                std::string ctx;
                 for (const std::string& b : st.contexts) {
-                    if (!sys.empty()) sys += "\n\n";
-                    sys += b;
+                    if (!ctx.empty()) ctx += "\n\n";
+                    ctx += b;
                 }
-                msgs.push_back({{"role", "system"}, {"content", sys}});
+                task = ctx + "\n\n" + task;
             }
-            for (const json& m : st.history) msgs.push_back(m);
-            json body = {{"messages", msgs}, {"stream", true}};
-            if (!st.cfg.model.empty()) body["model"] = st.cfg.model;
-            stream_agent = false;
-            stream_worker = std::thread([cfg = st.cfg, body]() {
-                const bool ok = chat_stream(cfg, body, [](const std::string&, const json& obj) {
-                    json norm;
-                    const json choices = obj.value("choices", json::array());
-                    if (choices.is_array() && !choices.empty()) {
-                        const json delta = choices[0].value("delta", json::object());
-                        if (delta.contains("content")) norm["content"] = delta["content"];
-                        if (delta.contains("reasoning_content"))
-                            norm["reasoning"] = delta["reasoning_content"];
-                    }
-                    if (!norm.empty()) push_stream_event("delta", norm);
-                    if (obj.contains("usage") && obj["usage"].is_object())
-                        push_stream_event("usage", obj["usage"]);
-                });
-                g_stream_running.store(false);
+            stream_agent = true;
+            stream_worker = std::thread(
+                [cfg = st.cfg, task, hist, ws, sess, sess_tag, ro = st.plan_mode, imgs]() {
+                    const bool ok = agent_stream(cfg, task, ws,
+                        [](const std::string& ev, const json& obj) { push_stream_event(ev, obj); },
+                        hist, sess, sess_tag, ro, imgs);
+                    g_stream_running.store(false);
                 std::lock_guard<std::mutex> lk(g_strm_mtx);
                 g_strm_q.push_back(StreamEv{"__done__", json{{"ok", ok}}});
             });
@@ -3118,6 +4982,8 @@ int run(const Config& cfg, const std::string& resume_path) {
                     title = g_title_result;
             }
         }
+        sync_slash();    // refresh the '/' menu from the current composer contents
+        sync_mention();  // refresh the '@' file picker from the current composer contents
         drain_stream();  // apply queued stream events; finalize when the worker is done
         draw();
         Key k;
@@ -3133,6 +4999,208 @@ int run(const Config& cfg, const std::string& resume_path) {
                 else if (cmd == "exit") quit = true;
                 else run_command(cmd, "");
             }
+            continue;
+        }
+        if (slash_open) {
+            if (k.code == Key::Esc) {
+                slash_dismissed = true;
+                slash_dismissed_on = st.input;
+                redraw();
+                continue;
+            }
+            if (!slash_matches.empty()) {
+                if (k.code == Key::Up) {
+                    slash_sel = (slash_sel + (int)slash_matches.size() - 1) % (int)slash_matches.size();
+                    redraw();
+                    continue;
+                }
+                if (k.code == Key::Down) {
+                    slash_sel = (slash_sel + 1) % (int)slash_matches.size();
+                    redraw();
+                    continue;
+                }
+                if (k.code == Key::Enter) {  // run the highlighted command
+                    const std::string cmd = slash_matches[(size_t)slash_sel].first;
+                    st.input.clear();
+                    st.caret = 0;
+                    if (cmd == "new") new_tab();
+                    else run_command(cmd, "");
+                    redraw();
+                    continue;
+                }
+                if (k.code == Key::Char && k.ch == 9) {  // Tab completes the highlighted command
+                    composer_push_undo();
+                    st.input = "/" + slash_matches[(size_t)slash_sel].first + " ";
+                    st.caret = (int)st.input.size();
+                    redraw();
+                    continue;
+                }
+            }
+            // anything else (text, backspace, caret moves) falls through to the composer
+        }
+        if (mention_open) {
+            if (k.code == Key::Esc) {
+                mention_dismissed = true;
+                mention_dismissed_on = mention_token();
+                redraw();
+                continue;
+            }
+            if (!mention_cands.empty()) {
+                const int n = (int)mention_cands.size();
+                if (k.code == Key::Up) {
+                    mention_sel = (mention_sel + n - 1) % n;
+                    redraw();
+                    continue;
+                }
+                if (k.code == Key::Down) {
+                    mention_sel = (mention_sel + 1) % n;
+                    redraw();
+                    continue;
+                }
+                if (k.code == Key::Enter || (k.code == Key::Char && k.ch == 9)) {
+                    mention_insert(mention_cands[(size_t)mention_sel]);
+                    redraw();
+                    continue;
+                }
+            }
+            // typing keeps filtering: characters fall through to the composer
+        }
+        if (model_picker_open) {
+            if (k.code == Key::Esc) {
+                model_picker_open = false;
+                redraw();
+                continue;
+            }
+            if (k.code == Key::Up) {
+                if (!mp_ids.empty()) mp_sel = (mp_sel + (int)mp_ids.size() - 1) % (int)mp_ids.size();
+                redraw();
+                continue;
+            }
+            if (k.code == Key::Down) {
+                if (!mp_ids.empty()) mp_sel = (mp_sel + 1) % (int)mp_ids.size();
+                redraw();
+                continue;
+            }
+            if (k.code == Key::Enter) {
+                if (mp_sel >= 0 && mp_sel < (int)mp_ids.size()) {
+                    const std::string m = mp_ids[(size_t)mp_sel];
+                    st.cfg.model = m;
+                    auto& rc = st.cfg.recent_models;  // move-to-front, cap at 12
+                    rc.erase(std::remove(rc.begin(), rc.end(), m), rc.end());
+                    rc.insert(rc.begin(), m);
+                    if (rc.size() > 12) rc.resize(12);
+                    save_config(st.cfg);
+                    st.log.push_back(Msg{"system", "model: " + m, ""});
+                }
+                model_picker_open = false;
+                redraw();
+                continue;
+            }
+            if (k.code == Key::Backspace) {
+                if (!mp_query.empty()) mp_query.pop_back();
+                rebuild_model_rows();
+                redraw();
+                continue;
+            }
+            if (k.code == Key::Char && (unsigned char)k.ch >= 32) {
+                mp_query += k.ch;
+                rebuild_model_rows();
+                redraw();
+                continue;
+            }
+            continue;  // swallow everything else while the picker owns the keyboard
+        }
+        if (settings_open) {
+            if (settings_add) {
+                if (k.code == Key::Esc) {
+                    settings_add = false;
+                    settings_add_buf.clear();
+                } else if (k.code == Key::Enter) {
+                    std::string block;
+                    std::size_t total = 0;
+                    add_path(settings_add_buf, block, total, 0);
+                    if (total > 0) {
+                        st.contexts.push_back(block);
+                        st.log.push_back(Msg{"system",
+                                             "added " + settings_add_buf + " (" +
+                                                 std::to_string(total) + " bytes)",
+                                             ""});
+                    } else {
+                        st.log.push_back(
+                            Msg{"system", "nothing added for " + settings_add_buf, ""});
+                    }
+                    settings_add = false;
+                    settings_add_buf.clear();
+                } else if (k.code == Key::Backspace) {
+                    if (!settings_add_buf.empty()) settings_add_buf.pop_back();
+                } else if (k.code == Key::Char && (unsigned char)k.ch >= 32) {
+                    settings_add_buf += k.ch;
+                }
+                redraw();
+                continue;
+            }
+            const int rows = (int)st.contexts.size() + 5;
+            if (k.code == Key::Esc) {
+                settings_open = false;
+            } else if (k.code == Key::Up) {
+                settings_sel = (settings_sel + rows - 1) % rows;
+            } else if (k.code == Key::Down) {
+                settings_sel = (settings_sel + 1) % rows;
+            } else if (k.code == Key::Left || k.code == Key::Right) {
+                const int dir = (k.code == Key::Right) ? 1 : -1;
+                if (settings_sel == 0) {
+                    static const char* lv[] = {"low", "medium", "high", "max"};
+                    int cur = -1;
+                    for (int i = 0; i < 4; ++i)
+                        if (st.cfg.verbosity == lv[i]) cur = i;
+                    cur = (cur + dir + 4) % 4;
+                    st.cfg.verbosity = lv[cur];
+                    save_config(st.cfg);
+                } else if (settings_sel == 1) {
+                    static const long vals[] = {0, 16384, 32768, 65536, 131072, 262144, 524288, 2097152};
+                    int cur = 0;
+                    for (int i = 0; i < 8; ++i)
+                        if (st.cfg.compact_in == vals[i]) cur = i;
+                    cur = (cur + dir + 8) % 8;
+                    st.cfg.compact_in = vals[cur];
+                    save_config(st.cfg);
+                } else if (settings_sel == 2) {
+                    static const long vals[] = {1024, 2048, 4096, 8192, 16384, 32768, 65536};
+                    int cur = 2;
+                    for (int i = 0; i < 7; ++i)
+                        if (st.cfg.compact_out == vals[i]) cur = i;
+                    cur = (cur + dir + 7) % 7;
+                    st.cfg.compact_out = vals[cur];
+                    save_config(st.cfg);
+                }
+            } else if (k.code == Key::Enter) {
+                if (settings_sel == (int)st.contexts.size() + 4) {
+                    settings_add = true;
+                    settings_add_buf.clear();
+                }
+            } else if (k.code == Key::Char && k.ch == 'x' &&
+                       settings_sel >= 4 && settings_sel < (int)st.contexts.size() + 4) {
+                st.contexts.erase(st.contexts.begin() + (settings_sel - 4));
+                if (settings_sel > 4) --settings_sel;
+            } else if (k.code == Key::Char && k.ch == '+') {
+                settings_add = true;
+                settings_add_buf.clear();
+            }
+            redraw();
+            continue;
+        }
+        if (msg_menu_open) {
+            if (k.code == Key::Esc) {
+                msg_menu_open = false;
+            } else if (k.code == Key::Up) {
+                msg_menu_sel = (msg_menu_sel + 2) % 3;
+            } else if (k.code == Key::Down) {
+                msg_menu_sel = (msg_menu_sel + 1) % 3;
+            } else if (k.code == Key::Enter) {
+                run_msg_menu();
+                msg_menu_open = false;
+            }
+            redraw();
             continue;
         }
         if (renaming) {
@@ -3169,9 +5237,8 @@ int run(const Config& cfg, const std::string& resume_path) {
             }
             continue;
         }
-        if (k.code == Key::Char && k.ch == 3) {  // ctrl+c
-            if (g_stream_running.load()) cancel_stream();
-            else if (!st.input.empty()) { st.input.clear(); st.caret = 0; }
+        if (k.code == Key::Char && k.ch == 3) {  // ctrl+c: clear the composer; quit if empty
+            if (!st.input.empty()) { composer_push_undo(); st.input.clear(); st.caret = 0; }
             else quit = true;
             continue;
         }
@@ -3183,16 +5250,29 @@ int run(const Config& cfg, const std::string& resume_path) {
             if (st.input.empty()) quit = true;
             continue;
         }
-        if (k.code == Key::Char && k.ch == 16) { palette = true; pal_sel = 0; continue; }  // ctrl+p
+        if (k.code == Key::Char && k.ch == 16) {  // ctrl+p
+            palette = true;
+            pal_sel = 0;
+            slash_dismissed = true;
+            slash_dismissed_on = st.input;
+            continue;
+        }
         if (k.code == Key::ShiftTab) { st.plan_mode = !st.plan_mode; redraw(); continue; }
         if (k.code == Key::Char && k.ch == 12) { st.log.clear(); continue; }  // ctrl+l
+        if (k.code == Key::Char && k.ch == 26 && !k.shift) { composer_undo(); redraw(); continue; }  // ctrl+z
+        if (k.code == Key::Char && k.ch == 26 && k.shift) { composer_redo(); redraw(); continue; }  // ctrl+shift+z
         if (k.code == Key::Enter) { submit(); continue; }
         if (k.code == Key::Backspace && st.caret > 0) {
+            composer_push_undo();
             st.input.erase(st.caret - 1, 1);
             --st.caret;
             continue;
         }
-        if (k.code == Key::Delete && st.caret < st.input.size()) { st.input.erase(st.caret, 1); continue; }
+        if (k.code == Key::Delete && st.caret < st.input.size()) {
+            composer_push_undo();
+            st.input.erase(st.caret, 1);
+            continue;
+        }
         if (k.code == Key::Left && st.caret > 0) { --st.caret; continue; }
         if (k.code == Key::Right && st.caret < st.input.size()) { ++st.caret; continue; }
         if (k.code == Key::Home) { st.caret = 0; continue; }
@@ -3218,10 +5298,44 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (k.code == Key::WheelUp) { scroll = std::min(scroll + 3, 1000); continue; }
         if (k.code == Key::WheelDown) { scroll = std::max(scroll - 3, 0); continue; }
         if (k.code == Key::MouseDown) {
+            if (msg_menu_open) {
+                // a click inside the menu picks an action; anywhere else closes it
+                if (k.mx >= msg_menu_x && k.mx < msg_menu_x + 38 && k.my >= msg_menu_y &&
+                    k.my < msg_menu_y + 6) {
+                    const int item = k.my - msg_menu_y - 2;  // row 0 border, 1 title, 2-4 items
+                    if (item >= 0 && item < 3) {
+                        msg_menu_sel = item;
+                        run_msg_menu();
+                    }
+                }
+                msg_menu_open = false;
+                redraw();
+                continue;
+            }
+            // click a sent user message → action menu (copy / revert / fork)
+            for (const auto& ur : user_rows) {
+                if (ur.first == k.my) {
+                    msg_menu_open = true;
+                    msg_menu_msg = ur.second;
+                    msg_menu_sel = 0;
+                    msg_menu_x = std::max(1, std::min(k.mx - 2, sz.w - 39));
+                    msg_menu_y = std::max(1, std::min(k.my, sz.h - 7));
+                    break;
+                }
+            }
             // click a "Thought" header to collapse/expand its reasoning
             for (const auto& row : thought_rows) {
                 if (row.first == k.my && row.second >= 0 && row.second < (int)st.log.size()) {
                     st.log[(size_t)row.second].think_open = !st.log[(size_t)row.second].think_open;
+                    break;
+                }
+            }
+            // click a code-view toggle to collapse/expand that code block
+            for (const auto& row : code_rows) {
+                if (row.first == k.my) {
+                    auto it = g_code_expanded.find(row.second);
+                    if (it != g_code_expanded.end()) g_code_expanded.erase(it);
+                    else g_code_expanded.insert(row.second);
                     break;
                 }
             }
@@ -3237,6 +5351,81 @@ int run(const Config& cfg, const std::string& resume_path) {
                 if (row[0] == k.my && k.mx >= row[1] && k.mx < row[2] &&
                     row[3] >= 0 && row[3] < (int)st.log.size()) {
                     copy_to_clipboard(st.log[(size_t)row[3]].text);
+                    copied_msg = row[3];
+                    copied_tp = std::chrono::steady_clock::now();
+                    break;
+                }
+            }
+            // click an attachment pill: "file" opens the file in the default
+            // program; "clipboard" copies the pasted text
+            for (const auto& ar : attach_rows) {
+                if (ar[0] == k.my && k.mx >= ar[1] && k.mx < ar[2] &&
+                    ar[3] >= 0 && ar[3] < (int)st.log.size()) {
+                    if (ar[4] == 0) {
+                        for (const auto& a : st.log[(size_t)ar[3]].attachments) {
+                            std::string path;
+                            if (a.rfind("file:", 0) == 0) path = a.substr(5);
+                            else if (a.rfind("imagefile:", 0) == 0) path = a.substr(10);
+                            if (path.empty()) continue;
+                            // shell-escape single quotes so odd paths still work
+                            std::string esc;
+                            for (char ch : path) {
+                                if (ch == '\'') esc += "'\\''";
+                                esc += ch;
+                            }
+                            const std::string cmd =
+                                "xdg-open '" + esc + "' >/dev/null 2>&1 || open '" + esc +
+                                "' >/dev/null 2>&1";
+                            (void)std::system(cmd.c_str());
+                        }
+                    } else {
+                        // clipboard chip: copy the pasted text; if there is none
+                        // (e.g. an image was pasted), open that image instead
+                        std::string payload;
+                        for (const auto& a : st.log[(size_t)ar[3]].attachments) {
+                            if (a.rfind("clip:", 0) == 0) {
+                                if (!payload.empty()) payload += "\n\n";
+                                payload += a.substr(5);
+                            }
+                        }
+                        if (!payload.empty()) {
+                            copy_to_clipboard(payload);
+                        } else {
+                            for (const auto& a : st.log[(size_t)ar[3]].attachments) {
+                                if (a.rfind("imagefile:", 0) != 0) continue;
+                                std::string path = a.substr(10);
+                                std::string esc;
+                                for (char ch : path) {
+                                    if (ch == '\'') esc += "'\\''";
+                                    esc += ch;
+                                }
+                                const std::string cmd =
+                                    "xdg-open '" + esc + "' >/dev/null 2>&1 || open '" + esc +
+                                    "' >/dev/null 2>&1";
+                                (void)std::system(cmd.c_str());
+                            }
+                        }
+                        copied_attach = true;
+                        copied_attach_tp = std::chrono::steady_clock::now();
+                    }
+                    break;
+                }
+            }
+            // click a link (URL or file path) → hand it to the default program /
+            // browser (xdg-open handles http(s)/file URLs and local paths alike)
+            for (const auto& lr : link_rows) {
+                if (lr.row == k.my && k.mx >= lr.col0 && k.mx < lr.col1) {
+                    std::string target = lr.url;
+                    if (target.rfind("~/", 0) == 0) target = home_dir() + target.substr(1);
+                    std::string esc;
+                    for (char ch : target) {
+                        if (ch == '\'') esc += "'\\''";
+                        esc += ch;
+                    }
+                    const std::string cmd =
+                        "xdg-open '" + esc + "' >/dev/null 2>&1 || open '" + esc +
+                        "' >/dev/null 2>&1";
+                    (void)std::system(cmd.c_str());
                     break;
                 }
             }
@@ -3281,30 +5470,55 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (k.code == Key::PageUp) { scroll = std::min(scroll + 20, 1000); continue; }
         if (k.code == Key::PageDown) { scroll = std::max(scroll - 20, 0); continue; }
         if (k.code == Key::Paste) {
-            // Bracketed paste carries the payload; Ctrl+V / Shift+V fetch the clipboard.
-            // The payload becomes a composer chip ([Text] / [~Pasted N lines]) and
-            // expands to the full text only when the prompt is submitted.
-            std::string text = k.paste.empty() ? clipboard_paste() : k.paste;
-            for (char& chr : text) if (chr == '\r') chr = '\n';
-            if (!text.empty() && text.back() == '\n') text.pop_back();
-            if (!text.empty()) {
-                if (st.pastes.size() < 30) {
-                    st.pastes.push_back(text);
-                    st.input.insert(st.caret, 1, (char)paste_marker((int)st.pastes.size() - 1));
+            // Bracketed paste carries text; Ctrl+V / Shift+V fetch the clipboard.
+            // Keyboard-initiated pastes prefer a clipboard image (screenshots get
+            // a red [Image · N KB] chip); text becomes a blue [Text · N lines]
+            // chip. Both expand on submit — images as multimodal parts.
+            // After a chip, guarantee a separating space so typing right after the
+            // paste doesn't butt up against it (e.g. "[Image · 83 KB]text").
+            auto space_after_chip = [&]() {
+                const bool next_is_space =
+                    st.caret < st.input.size() &&
+                    (st.input[st.caret] == ' ' || st.input[st.caret] == '\n');
+                if (!next_is_space) {
+                    st.input.insert(st.caret, 1, ' ');
                     ++st.caret;
-                } else {  // chip store full: fall back to inline text
-                    st.input.insert(st.caret, text);
-                    st.caret += text.size();
+                }
+            };
+            composer_push_undo();
+            std::string img;
+            if (k.paste.empty() && st.pastes.size() < 30) img = clipboard_image();
+            if (!img.empty() && st.pastes.size() < 30) {
+                st.pastes.push_back(img);
+                st.input.insert(st.caret, 1, (char)paste_marker((int)st.pastes.size() - 1));
+                ++st.caret;
+                space_after_chip();
+            } else {
+                std::string text = k.paste.empty() ? clipboard_paste() : k.paste;
+                for (char& chr : text) if (chr == '\r') chr = '\n';
+                if (!text.empty() && text.back() == '\n') text.pop_back();
+                if (!text.empty()) {
+                    if (st.pastes.size() < 30) {
+                        st.pastes.push_back(text);
+                        st.input.insert(st.caret, 1, (char)paste_marker((int)st.pastes.size() - 1));
+                        ++st.caret;
+                        space_after_chip();
+                    } else {  // chip store full: fall back to inline text
+                        st.input.insert(st.caret, text);
+                        st.caret += text.size();
+                    }
                 }
             }
             continue;
         }
         if (k.code == Key::NewLine) {
+            composer_push_undo();
             st.input.insert(st.caret, 1, '\n');
             ++st.caret;
             continue;
         }
         if (k.code == Key::Char && (unsigned char)k.ch >= 32) {
+            composer_push_undo();
             st.input.insert(st.caret, 1, k.ch);
             ++st.caret;
         }

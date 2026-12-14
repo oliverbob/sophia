@@ -6,6 +6,8 @@
 Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini with 1M context on one 24 GiB GPU
 </h3>
 
+<p align="center"><i>Democratizing Vibe-coding on general hardware</i></p>
+
 <p align="center">
   <b>Sophia</b> is authored by <b>Bob Reyes</b> — the Sophia CLI tools (harness + terminal client) are released under a <a href="LICENSE-SOPHIA">separate license</a>.
 </p>
