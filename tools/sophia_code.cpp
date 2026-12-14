@@ -918,19 +918,14 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            static const char* art[3] = {
-                "█▀▀ █▀▀█ █▀▀█ █  █ ▀ █▀▀█ █▀▀▀ █▀▀█ █▀ █▀▀█",
-                "▀▀▀█ █  █ █▀▀ █ █▀█ █ █▀▀█ █    █  █ █  █ █▀▄",
-                "▀▀▀▀ ▀▀▀ ▀    ▀  ▀ ▀  ▀ ▀▀▀▀  ▀▀▀  ▀▀▀▀",
-            };
-            int lw = 0;
-            for (int i = 0; i < 3; ++i)
-                lw = std::max(lw, (int)cells(art[i], std::strlen(art[i])));
-            for (int i = 0; i < 3; ++i) {
-                const int pad = (W - lw) / 2;
+            auto row6 = [&](int r) { std::string x; for (int g = 0; g < 6; ++g) x += k_glyph[g][r]; return x; };
+            const std::string l0 = row6(0);
+            const int lwidth = (int)cells(l0, l0.size());
+            for (int i = 0; i < 5; ++i) {
+                const int pad = (W - (int)cells(l0, l0.size())) / 2;
                 o += "\033[" + std::to_string((H - 5) / 3 + i) + ";1H" +
-                     std::string((W - lw) / 2 > 0 ? (size_t)((W - lw) / 2) : 0, ' ') +
-                     std::string(C::pix_light) + art[i] + C::reset;
+                     std::string(pad > 0 ? (size_t)pad : 0, ' ') +
+                     std::string(C::pix_light) + row6(i) + C::reset;
             }
             const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
