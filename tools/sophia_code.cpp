@@ -868,9 +868,9 @@ void on_winch(int) { g_winch.store(true); }
 // Shadow markers: '_' = shadowed space, '^' = block-over-shadow (recessed).
 static const char* k_logo_left[4] = {
     "",
-    "█▀▀▀ █▀▀█ █▀▀█ █  ▄  ▀    ▀▀▄",
-    "▀▀▀▄ █__█ █__█ █▀▀█  █   █^^█",
-    "▀▀▀▀ ▀▀▀▀ █▀▀▀ █  █  █   █,,█",
+    "█▀▀▀ █▀▀█ █▀▀█ █  ▄ ▀▀  ▀▀▄",
+    "▀▀▀▄ █__█ █__█ █▀▀█ ██ █^^█",
+    "▀▀▀▀ ▀▀▀▀ █▀▀▀ █  █ ██ █,,█",
 };
 static const char* k_logo_right[4] = {
     "             ▄     ",
@@ -961,8 +961,8 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            const bool full_logo = W >= 51;
-            const int logo_w = full_logo ? 49 : 29;
+            const bool full_logo = W >= 49;
+            const int logo_w = full_logo ? 47 : 27;
             const int lpad = (W - logo_w) / 2;
             const int ltop = (H - 8) / 3;
             const std::string fg_l = C::dim;
@@ -974,7 +974,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                 emit_logo_row(line, lrow, fg_l);
                 if (full_logo) {
                     int lc = cells(lrow, lrow.size());
-                    for (; lc < 29; ++lc) line += " ";
+                    for (; lc < 27; ++lc) line += " ";
                     line += " ";
                     emit_logo_row(line, k_logo_right[r], fg_r);
                 }
