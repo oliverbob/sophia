@@ -116,7 +116,7 @@ bool chat_once_with(const std::string& base, const std::string& key, const json&
         return false;
     }
     close(tfd);
-    std::string cmd = "curl -sS -m 300";
+    std::string cmd = "curl -sS -m 300 --connect-timeout 5";
     if (!key.empty()) cmd += " -H 'Authorization: Bearer " + key + "'";
     cmd += " --data-binary @" + std::string(tpl) + " '" + base + "/chat/completions'";
     FILE* pipe = popen(cmd.c_str(), "r");
@@ -746,6 +746,18 @@ int main(int argc, char** argv) {
             return;
         }
         {
+            const std::string probe_cmd =
+                "curl -s -m 8 --connect-timeout 5 -o /dev/null -w '%{http_code}' '" + base + "/models'";
+            FILE* pf = popen(probe_cmd.c_str(), "r");
+            const int code = pf ? std::atoi(read_all(pf).c_str()) : 0;
+            if (pf) pclose(pf);
+            if (code == 0) {
+                res.status = 400;
+                res.set_content("{\"error\":\"upstream unreachable: " + base + "\"}", "application/json");
+                return;
+            }
+        }
+        {
             std::lock_guard<std::mutex> lk(g_cfg_mtx);
             g_cfg.base = base;
             g_cfg.model = body.value("model", std::string());
@@ -766,7 +778,7 @@ int main(int argc, char** argv) {
                 return;
             }
         }
-        std::string cmd = "curl -sS";
+        std::string cmd = "curl -sS --connect-timeout 5";
         std::string key = cfg.key;
         const std::string auth = req.get_header_value("Authorization");
         if (!auth.empty()) key = auth.starts_with("Bearer ") ? auth.substr(7) : auth;

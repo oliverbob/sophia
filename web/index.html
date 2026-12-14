@@ -1747,7 +1747,10 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ upstream: base, model, api_key: $('models-key').value.trim() }),
       });
-      $('models-status').textContent = res.ok ? 'applied' : 'apply failed (HTTP ' + res.status + ')';
+      const rerr = res.ok ? null : await res.json().catch(() => null);
+      $('models-status').textContent = res.ok
+        ? 'applied'
+        : 'apply failed: ' + (rerr?.error || ('HTTP ' + res.status));
       if (res.ok) { loadModelsDialog(); pollStats(); }
     } catch (_) { $('models-status').textContent = 'apply failed'; }
   }
