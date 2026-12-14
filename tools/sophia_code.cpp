@@ -918,15 +918,14 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            static const char* art[4] = {
-                "▄▄▄▄▄▄▄▄▄▄▄▄█  ▄▀▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
-                "▀▀▀██  ██  ██▀▀███▀▀██    █  ██  ██▀▀█",
-                "▀▀▀▀▀▀▀▀█▀▀▀  ▀▀▀  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
-                "        ▀",
+            static const char* art[3] = {
+                "▄▀▀  ▄▀▀▄ █▀▀▄ █   █   ▀    ▀▀▀▄ ▀▀▀  ▄▀▀▀▄  ▀▄  ▄▀▀▄",
+                " ▀▄  █   █ █▀▀▀  █▀▀▄   █   ▀█  █▀▀▀ █     █   █   ▀█  █▀▀▀",
+                " ▀▀    ▀▀▀  █     █   ▀   ▀    ▀▀▀   ▀▀▀   ▀▀▀   ▀▀    ▀▀▀",
             };
             int lw = 0;
-            for (int i = 0; i < 4; ++i) lw = std::max(lw, (int)cells(art[i], std::strlen(art[i])));
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 3; ++i) lw = std::max(lw, (int)cells(art[i], std::strlen(art[i])));
+            for (int i = 0; i < 3; ++i) {
                 const int pad = (W - lw) / 2;
                 o += "\033[" + std::to_string((H - 7) / 3 + i) + ";1H" +
                      std::string(pad > 0 ? (size_t)pad : 0, ' ') +
