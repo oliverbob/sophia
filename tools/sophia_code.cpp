@@ -918,22 +918,14 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            static const char* art[3] = {
-                "▄▀▀  ▄▀▀▄ █▀▀▄ █   █   ▀    ▀▀▀▄ ▀▀▀  ▄▀▀▀▄  ▀▄  ▄▀▀▄",
-                " ▀▄  █   █ █▀▀▀  █▀▀▄   █   ▀█  █▀▀▀ █     █   █   ▀█  █▀▀▀",
-                " ▀▀    ▀▀▀  █     █   ▀   ▀    ▀▀▀   ▀▀▀   ▀▀▀   ▀▀    ▀▀▀",
-            };
-            int lw = 0;
-            for (int i = 0; i < 3; ++i) lw = std::max(lw, (int)cells(art[i], std::strlen(art[i])));
-            for (int i = 0; i < 3; ++i) {
-                const int pad = (W - lw) / 2;
-                o += "\033[" + std::to_string((H - 7) / 3 + i) + ";1H" +
-                     std::string(pad > 0 ? (size_t)pad : 0, ' ') +
-                     std::string(C::pix_light) + art[i] + C::reset;
-            }
+            const std::string word = "sophiacode";
+            const int wrow = (H - 6) / 3;
+            o += "\033[" + std::to_string(wrow) + ";1H" +
+                 std::string((W - (int)word.size()) / 2 > 0 ? (size_t)((W - (int)word.size()) / 2) : 0, ' ') +
+                 "\033[1m" + std::string(C::pix_light) + word + C::reset;
             const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
-            const int ctop = (H - 5) / 3 + 8;
+            const int ctop = wrow + 3;
             const std::string ph = "Ask anything…  \"What is the tech stack of this project?\"";
             const bool have = !st.input.empty();
             const int innerw = have ? (int)cells(st.input, st.input.size())
