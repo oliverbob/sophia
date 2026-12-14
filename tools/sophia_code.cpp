@@ -679,6 +679,8 @@ constexpr const char* green = "\033[38;2;127;216;143m";   // #7fd88f success
 constexpr const char* blue = "\033[38;2;92;156;245m";     // link/info
 constexpr const char* panel = "\033[48;2;37;37;37m";      // #252525 secondary bg
 constexpr const char* darker = "\033[48;2;18;18;18m";     // #121212 darker bg
+constexpr const char* pix_light = "\033[38;2;224;224;224m";
+constexpr const char* pix_dark = "\033[38;2;106;106;106m";
 constexpr const char* reset = "\033[0m";
 }  // namespace C
 
