@@ -6,8 +6,7 @@
 #           ./run.sh stop       gracefully stop the seppia server
 #           ./run.sh restart    stop if running, then start again
 #
-# NOTE: this kills the strata server stack — any chat session served by it (this
-# opencode session included) goes dark. Restart strata the usual way when done.
+# NOTE: chat sessions served by the previous seppia run may be lost on restart.
 set -uo pipefail
 cd "$(dirname "$0")"
 
@@ -120,7 +119,7 @@ HOST="${HOST:-0.0.0.0}"   # bind address for both serve and harness mode
 PORT="${PORT:-8003}"
 MODEL_ID="${MODEL_ID:-qwen4-dflash}"
 
-# 1 = stop the strata stack first (supervisor + engine, ~19.4 GiB VRAM)
+# We no longer stop the strata stack; proceed directly to server start.
 STOP_STRATA="${STOP_STRATA:-0}"
 
 # Extra seppia flags, e.g. "--hud" or "--vram-budget 16gb --kv-disk auto"
@@ -221,21 +220,7 @@ fi
 # fall back to harness mode (OpenAI-compatible proxy). This handles environments
 # where the GPU is present but CUDA device assignment is contested (e.g. multi-user
 # host, container restarts, or driver/process conflicts).
-if [ "$STOP_STRATA" = "1" ]; then
-  echo "[run] stopping strata (control plane first so it cannot relaunch the engine)..."
-  pkill -f 'strata\.py launch' 2>/dev/null
-  pkill -f 'strata_control\.runtime' 2>/dev/null
-  pkill -f 'serve\.server --engine strata' 2>/dev/null
-  pkill -f 'strata --serve' 2>/dev/null
-  sleep 2
-  for pat in 'strata\.py launch' 'strata_control\.runtime' 'serve\.server --engine strata' 'strata --serve'; do
-    pkill -9 -f "$pat" 2>/dev/null
-  done
-else
-  echo "[run] strata stopping disabled — proceeding directly to server start"
-fi
-
-echo "[run] waiting for VRAM to free..."
+echo "[run] proceeding directly to server start"
 used=99999
 for _ in $(seq 1 60); do
   used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
