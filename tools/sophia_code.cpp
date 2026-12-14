@@ -918,14 +918,33 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[2J\033[H";
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
-            const std::string word = "sophiacode";
-            const int wrow = (H - 6) / 3;
-            o += "\033[" + std::to_string(wrow) + ";1H" +
-                 std::string((W - (int)word.size()) / 2 > 0 ? (size_t)((W - (int)word.size()) / 2) : 0, ' ') +
-                 "\033[1m" + std::string(C::pix_light) + word + C::reset;
+            static const char* low[6][5] = {
+                {".###.", "#....", ".##..", "...#.", "###.."},
+                {".###.", "#...#", "#...#", "#...#", ".###."},
+                {"####.", "#...#", "####.", "#....", "#...."},
+                {"#...#", "#...#", "###..", "#..#.", "#...#"},
+                {".#...", ".....", "..#..", ".#...", ".#..."},
+                {".###.", "....#", ".###.", "#..#.", ".###."},
+            };
+            auto rowl = [&](int r) {
+                std::string x;
+                for (int g = 0; g < 6; ++g) {
+                    for (const char c : std::string(low[g][r])) x += (c == '#') ? "█" : " ";
+                    x += " ";
+                }
+                return x;
+            };
+            const std::string l0 = rowl(0);
+            const int lwidth = (int)cells(l0, l0.size()) - 1;
+            for (int i = 0; i < 5; ++i) {
+                const int pad = (W - lwidth) / 2;
+                o += "\033[" + std::to_string((H - 8) / 3 + i) + ";1H" +
+                     std::string((W - lwidth) / 2 > 0 ? (size_t)((W - lwidth) / 2) : 0, ' ') +
+                     std::string(C::pix_light) + rowl(i) + C::reset;
+            }
             const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
-            const int ctop = wrow + 3;
+            const int ctop = (H - 8) / 3 + 7;
             const std::string ph = "Ask anything…  \"What is the tech stack of this project?\"";
             const bool have = !st.input.empty();
             const int innerw = have ? (int)cells(st.input, st.input.size())
