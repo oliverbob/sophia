@@ -684,45 +684,12 @@ constexpr const char* pix_dark = "\033[38;2;106;106;106m";
 constexpr const char* reset = "\033[0m";
 }  // namespace C
 
-// pixel-matrix font (5x5, +descender row) for the opencode-style dithered logo
-const std::array<std::string, 6>& pix_glyph(char c) {
-    static const std::map<char, std::array<std::string, 6>> m = {
-        {'s', {".####", "#....", ".###.", "....#", "####.", "     "}},
-        {'o', {".###.", "#...#", "#...#", "#...#", ".###.", "     "}},
-        {'p', {"####.", "#...#", "####.", "#....", "#....", "#...."}},
-        {'h', {"#...#", "#...#", "####.", "#...#", "#...#", "     "}},
-        {'i', {"..#..", ".....", "..#..", "..#..", "..#..", "     "}},
-        {'a', {".###.", "....#", ".####", "#...#", ".####", "     "}},
-        {'c', {".###.", "#....", "#....", "#....", ".###.", "     "}},
-        {'d', {"....#", ".####", "#...#", "#...#", ".####", "     "}},
-        {'e', {".###.", "#...#", "####.", "#....", ".###.", "     "}},
-    };
-    static const std::array<std::string, 6> blank = {"     ", "     ", "     ", "     ", "     ", "     "};
-    const auto it = m.find(c);
-    return it == m.end() ? blank : it->second;
-}
-
-std::vector<std::string> pixel_rows(const std::string& word) {
-    std::vector<std::string> rows(6, "");
-    for (std::size_t i = 0; i < word.size(); ++i) {
-        const auto& g = pix_glyph(word[i]);
-        for (int r = 0; r < 6; ++r) rows[r] += g[r] + (i + 1 < word.size() ? " " : "");
-    }
-    return rows;
-}
-
-// solid bold pixels (2 cells wide per pixel) — opencode-style, no dither noise
-std::string logo_line(const std::string& row) {
-    std::string out;
-    for (const char c : row) {
-        if (c != ' ') {
-            out += std::string(C::pix_light) + "██" + C::reset;
-        } else {
-            out += "  ";
-        }
-    }
-    return out;
-}
+// user-provided block-character wordmark
+constexpr const char* k_art[3] = {
+    "█▀▀ █▀▀█ █▀▀█ █  █ ▀ █▀▀█ █▀▀█ █▀▄ █▀▀█",
+    "▀▀█ █  █ █▀▀ █ █▀▀ █ █▀▀█ █    █  █ █  █ █▀▄",
+    "▀▀▀ ▀▀▀ ▀    ▀  ▀ ▀ ▀  ▀ ▀▀▀▀ ▀▀▀ ▀▀  ▀▀▀",
+};
 
 struct Msg {
     std::string role;  // user | assistant | system | error
@@ -974,13 +941,13 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const size_t li = start + (size_t)i;
                 if (li < lines.size()) o += lines[li];
                 else if (st.log.empty()) {
-                    static const std::vector<std::string> pix = pixel_rows("sophia");
-                    const int lstart = 2 + (body_h - 7) / 2;
-                    if (r >= lstart && r < lstart + 6) {
-                        const std::string plain = pix[r - lstart];
-                        const int pad = (W - (int)plain.size() * 2) / 2;
-                        o += std::string(pad > 0 ? pad : 0, ' ') + logo_line(plain);
-                    } else if (r == lstart + 6) {
+                    const int lstart = 2 + (body_h - 5) / 2;
+                    if (r >= lstart && r < lstart + 3) {
+                        const std::string ln = k_art[r - lstart];
+                        const int w = (int)cells(k_art[0], std::strlen(k_art[0]));
+                        const int pad = (W - w) / 2;
+                        o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::pix_light) + ln + C::reset;
+                    } else if (r == lstart + 3) {
                         const std::string tag = "terminal agent for the seppia engine";
                         const int pad = (W - (int)tag.size()) / 2;
                         o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::dim) + tag + C::reset;
