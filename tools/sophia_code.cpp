@@ -675,14 +675,20 @@ constexpr const char* panel = "\033[48;2;36;28;23m";
 constexpr const char* reset = "\033[0m";
 }  // namespace C
 
-constexpr const char* k_logo[] = {
-    "  ███████╗  ██████╗  ██████╗  ██╗  ██╗ ██╗",
-    "  ██╔════╝ ██╔═══██╗ ██╔═══╝  ██║  ██║ ██║",
-    "  ███████╗ ██║  ██║ █████╗    ███████║ ██║",
-    "  ╚════██║ ██║  ██║ ██╔══╝    ██╔══██║ ██║",
-    "  ███████║ ╚█████╔╝ ███████╗  ██║  ██║ ██║",
-    "  ╚══════╝  ╚════╝  ╚══════╝  ╚═╝  ╚═╝ ╚═╝",
+// per-letter 5-row block glyphs: s o p h i a
+constexpr const char* k_glyph[6][5] = {
+    {"█████ ", "█    ", "█████ ", "    █", "█████ "},  // s
+    {"█████ ", "█   █", "█   █", "█   █", "█████ "},  // o
+    {"█████ ", "█   █", "█████ ", "█    ", "█    "},  // p
+    {"█   █", "█   █", "█████ ", "█   █", "█   █"},  // h
+    {" █  ", "    ", " █  ", " █  ", " █  "},  // i
+    {"█████ ", "█   █", "█████ ", "█   █", "█   █"},  // a
 };
+std::string logo_row(int r) {
+    std::string s;
+    for (const auto& g : k_glyph) s += g[r];
+    return s;
+}
 
 struct Msg {
     std::string role;  // user | assistant | system | error
@@ -933,9 +939,12 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const size_t li = start + (size_t)i;
                 if (li < lines.size()) o += lines[li];
                 else if (st.log.empty()) {
-                    const int lstart = 2 + (body_h - 6) / 2;
-                    if (r >= lstart && r < lstart + 6)
-                        o += std::string(C::dim) + k_logo[r - lstart] + C::reset;
+                    const int lstart = 2 + (body_h - 5) / 2;
+                    if (r >= lstart && r < lstart + 5) {
+                        const std::string lr = logo_row(r - lstart);
+                        const int pad = (W - (int)lr.size()) / 2;
+                        o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::dim) + lr + C::reset;
+                    }
                 }
                 if (side_w > 0 && i < (int)side.size()) {
                     int pad = side_w - (int)side[i].size();
