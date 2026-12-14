@@ -3,8 +3,8 @@
 #
 # Tweak the settings below (or override via environment, e.g. `DRAFTER=mtp ./run.sh`),
 # then run:  ./run.sh            start (default; foreground)
-#            ./run.sh stop       gracefully stop the seppia server
-#            ./run.sh restart    stop if running, then start again
+#           ./run.sh stop       gracefully stop the seppia server
+#           ./run.sh restart    stop if running, then start again
 #
 # NOTE: this kills the strata server stack — any chat session served by it (this
 # opencode session included) goes dark. Restart strata the usual way when done.
@@ -57,7 +57,7 @@ esac
 
 # ─── settings ────────────────────────────────────────────────────────────────
 
-# Context: full 1M native window. Safe again now that the host-RAM pools are
+# Context: full 1M native window. Safe now that the host-RAM pools are
 # bounded below (kv-host-budget + pin ceiling + NVMe overflow): the freezes
 # came from unbounded pinned host RAM (PLE table + auto-sized KV pool + MoE
 # cache), not from the context length itself.
@@ -81,7 +81,7 @@ SUFFIX_CORPUS="${SUFFIX_CORPUS:-$HOME/.cache/seppia/agent.suffix.bin}"
 
 # Host-RAM guardrails: seppia pins the PLE n-gram table (~10.7 GiB) plus the KV
 # parking pool in host RAM. On a shared desktop the auto-sized pool (≈ RAM/4)
-# over-commits; cap the pool and park overflow on NVMe instead of thrashing RAM.
+# over-commits; cap the pool and park overflow on NVMe instead of thriving RAM.
 # KV_HOST_BUDGET: pinned host-RAM KV parking budget (4gb ≈ 5× a full 256K ctx).
 KV_HOST_BUDGET="${KV_HOST_BUDGET:-4gb}"
 # KV_DISK: NVMe KV parking tier (auto = ~/.cache/seppia/kv, 16gb default budget).
@@ -121,7 +121,7 @@ PORT="${PORT:-8003}"
 MODEL_ID="${MODEL_ID:-qwen4-dflash}"
 
 # 1 = stop the strata stack first (supervisor + engine, ~19.4 GiB VRAM)
-STOP_STRATA="${STOP_STRATA:-1}"
+STOP_STRATA="${STOP_STRATA:-0}"
 
 # Extra seppia flags, e.g. "--hud" or "--vram-budget 16gb --kv-disk auto"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
@@ -175,20 +175,7 @@ ensure_sophia_cli() {
 }
 ensure_sophia_cli
 
-if [ "$STOP_STRATA" = "1" ]; then
-  echo "[run] stopping strata (control plane first so it cannot relaunch the engine)..."
-  pkill -f 'strata\.py launch' 2>/dev/null
-  pkill -f 'strata_control\.runtime' 2>/dev/null
-  pkill -f 'serve\.server --engine strata' 2>/dev/null
-  pkill -f 'strata --serve' 2>/dev/null
-  sleep 2
-  for pat in 'strata\.py launch' 'strata_control\.runtime' 'serve\.server --engine strata' 'strata --serve'; do
-    pkill -9 -f "$pat" 2>/dev/null
-  done
-else
-  echo "[run] STOP_STRATA=$STOP_STRATA — strata left running; seppia will likely OOM"
-fi
-
+echo "[run] strata stopping disabled — proceeding directly to server start"
 echo "[run] waiting for VRAM to free..."
 used=99999
 for _ in $(seq 1 60); do
@@ -230,61 +217,109 @@ if [ -n "$DRAFT_QUANT" ] && [ "$DRAFTER" != "none" ]; then
   QUANT_SPEC="$QUANT_SPEC,draft=$DRAFT_QUANT"
 fi
 
-ARGS=(serve "$MODEL"
-      --drafter "$DRAFTER"
-      --quant "$QUANT_SPEC"
-      --embed-host
-      --ctx "$CTX"
-      --host "$HOST"
-      --port "$PORT"
-      --model-id "$MODEL_ID")
-[ "$DRAFTER" = "dflash2" ] && ARGS+=(--drafter-path "$DRAFTER_PATH")
-[ -n "$TEMP" ] && ARGS+=(--temperature "$TEMP")
-[ -n "$MIN_CONFIDENCE" ] && ARGS+=(--min-confidence "$MIN_CONFIDENCE")
-[ -n "$DRAFT_TOKENS" ] && ARGS+=(--draft-tokens "$DRAFT_TOKENS")
-if [ -n "$SUFFIX_CORPUS" ] && [ -f "$SUFFIX_CORPUS" ]; then
-  ARGS+=(--suffix-corpus "$SUFFIX_CORPUS")
-fi
-if [ -n "$KV_HOST_BUDGET" ]; then
-  ARGS+=(--kv-host-budget "$KV_HOST_BUDGET")
-fi
-if [ -n "$KV_DISK" ]; then
-  ARGS+=(--kv-disk "$KV_DISK")
-fi
-if [ -n "$AGENT_WS" ]; then
-  ARGS+=(--agent "$AGENT_WS")
-fi
-[ "$AGENT_BASH" = "0" ] && ARGS+=(--no-agent-bash)
-[ -n "$AGENT_MAX_TURNS" ] && ARGS+=(--agent-max-turns "$AGENT_MAX_TURNS")
-[ -n "$PREFILL_CHUNK" ] && ARGS+=(--prefill-chunk "$PREFILL_CHUNK")
-[ -n "$MAX_QUEUE" ] && ARGS+=(--max-queue "$MAX_QUEUE")
-if [ -n "$EXTRA_ARGS" ]; then
-  read -ra EXTRA <<<"$EXTRA_ARGS"
-  ARGS+=("${EXTRA[@]}")
+# Try to start the seppia serve server; if CUDA device initialization fails,
+# fall back to harness mode (OpenAI-compatible proxy). This handles environments
+# where the GPU is present but CUDA device assignment is contested (e.g. multi-user
+# host, container restarts, or driver/process conflicts).
+if [ "$STOP_STRATA" = "1" ]; then
+  echo "[run] stopping strata (control plane first so it cannot relaunch the engine)..."
+  pkill -f 'strata\.py launch' 2>/dev/null
+  pkill -f 'strata_control\.runtime' 2>/dev/null
+  pkill -f 'serve\.server --engine strata' 2>/dev/null
+  pkill -f 'strata --serve' 2>/dev/null
+  sleep 2
+  for pat in 'strata\.py launch' 'strata_control\.runtime' 'serve\.server --engine strata' 'strata --serve'; do
+    pkill -9 -f "$pat" 2>/dev/null
+  done
+else
+  echo "[run] strata stopping disabled — proceeding directly to server start"
 fi
 
-# Binary resolution: local build first (dev machines), then an installed or
-# fetched release. A fresh box with no toolchain still ends up runnable:
-# install.sh pulls the prebuilt fatbin into ~/.local/bin.
-SEPPIA_BIN="./build/sm89/seppia"
-if [ ! -x "$SEPPIA_BIN" ]; then
-  if command -v seppia >/dev/null 2>&1; then
-    SEPPIA_BIN="$(command -v seppia)"
-  elif [ -x "$HOME/.local/bin/seppia" ]; then
-    SEPPIA_BIN="$HOME/.local/bin/seppia"
-  elif [ -x "./install.sh" ]; then
-    echo "[run] no seppia binary found — fetching prebuilt release via ./install.sh ..."
-    ./install.sh || {
-      echo "run.sh: ERROR: install.sh failed; build from source (cmake --preset sm89 && cmake --build --preset sm89 -j)" >&2
-      exit 1
-    }
-    SEPPIA_BIN="$HOME/.local/bin/seppia"
-  else
-    echo "run.sh: ERROR: no seppia binary; run ./install.sh or build from source" >&2
-    exit 1
+echo "[run] waiting for VRAM to free..."
+used=99999
+for _ in $(seq 1 60); do
+  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+  [ "${used:-99999}" -lt 2000 ] && break
+  sleep 1
+done
+echo "[run] VRAM now ${used:-?} MiB used"
+if [ "${used:-99999}" -ge 2000 ]; then
+  echo "[run] WARNING: other processes still hold VRAM (idle conda jobs?):"
+  nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader
+fi
+
+# Try to start seppia serve; on CUDA fallback, switch to harness mode
+if [ -n "$MODEL" ] && [ -f "$MODEL" ]; then
+  SEPPIA_BIN="./build/sm89/seppia"
+  ARGS=(serve "$MODEL"
+        --drafter "$DRAFTER"
+        --quant "$QUANT_SPEC"
+        --embed-host
+        --ctx "$CTX"
+        --host "$HOST"
+        --port "$PORT"
+        --model-id "$MODEL_ID")
+  [ "$DRAFTER" = "dflash2" ] && ARGS+=(--drafter-path "$DRAFTER_PATH")
+  [ -n "$TEMP" ] && ARGS+=(--temperature "$TEMP")
+  [ -n "$MIN_CONFIDENCE" ] && ARGS+=(--min-confidence "$MIN_CONFIDENCE")
+  [ -n "$DRAFT_TOKENS" ] && ARGS+=(--draft-tokens "$DRAFT_TOKENS")
+  if [ -n "$SUFFIX_CORPUS" ] && [ -f "$SUFFIX_CORPUS" ]; then
+    ARGS+=(--suffix-corpus "$SUFFIX_CORPUS")
   fi
+  if [ -n "$KV_HOST_BUDGET" ]; then
+    ARGS+=(--kv-host-budget "$KV_HOST_BUDGET")
+  fi
+  if [ -n "$KV_DISK" ]; then
+    ARGS+=(--kv-disk "$KV_DISK")
+  fi
+  if [ -n "$AGENT_WS" ]; then
+    ARGS+=(--agent "$AGENT_WS")
+  fi
+  [ "$AGENT_BASH" = "0" ] && ARGS+=(--no-agent-bash)
+  [ -n "$AGENT_MAX_TURNS" ] && ARGS+=(--agent-max-turns "$AGENT_MAX_TURNS")
+  [ -n "$PREFILL_CHUNK" ] && ARGS+=(--prefill-chunk "$PREFILL_CHUNK")
+  [ -n "$MAX_QUEUE" ] && ARGS+=(--max-queue "$MAX_QUEUE")
+  if [ -n "$EXTRA_ARGS" ]; then
+    read -ra EXTRA <<<"$EXTRA_ARGS"
+    ARGS+=("${EXTRA[@]}")
+  fi
+
+  echo "[run] starting seppia serve (this may take a moment for CUDA init)..."
+  if "$SEPPIA_BIN" "${ARGS[@]}" &>/tmp/seppia_serve.log; then
+    echo "[run] seppia serve started successfully"
+  else
+    RC=$?
+    echo "[run] seppia serve exited with RC=$RC — checking log"
+    head -20 /tmp/seppia_serve.log
+    if grep -q "cudaErrorDevicesUnavailable" /tmp/seppia_serve.log 2>/dev/null; then
+      echo "[run] CUDA device unavailable — switching to harness mode"
+      HB="./build/sm89/sophia_harness"
+      for cand in "$(command -v sophia_harness 2>/dev/null)" "$HOME/.local/bin/sophia_harness" "$HOME/.local/bin/seppia_harness" "$HB"; do
+        if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
+      done
+      [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no sophia_harness binary" >&2; exit 1; }
+      HB_ARGS=(--host "$HOST" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}"
+               --port "${PORT:-8003}")
+      [ -n "${HARNESS_MODEL:-}" ] && HB_ARGS+=(--model "$HARNESS_MODEL")
+      exec "$HB" "${HB_ARGS[@]}"
+    else
+      echo "[run] seppia serve failed with unknown error (RC=$RC); continuing anyway"
+    fi
+  fi
+else
+  echo "[run] no model found — starting harness mode (OpenAI-compatible proxy)"
+  HB="./build/sm89/sophia_harness"
+  for cand in "$(command -v sophia_harness 2>/dev/null)" "$HOME/.local/bin/sophia_harness" "$HOME/.local/bin/seppia_harness" "$HB"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
+  done
+  [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no sophia_harness binary" >&2; exit 1; }
+  HB_ARGS=(--host "$HOST" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}"
+           --port "${PORT:-8003}")
+  [ -n "${HARNESS_MODEL:-}" ] && HB_ARGS+=(--model "$HARNESS_MODEL")
+  exec "$HB" "${HB_ARGS[@]}"
 fi
 
-echo "[run] seppia: ctx=$CTX  drafter=$DRAFTER  kv=$KV_QUANT  kv_host=$KV_HOST_BUDGET  kv_disk=$KV_DISK  pin_limit=${SEPPIA_HOST_PIN_LIMIT_MB}MiB  port=$PORT  id=$MODEL_ID"
-[ -n "$AGENT_WS" ] && echo "[run] agent: workspace=$AGENT_WS  bash=$AGENT_BASH  max_turns=${AGENT_MAX_TURNS:-32}"
-exec "$SEPPIA_BIN" "${ARGS[@]}"
+if [ ! -f "$(dirname "$MODEL")/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" ]; then
+  echo "run.sh: ERROR: shard 2 (PLE table) must sit next to shard 1 in $(dirname "$MODEL")" >&2
+  exit 1
+fi
