@@ -6,6 +6,10 @@
 // (first-byte / total latency, upstream usage). Used by run.sh when no local
 // model weights are present: the harness itself holds no model; every request
 // names the model it wants in the OpenAI `model` field.
+//
+// Copyright © 2026 Bob Reyes | Datu Gyud. Licensed under the Business Source
+// License 1.1 (see LICENSE-SOPHIA): free for personal, academic, and
+// sub-$1M-total-finance production use; converts to Apache-2.0 after 4 years.
 #include <httplib.h>
 
 #include <nlohmann/json.hpp>
