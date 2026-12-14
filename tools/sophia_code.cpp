@@ -288,9 +288,14 @@ bool chat_stream(const Config& cfg, const json& body,
 
 bool agent_stream(const Config& cfg, const std::string& task, const std::string& workspace,
                   const std::function<void(const std::string&, const json&)>& on,
-                  const std::vector<json>& history = {}) {
+                  const std::vector<json>& history = {},
+                  int session = 0, const std::string& session_tag = "") {
     json body = {{"task", task}, {"workspace", workspace}, {"max_turns", 16}};
     if (!history.empty()) body["history"] = history;
+    if (session > 0) {
+        body["session"] = session;
+        if (!session_tag.empty()) body["session_tag"] = session_tag;
+    }
     Proc p = spawn_curl(cfg.url + "/v1/agent", body.dump(), true);
     if (!p.fp) return false;
     g_strm_pid.store(p.pid);
@@ -1167,6 +1172,16 @@ inline std::string gen_id() {
     return s;
 }
 
+// Short random alphanumeric suffix for a session identity (e.g. "s9" + "k3m9").
+inline std::string rand_tag() {
+    static thread_local std::mt19937_64 rng{std::random_device{}()};
+    static const char* alnum = "abcdefghijklmnopqrstuvwxyz0123456789";
+    std::uniform_int_distribution<int> dist(0, 35);
+    std::string s;
+    for (int i = 0; i < 4; ++i) s += alnum[dist(rng)];
+    return s;
+}
+
 // Copy text to the system clipboard. Prefer wl-copy (Wayland-native; works in
 // foot and other terminals that don't accept OSC 52), falling back to OSC 52.
 inline void copy_to_clipboard(const std::string& text) {
@@ -1222,6 +1237,8 @@ struct Tab {
     int scroll = 0;
     bool plan_mode = false;
     long ctx_tokens = 0;
+    int session_num = 0;      // persistent session ordinal (drives "Sophia Agent-<dir>-s<N>")
+    std::string session_tag;  // short random suffix, stable for this session's lifetime
 };
 
 inline json msg_to_json(const Msg& m) {
@@ -1257,7 +1274,8 @@ inline json tab_to_json(const Tab& t) {
     return json{{"id", t.id}, {"title", t.title}, {"history", t.history}, {"log", log},
                 {"contexts", t.contexts}, {"input", t.input}, {"caret", t.caret},
                 {"pastes", t.pastes},
-                {"scroll", t.scroll}, {"plan_mode", t.plan_mode}, {"ctx_tokens", t.ctx_tokens}};
+                {"scroll", t.scroll}, {"plan_mode", t.plan_mode}, {"ctx_tokens", t.ctx_tokens},
+                {"session_num", t.session_num}, {"session_tag", t.session_tag}};
 }
 inline Tab tab_from_json(const json& j) {
     Tab t;
@@ -1277,6 +1295,8 @@ inline Tab tab_from_json(const json& j) {
     t.scroll = j.value("scroll", 0);
     t.plan_mode = j.value("plan_mode", false);
     t.ctx_tokens = j.value("ctx_tokens", (long)0);
+    t.session_num = j.value("session_num", 0);
+    t.session_tag = j.value("session_tag", std::string());
     return t;
 }
 
@@ -1311,13 +1331,25 @@ inline int load_tabs_active() {
     if (!j.is_object()) return -1;
     return j.value("active", -1);
 }
-inline void save_tabs_json(const std::vector<Tab>& tabs, int active) {
+inline int load_tabs_seq() {
+    std::ifstream f(tabs_file());
+    if (!f.good()) return 0;
+    json j;
+    try {
+        f >> j;
+    } catch (...) {
+        return 0;
+    }
+    if (!j.is_object()) return 0;
+    return j.value("seq", 0);
+}
+inline void save_tabs_json(const std::vector<Tab>& tabs, int active, int seq) {
     std::error_code ec;
     std::filesystem::create_directories(std::filesystem::path(tabs_file()).parent_path(), ec);
     json arr = json::array();
     for (const auto& t : tabs) arr.push_back(tab_to_json(t));
     std::ofstream f(tabs_file());
-    if (f) f << json{{"active", active}, {"tabs", arr}}.dump(2);
+    if (f) f << json{{"active", active}, {"seq", seq}, {"tabs", arr}}.dump(2);
 }
 
 std::string fmt_commas(long v) {
@@ -2121,6 +2153,17 @@ int run(const Config& cfg, const std::string& resume_path) {
         tabs = load_tabs_json();
     }
     if (tabs.empty()) tabs.push_back(Tab{});
+    // Session numbering: a persisted monotonic counter drives the "Sophia Agent-<dir>-s<N>"
+    // identity. Backfill any tab lacking a number/tag (older tabs.json files).
+    int session_seq = load_tabs_seq();
+    if (session_seq <= 0) {
+        session_seq = 1;
+        for (const auto& t : tabs) session_seq = std::max(session_seq, t.session_num + 1);
+    }
+    for (auto& t : tabs) {
+        if (t.session_num <= 0) t.session_num = session_seq++;
+        if (t.session_tag.empty()) t.session_tag = rand_tag();
+    }
     int active_tab = load_tabs_active();  // restore the previously-active tab
     if (active_tab < 0 || active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
     std::string title;
@@ -2172,7 +2215,10 @@ int run(const Config& cfg, const std::string& resume_path) {
     };
     auto new_tab = [&]() {
         stash_current();
-        tabs.push_back(Tab{});
+        Tab t;
+        t.session_num = session_seq++;
+        t.session_tag = rand_tag();
+        tabs.push_back(t);
         active_tab = (int)tabs.size() - 1;
         load_active();
         g_session_epoch.fetch_add(1);
@@ -2181,7 +2227,10 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (i < 0 || i >= (int)tabs.size()) return;
         tabs.erase(tabs.begin() + i);
         if (tabs.empty()) {
-            tabs.push_back(Tab{});
+            Tab t;
+            t.session_num = session_seq++;
+            t.session_tag = rand_tag();
+            tabs.push_back(t);
             active_tab = 0;
         } else if (i == active_tab) {
             if (active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
@@ -3010,11 +3059,15 @@ int run(const Config& cfg, const std::string& resume_path) {
                     hist.push_back({{"role", role}, {"content", st.history[i].value("content", std::string())}});
             }
             const std::string ws = std::filesystem::current_path().string();
+            const int sess = (active_tab >= 0 && active_tab < (int)tabs.size())
+                                 ? tabs[(size_t)active_tab].session_num : 0;
+            const std::string sess_tag = (active_tab >= 0 && active_tab < (int)tabs.size())
+                                             ? tabs[(size_t)active_tab].session_tag : std::string();
             stream_agent = true;
-            stream_worker = std::thread([cfg = st.cfg, expanded, hist, ws]() {
+            stream_worker = std::thread([cfg = st.cfg, expanded, hist, ws, sess, sess_tag]() {
                 const bool ok = agent_stream(cfg, expanded, ws,
                     [](const std::string& ev, const json& obj) { push_stream_event(ev, obj); },
-                    hist);
+                    hist, sess, sess_tag);
                 g_stream_running.store(false);
                 std::lock_guard<std::mutex> lk(g_strm_mtx);
                 g_strm_q.push_back(StreamEv{"__done__", json{{"ok", ok}}});
@@ -3273,7 +3326,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     }
     if (keep.empty()) { keep.push_back(Tab{}); keep_active = 0; }  // always leave one fresh tab
     else if (keep_active < 0) keep_active = (int)keep.size() - 1;  // active was empty → last kept
-    save_tabs_json(keep, keep_active);
+    save_tabs_json(keep, keep_active, session_seq);
     persist_session();
     if (g_title_thread.joinable()) g_title_thread.join();  // reap title worker (dtor would terminate)
     write(STDOUT_FILENO, "\033[2J\033[H", 7);

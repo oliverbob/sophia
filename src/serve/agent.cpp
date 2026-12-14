@@ -896,10 +896,19 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
                                 const std::vector<AgentSkill>& skills) {
     std::string prompt =
         "You are Sophia agent, the coding agent built into seppia serve, a local LLM inference engine.\n";
-    if (!options.session_name.empty())
-        prompt += "Your session name is \"" + options.session_name +
-                  "\". Identify yourself as \"Sophia agent " + options.session_name +
-                  "\" when communicating with other agents.\n";
+    {
+        // Preferred identity: "Sophia Agent-<workspace-dir>-s<N>" (client-supplied session
+        // ordinal). Falls back to the legacy random session name when no ordinal is given.
+        std::string identity;
+        if (options.session_num > 0 && !options.workspace.empty())
+            identity = "Sophia Agent-" + options.workspace.filename().string() + "-s" +
+                       std::to_string(options.session_num) + options.session_tag;
+        else if (!options.session_name.empty())
+            identity = "Sophia agent " + options.session_name;
+        if (!identity.empty())
+            prompt += "Identify yourself as \"" + identity +
+                      "\" when communicating with other agents.\n";
+    }
     prompt += "You run inside a native agent harness: the tool calls you emit are executed server-side, and\n"
               "their results are fed back to you automatically, turn after turn, until you answer without tools.\n"
               "\n"
@@ -1120,6 +1129,10 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
         }
         run_options.workspace = *resolved;
     }
+    const auto session_it = body.find("session");
+    if (session_it != body.end() && !session_it->is_null() && session_it->is_number_integer())
+        run_options.session_num = static_cast<int>(std::max(0LL, session_it->get<long long>()));
+    if (const std::string* tag = str_at(body, "session_tag")) run_options.session_tag = *tag;
 
     Json messages = Json::array();
     const std::vector<AgentSkill> skills = load_agent_skills(run_options);

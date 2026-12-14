@@ -18,6 +18,8 @@ struct AgentOptions {
     int bash_timeout_s = 120;
     std::vector<std::filesystem::path> skill_dirs;
     std::string session_name;  // unique per-server identity for cross-agent communication
+    int session_num = 0;       // client-supplied session ordinal; >0 → "Sophia Agent-<dir>-s<N><tag>"
+    std::string session_tag;   // short random suffix appended to the session ordinal (e.g. "as5")
 };
 
 // Generates a unique session name (e.g. "sophia-3f9a2c") for one agent server instance.
