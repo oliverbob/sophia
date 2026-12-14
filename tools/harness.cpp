@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unistd.h>
 #include <vector>
@@ -116,26 +117,32 @@ bool chat_once_with(const std::string& base, const std::string& key, const json&
         return false;
     }
     close(tfd);
-    std::string cmd = "curl -sS -m 300 --connect-timeout 5";
-    if (!key.empty()) cmd += " -H 'Authorization: Bearer " + key + "'";
-    cmd += " --data-binary @" + std::string(tpl) + " '" + base + "/chat/completions'";
-    FILE* pipe = popen(cmd.c_str(), "r");
-    if (!pipe) {
-        unlink(tpl);
-        return false;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::string cmd = "curl -sS -m 300 --connect-timeout 5";
+        if (!key.empty()) cmd += " -H 'Authorization: Bearer " + key + "'";
+        cmd += " --data-binary @" + std::string(tpl) + " '" + base + "/chat/completions'";
+        FILE* pipe = popen(cmd.c_str(), "r");
+        if (!pipe) {
+            unlink(tpl);
+            return false;
+        }
+        std::string raw = read_all(pipe);
+        pclose(pipe);
+        if (!raw.empty()) {
+            try {
+                out = json::parse(raw);
+                if (out.is_object()) {
+                    unlink(tpl);
+                    note_usage(out);
+                    return true;
+                }
+            } catch (...) {
+            }
+        }
+        if (attempt == 0) std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-    std::string raw = read_all(pipe);
-    pclose(pipe);
     unlink(tpl);
-    if (raw.empty()) return false;
-    try {
-        out = json::parse(raw);
-    } catch (...) {
-        return false;
-    }
-    if (!out.is_object()) return false;
-    note_usage(out);
-    return true;
+    return false;
 }
 
 bool upstream_chat_once(const json& body, json& out) {
