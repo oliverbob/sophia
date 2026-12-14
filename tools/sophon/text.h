@@ -36,4 +36,18 @@ std::string strip_md(const std::string& in);
 std::vector<std::string> wrap_ansi(const std::string& s, int width);
 std::vector<std::string> wrap(const std::string& s, int width);
 
+// Result of soft-wrapping composer input: the display lines plus the caret's
+// position (line, col) in that wrapped display space.
+struct ComposerWrap {
+    std::vector<std::string> lines;
+    int caret_line = 0;
+    int caret_col = 0;
+};
+
+// Soft-wrap composer input into display lines of at most `width` display
+// columns, tracking the caret's (line, col). Paste chips count at their rendered
+// width and are never split. `caret` is a byte offset into `input`.
+ComposerWrap wrap_composer(const std::string& input, std::size_t caret,
+                           const std::vector<std::string>& pastes, int width);
+
 }  // namespace sophon

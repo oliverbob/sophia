@@ -2145,26 +2145,12 @@ int run(const Config& cfg, const std::string& resume_path) {
                 st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)";
             const std::string mode = st.plan_mode ? "Plan" : "Build";
             const int meta_vis = 2 + (int)mode.size() + 3 + (int)model.size();
-            std::vector<std::string> ilines;
-            {
-                std::string cur;
-                for (char ch : st.input) {
-                    if (ch == '\n') { ilines.push_back(chips_display(cur, st.pastes)); cur.clear(); }
-                    else cur += ch;
-                }
-                ilines.push_back(chips_display(cur, st.pastes));
-            }
+            const ComposerWrap wwrap = wrap_composer(st.input, st.caret, st.pastes,
+                                                     cw - 3 > 0 ? cw - 3 : 1);
+            const std::vector<std::string>& ilines = wwrap.lines;
             const int nl = (int)ilines.size();
-            // opencode caps the composer at max(6, height/3) rows; scroll past that
-            int w_caret_line = 0, w_caret_col = 0;  // display col within the caret's line
-            {
-                for (std::size_t i = 0; i < st.caret && i < st.input.size(); ++i) {
-                    if (st.input[i] == '\n') { ++w_caret_line; w_caret_col = 0; continue; }
-                    const unsigned char u = (unsigned char)st.input[i];
-                    if (is_paste_marker(u)) w_caret_col += (int)disp_width(paste_chip(paste_slot(u), st.pastes));
-                    else if ((u & 0xC0) != 0x80) ++w_caret_col;
-                }
-            }
+            const int w_caret_line = wwrap.caret_line;
+            const int w_caret_col = wwrap.caret_col;
             const int w_max = std::max(6, H / 3);
             const int w_vis = nl < w_max ? nl : w_max;
             int w_first = 0;
@@ -2237,40 +2223,10 @@ int run(const Config& cfg, const std::string& resume_path) {
         // right wrapped row. `caret_line`/`first_line` are both in display-row units,
         // so the scroll + cursor math below is unchanged.
         const int wrap_w = main_w - 3 > 0 ? main_w - 3 : 1;
-        std::vector<std::string> dlines;
-        int caret_line = 0, caret_col = 0;
-        {
-            std::vector<std::string> segs;
-            std::string cur;
-            int cur_w = 0, cl = -1, cc = 0;
-            std::size_t i = 0;
-            while (i < st.input.size()) {
-                const unsigned char u = (unsigned char)st.input[i];
-                if (u == '\n') {
-                    if ((int)i == (int)st.caret) { cl = (int)segs.size(); cc = cur_w; }
-                    segs.push_back(cur); cur.clear(); cur_w = 0; ++i; continue;
-                }
-                int uw = 1;
-                std::size_t ulen = 1;
-                if (is_paste_marker(u)) {
-                    uw = (int)disp_width(paste_chip(paste_slot(u), st.pastes));
-                } else if ((u & 0xC0) == 0x80) {
-                    ++i; continue;  // stray UTF-8 continuation byte
-                } else if (u >= 0xF0) ulen = 4;
-                else if (u >= 0xE0) ulen = 3;
-                else if (u >= 0xC0) ulen = 2;
-                if (cur_w + uw > wrap_w && !cur.empty()) { segs.push_back(cur); cur.clear(); cur_w = 0; }
-                if ((int)i == (int)st.caret) { cl = (int)segs.size(); cc = cur_w; }
-                cur.append(st.input, i, ulen);
-                cur_w += uw;
-                i += ulen;
-            }
-            segs.push_back(cur);
-            if (cl < 0) { cl = (int)segs.size() - 1; cc = cur_w; }  // caret at end of input
-            caret_line = cl; caret_col = cc;
-            dlines.reserve(segs.size());
-            for (const auto& s : segs) dlines.push_back(chips_display(s, st.pastes));
-        }
+        const ComposerWrap cwrap = wrap_composer(st.input, st.caret, st.pastes, wrap_w);
+        std::vector<std::string> dlines = cwrap.lines;
+        const int caret_line = cwrap.caret_line;
+        const int caret_col = cwrap.caret_col;
         const int nl = (int)dlines.size();
         // opencode caps the composer at max(6, height/3) rows; scroll past that, caret stays visible
         const int max_lines = std::max(6, H / 3);

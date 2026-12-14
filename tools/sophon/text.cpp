@@ -276,5 +276,41 @@ std::vector<std::string> wrap(const std::string& s, int width) {
     return lines;
 }
 
+ComposerWrap wrap_composer(const std::string& input, std::size_t caret,
+                           const std::vector<std::string>& pastes, int width) {
+    ComposerWrap w;
+    std::vector<std::string> segs;
+    std::string cur;
+    int cur_w = 0, cl = -1, cc = 0;
+    std::size_t i = 0;
+    while (i < input.size()) {
+        const unsigned char u = (unsigned char)input[i];
+        if (u == '\n') {
+            if ((int)i == (int)caret) { cl = (int)segs.size(); cc = cur_w; }
+            segs.push_back(cur); cur.clear(); cur_w = 0; ++i; continue;
+        }
+        int uw = 1;
+        std::size_t ulen = 1;
+        if (is_paste_marker(u)) {
+            uw = (int)disp_width(paste_chip(paste_slot(u), pastes));
+        } else if ((u & 0xC0) == 0x80) {
+            ++i; continue;  // stray UTF-8 continuation byte
+        } else if (u >= 0xF0) ulen = 4;
+        else if (u >= 0xE0) ulen = 3;
+        else if (u >= 0xC0) ulen = 2;
+        if (cur_w + uw > width && !cur.empty()) { segs.push_back(cur); cur.clear(); cur_w = 0; }
+        if ((int)i == (int)caret) { cl = (int)segs.size(); cc = cur_w; }
+        cur.append(input, i, ulen);
+        cur_w += uw;
+        i += ulen;
+    }
+    segs.push_back(cur);
+    if (cl < 0) { cl = (int)segs.size() - 1; cc = cur_w; }  // caret at end of input
+    w.caret_line = cl;
+    w.caret_col = cc;
+    for (const auto& s : segs) w.lines.push_back(chips_display(s, pastes));
+    return w;
+}
+
 
 }  // namespace sophon
