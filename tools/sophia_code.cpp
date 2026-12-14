@@ -1000,7 +1000,9 @@ int run(const Config& cfg, const std::string& resume_path) {
                      (st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)");
             } else if (r == H) {
                 const std::string left = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
-                const std::string right = "ctrl+p commands";
+                const bool welcome = st.log.empty();
+                const std::string right = welcome ? "shift+tab agents   ctrl+p commands"
+                                                  : "ctrl+p commands";
                 const std::string usage = st.ctx_tokens > 0
                                               ? fmt_short(st.ctx_tokens) + " (" +
                                                     std::to_string(st.ctx_tokens * 100 / st.ctx_max) + "%)"
