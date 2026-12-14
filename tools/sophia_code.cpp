@@ -921,11 +921,10 @@ int run(const Config& cfg, const std::string& resume_path) {
             const std::string l0 = logo_row(0);
             const int lwidth = (int)cells(l0, l0.size());
             for (int i = 0; i < 5; ++i) {
-                const int pad = (W - lwidth) / 2;
+                const int pad = (W - (int)cells(l0, l0.size())) / 2;
                 o += "\033[" + std::to_string((H - 5) / 3 + i) + ";1H" +
                      std::string(pad > 0 ? (size_t)pad : 0, ' ') +
                      std::string(C::pix_light) + logo_row(i) + C::reset;
-            }
             }
             const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
