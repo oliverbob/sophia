@@ -145,7 +145,11 @@ ChatService::ChatService(Engine& engine, const text::ChatFormat& fmt, ServerOpti
       }()),
       structured_outputs_(options.structured_outputs),
       created_(static_cast<int64_t>(std::time(nullptr))),
-      agent_(std::move(options.agent)),
+      agent_([&options] {
+          AgentOptions a = std::move(options.agent);
+          a.session_name = make_agent_session_name();
+          return a;
+      }()),
       grammar_(fmt),
       scheduler_(engine, fmt.stop_ids(), options.max_queue) {}
 

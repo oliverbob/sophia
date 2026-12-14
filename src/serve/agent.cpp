@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -481,6 +482,244 @@ Json string_property(std::string_view description) {
     return Json{{"type", "string"}, {"description", description}};
 }
 
+// ── Web tools: fetch a page or search the web ──────────────────────────────
+// This build's httplib has no TLS, so both tools shell out to curl (which
+// does) through run_bash's spawn/timeout/capture path. URLs are passed through
+// shell_single_quote so a crafted URL cannot inject shell commands.
+
+constexpr const char* k_web_agent =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/120.0.0.0 Safari/537.36";
+constexpr int k_web_timeout_s = 25;
+constexpr std::size_t k_web_max_chars = 40u * 1024u;
+
+std::string url_encode(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        const bool safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                          (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+                          c == '.' || c == '-' || c == '~';
+        if (safe) {
+            out += static_cast<char>(c);
+        } else {
+            static const char* hex = "0123456789ABCDEF";
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+    }
+    return out;
+}
+
+// Percent-decode; used to recover real URLs from DuckDuckGo /l/?uddg= links.
+std::string url_decode(std::string_view sv) {
+    auto hv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    out.reserve(sv.size());
+    for (std::size_t i = 0; i < sv.size(); ++i) {
+        if (sv[i] == '%' && i + 2 < sv.size()) {
+            const int hi = hv(sv[i + 1]), lo = hv(sv[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out += static_cast<char>(hi * 16 + lo);
+                i += 2;
+                continue;
+            }
+        }
+        out += (sv[i] == '+') ? ' ' : sv[i];
+    }
+    return out;
+}
+
+std::size_t ci_find(const std::string& h, const std::string& needle, std::size_t from) {
+    if (needle.empty() || from > h.size()) return std::string::npos;
+    for (std::size_t i = from; i + needle.size() <= h.size(); ++i) {
+        bool ok = true;
+        for (std::size_t k = 0; ok && k < needle.size(); ++k) {
+            char a = h[i + k], b = needle[k];
+            if (a >= 'A' && a <= 'Z') a = static_cast<char>(a + 32);
+            if (b >= 'A' && b <= 'Z') b = static_cast<char>(b + 32);
+            if (a != b) ok = false;
+        }
+        if (ok) return i;
+    }
+    return std::string::npos;
+}
+
+// Reduce HTML to readable text: drop script/style/comment blocks, newline at
+// block boundaries, strip remaining tags, decode common entities, collapse runs.
+std::string html_to_text(const std::string& html) {
+    std::string s = html;
+    for (const char* tag : {"script", "style", "noscript", "head", "svg"}) {
+        const std::string open = std::string("<") + tag;
+        const std::string close = std::string("</") + tag + ">";
+        for (;;) {
+            const std::size_t o = ci_find(s, open, 0);
+            if (o == std::string::npos) break;
+            const std::size_t c = ci_find(s, close, o);
+            if (c == std::string::npos) {
+                s.erase(o);
+                break;
+            }
+            s.erase(o, c + close.size() - o);
+        }
+    }
+    for (;;) {
+        const std::size_t o = s.find("<!--");
+        if (o == std::string::npos) break;
+        const std::size_t c = s.find("-->", o + 4);
+        if (c == std::string::npos) {
+            s.erase(o);
+            break;
+        }
+        s.erase(o, c + 3 - o);
+    }
+    for (const char* brk : {"<br>", "<br/>", "<br />", "</p>", "</p>", "</div>", "<li>", "</li>",
+                            "<tr>", "</tr>", "<h1>", "</h1>", "<h2>", "</h2>", "<h3>", "</h3>",
+                            "<h3>", "</h3>", "<h4>", "</h4>", "<h5>", "</h5>", "<h6>", "</h6>"}) {
+        std::size_t pos = 0;
+        while ((pos = ci_find(s, brk, pos)) != std::string::npos) {
+            s.replace(pos, std::string(brk).size(), "\n");
+            pos += 1;
+        }
+    }
+    {  // strip remaining tags
+        std::string out;
+        out.reserve(s.size());
+        for (std::size_t i = 0; i < s.size();) {
+            if (s[i] == '<') {
+                const std::size_t e = s.find('>', i);
+                i = (e == std::string::npos) ? s.size() : e + 1;
+                continue;
+            }
+            out += s[i++];
+        }
+        s = std::move(out);
+    }
+    {  // decode common entities
+        std::string out;
+        out.reserve(s.size());
+        for (std::size_t i = 0; i < s.size();) {
+            if (s[i] == '&') {
+                const std::size_t e = s.find(';', i);
+                if (e != std::string::npos && e - i <= 10) {
+                    const std::string ent = s.substr(i + 1, e - i - 1);
+                    const char* repl = nullptr;
+                    if (ent == "amp") repl = "&";
+                    else if (ent == "lt") repl = "<";
+                    else if (ent == "gt") repl = ">";
+                    else if (ent == "quot") repl = "\"";
+                    else if (ent == "apos" || ent == "#39") repl = "'";
+                    else if (ent == "nbsp") repl = " ";
+                    if (repl) {
+                        out += repl;
+                        i = e + 1;
+                        continue;
+                    }
+                }
+            }
+            out += s[i++];
+        }
+        s = std::move(out);
+    }
+    {  // collapse whitespace
+        std::string out;
+        out.reserve(s.size());
+        int nl = 0;
+        for (char c : s) {
+            if (c == '\n') {
+                if (++nl <= 2) out += '\n';
+            } else if (c == ' ' || c == '\t' || c == '\r' || c == '\f') {
+                if (!out.empty() && out.back() != ' ' && out.back() != '\n') out += ' ';
+            } else {
+                out += c;
+                nl = 0;
+            }
+        }
+        while (!out.empty() && (out.front() == ' ' || out.front() == '\n')) out.erase(out.begin());
+        s = std::move(out);
+    }
+    return s;
+}
+
+ToolOutcome tool_web_fetch(const Json& args) {
+    const std::string* url = arg_string(args, "url");
+    if (!url || url->empty()) return fail("web_fetch requires a 'url'");
+    if (url->rfind("http://", 0) != 0 && url->rfind("https://", 0) != 0)
+        return fail("web_fetch url must start with http:// or https://");
+    const std::string cmd = std::string("curl -sSL --max-time ") + std::to_string(k_web_timeout_s) +
+                            " -A " + shell_single_quote(k_web_agent) + " " + shell_single_quote(*url);
+    ToolOutcome r = run_bash(cmd, std::filesystem::path("/"), k_web_timeout_s + 2);
+    if (!r.ok) return r;
+    std::string text = html_to_text(r.output);
+    if (text.size() > k_web_max_chars) text = text.substr(0, k_web_max_chars) + "\n[truncated]";
+    if (text.empty()) text = "(empty response)";
+    return ToolOutcome{true, std::move(text)};
+}
+
+// Extract the real target URL from a DuckDuckGo redirect (/l/?uddg=<enc>&...).
+std::string ddg_target(const std::string& href) {
+    const std::size_t u = href.find("uddg=");
+    if (u == std::string::npos) return href;
+    std::size_t s = u + 5;
+    std::size_t e = href.find('&', s);
+    if (e == std::string::npos) e = href.size();
+    std::string enc = href.substr(s, e - s);
+    std::string dec = url_decode(enc);
+    return dec.empty() ? href : dec;
+}
+
+ToolOutcome tool_web_search(const Json& args) {
+    const std::string* q = arg_string(args, "query");
+    if (!q || q->empty()) return fail("web_search requires a 'query'");
+    const std::string url = "https://html.duckduckgo.com/html/?q=" + url_encode(*q);
+    const std::string cmd = std::string("curl -sSL --max-time ") + std::to_string(k_web_timeout_s) +
+                            " -A " + shell_single_quote(k_web_agent) + " " + shell_single_quote(url);
+    ToolOutcome r = run_bash(cmd, std::filesystem::path("/"), k_web_timeout_s + 2);
+    if (!r.ok) return fail("web search failed: " + r.output);
+    // Parse result blocks: <a ... class="result__a" href="...">title</a> and a
+    // nearby snippet. Best-effort; fall back to page text if nothing matches.
+    std::string out = "Web search results for: " + *q + "\n\n";
+    std::size_t pos = 0;
+    int n = 0;
+    const std::string marker = "result__a";
+    while (n < 8 && (pos = ci_find(r.output, marker, pos)) != std::string::npos) {
+        // enclosing <a ...> tag
+        const std::size_t tag_open = r.output.rfind("<a", pos);
+        const std::size_t tag_close = r.output.find('>', pos);
+        if (tag_open == std::string::npos || tag_close == std::string::npos) break;
+        const std::string tag = r.output.substr(tag_open, tag_close - tag_open + 1);
+        const std::size_t href_pos = tag.find("href=\"");
+        std::string href, title;
+        if (href_pos != std::string::npos) {
+            const std::size_t h0 = href_pos + 6;
+            const std::size_t h1 = tag.find('"', h0);
+            if (h1 != std::string::npos) href = ddg_target(tag.substr(h0, h1 - h0));
+        }
+        const std::size_t t0 = tag_close + 1;
+        const std::size_t t1 = r.output.find("</a>", t0);
+        if (t1 != std::string::npos) title = html_to_text(r.output.substr(t0, t1 - t0));
+        if (!href.empty() || !title.empty()) {
+            ++n;
+            out += std::to_string(n) + ". " + title + "\n   " + href + "\n";
+        }
+        pos = tag_close + 1;
+    }
+    if (n == 0) {
+        std::string text = html_to_text(r.output);
+        if (text.size() > k_web_max_chars) text = text.substr(0, k_web_max_chars);
+        return ToolOutcome{true, "No parsed results; raw page text:\n" + text};
+    }
+    out += "\nUse web_fetch on a result URL to read the full page.";
+    return ToolOutcome{true, out};
+}
+
 }  // namespace
 
 Json agent_tool_schemas(bool include_bash) {
@@ -529,6 +768,24 @@ Json agent_tool_schemas(bool include_bash) {
               Json{{"path", string_property("Directory to switch to; '~' expands to the home directory.")}}},
              {"required", Json::array({"path"})},
              {"additionalProperties", false}}));
+    tools.push_back(function_schema(
+        "web_fetch",
+        "Fetch a URL over HTTP(S) and return its readable text content. Use for research: "
+        "read an article, doc, or page the user names or that you found via web_search.",
+        Json{{"type", "object"},
+             {"properties",
+              Json{{"url", string_property("Absolute http(s) URL to fetch.")}}},
+              {"required", Json::array({"url"})},
+              {"additionalProperties", false}}));
+    tools.push_back(function_schema(
+        "web_search",
+        "Search the web and return a ranked list of result titles, URLs, and snippets. "
+        "Use it to find sources for a research question, then web_fetch the promising ones.",
+        Json{{"type", "object"},
+             {"properties",
+              Json{{"query", string_property("Search query.")}}},
+              {"required", Json::array({"query"})},
+              {"additionalProperties", false}}));
     if (include_bash) {
         tools.push_back(function_schema(
             "bash",
@@ -554,6 +811,8 @@ ToolOutcome agent_execute_tool(std::string_view name, const Json& arguments,
         if (!options.bash) return fail("the bash tool is disabled on this server");
         return tool_bash(paths, arguments, options.bash_timeout_s);
     }
+    if (name == "web_fetch") return tool_web_fetch(arguments);
+    if (name == "web_search") return tool_web_search(arguments);
     return fail("unknown tool '" + std::string(name) + "'");
 }
 
@@ -624,16 +883,30 @@ std::string_view agent_platform() {
 #endif
 }
 
+std::string make_agent_session_name() {
+    static thread_local std::mt19937_64 rng{std::random_device{}() ^
+                                            (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "sophia-%06llx",
+                  static_cast<unsigned long long>(rng() & 0xFFFFFFu));
+    return buf;
+}
+
 std::string agent_system_prompt(const AgentOptions& options, std::string_view model_id,
                                 const std::vector<AgentSkill>& skills) {
     std::string prompt =
-        "You are seppia agent, the coding agent built into seppia serve, a local LLM inference engine.\n"
-        "You run inside a native agent harness: the tool calls you emit are executed server-side, and\n"
-        "their results are fed back to you automatically, turn after turn, until you answer without tools.\n"
-        "\n"
-        "Environment:\n"
-        "- Workspace (your current working directory): " + options.workspace.string() + "\n"
-        "  Relative paths resolve here, and `pwd` in bash reports this directory.\n";
+        "You are Sophia agent, the coding agent built into seppia serve, a local LLM inference engine.\n";
+    if (!options.session_name.empty())
+        prompt += "Your session name is \"" + options.session_name +
+                  "\". Identify yourself as \"Sophia agent " + options.session_name +
+                  "\" when communicating with other agents.\n";
+    prompt += "You run inside a native agent harness: the tool calls you emit are executed server-side, and\n"
+              "their results are fed back to you automatically, turn after turn, until you answer without tools.\n"
+              "\n"
+              "Environment:\n"
+              "- Workspace (your current working directory): " +
+        options.workspace.string() +
+        "\n  Relative paths resolve here, and `pwd` in bash reports this directory.\n";
     for (const auto& root : options.extra_roots) {
         prompt += "- Additional workspace root (file tools may read and write it): " + root.string() + "\n";
     }
@@ -641,7 +914,7 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
     prompt += agent_platform();
     prompt += "\n- Model: ";
     prompt += model_id;
-    prompt += "\n- Tools: list_dir, read_file, write_file, edit_file, set_workspace";
+    prompt += "\n- Tools: list_dir, read_file, write_file, edit_file, set_workspace, web_search, web_fetch";
     if (options.bash) prompt += ", bash";
     prompt += "\n- File tools are confined to the workspace roots listed above; skill files listed below are also readable.\n"
               "- Turn budget for this task: at most ";
@@ -652,7 +925,8 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
               "- Answer questions about your environment from the block above; verify with tools when it matters.\n"
               "- If the user asks to change your workspace, call set_workspace with the requested directory; it takes effect immediately and later file tools use it.\n"
               "- Inspect before editing: list_dir and read_file first, then make the smallest safe change.\n"
-              "- Prefer edit_file for targeted changes; use write_file only for new files or full rewrites.\n";
+              "- Prefer edit_file for targeted changes; use write_file only for new files or full rewrites.\n"
+              "- You have internet access: for research or anything about current/live events, use web_search to find sources and web_fetch to read pages. Never claim you cannot access the internet.\n";
     if (options.bash) {
         prompt += "- Use bash for builds, tests, and other shell work; it runs inside the workspace.\n";
     }

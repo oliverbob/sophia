@@ -17,7 +17,11 @@ struct AgentOptions {
     int max_turns = 32;
     int bash_timeout_s = 120;
     std::vector<std::filesystem::path> skill_dirs;
+    std::string session_name;  // unique per-server identity for cross-agent communication
 };
+
+// Generates a unique session name (e.g. "sophia-3f9a2c") for one agent server instance.
+std::string make_agent_session_name();
 
 struct AgentSkill {
     std::string name;
