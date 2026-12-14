@@ -658,7 +658,8 @@ int main(int argc, char** argv) {
         if (!model.empty()) probe["model"] = model;
         const auto t0 = std::chrono::steady_clock::now();
         json reply;
-        const bool ok = chat_once_with(base, key, probe, reply);
+        bool ok = chat_once_with(base, key, probe, reply);
+        if (ok && reply.contains("error")) ok = false;
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         json out = {{"ok", ok}, {"latency_ms", ms}};

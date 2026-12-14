@@ -116,7 +116,7 @@ PREFILL_CHUNK="${PREFILL_CHUNK:-}"
 # under concurrent load (single-stream tok/s unaffected).
 MAX_QUEUE="${MAX_QUEUE:-}"
 
-HOST="${HOST:-127.0.0.1}"   # bind address for both serve and harness mode
+HOST="${HOST:-0.0.0.0}"   # bind address for both serve and harness mode
 PORT="${PORT:-8003}"
 MODEL_ID="${MODEL_ID:-qwen4-dflash}"
 
