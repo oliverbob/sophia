@@ -1671,7 +1671,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     const sel = $('models-provider');
     sel.innerHTML = '';
     sel.add(new Option('Ollama (local)', 'ollama'));
-    sel.add(new Option('Ollama (host bridge)', 'ollama-host'));
+    sel.add(new Option('Ollama (host machine)', 'ollama-host'));
     sel.add(new Option('OpenAI-compatible', 'custom'));
     for (const p of providersCache) sel.add(new Option(p.name, 'saved:' + p.name));
   }
