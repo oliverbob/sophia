@@ -116,3 +116,10 @@
 - **Still blocked (unchanged):** with-model row in-box — the host's own seppia server holds
   ~23 GiB of the 4090; needs the host server paused, a smaller model, or a second GPU.
 - Box 2 kept running at 10.88.0.123 for inspection; delete with `incus delete sophia-test2`.
+- **Web UI in harness mode (2026-12-14):** `seppia_harness` now serves the built-in chat UI at
+  `/` (looks for `web/index.html` under cwd, `SEPPIA_WEB_DIR`, or `index.html`; falls back to
+  the JSON status line when absent), plus `/health` and a minimal `/v1/stats` so the UI's pollers
+  stay quiet. Verified on `ubuntu-base` from the host: `http://10.88.0.78:8003/` renders the UI,
+  chat streams through to the stub upstream with the harness tail event. Agent mode stays
+  unavailable in harness mode (no local engine); the UI self-selects chat mode when stats
+  report no agent.

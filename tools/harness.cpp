@@ -10,10 +10,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <unistd.h>
 
@@ -21,6 +24,29 @@ namespace {
 
 using json = nlohmann::json;
 using clock = std::chrono::steady_clock;
+
+std::atomic<int> g_active{0};
+
+struct ActiveGuard {
+    std::atomic<int>& n;
+    ~ActiveGuard() { --n; }
+};
+
+std::string load_web_ui() {
+    std::string paths[3];
+    if (const char* dir = std::getenv("SEPPIA_WEB_DIR")) paths[0] = std::string(dir) + "/index.html";
+    paths[1] = "web/index.html";
+    paths[2] = "index.html";
+    for (const std::string& path : paths) {
+        if (path.empty()) continue;
+        std::ifstream f(path, std::ios::binary);
+        if (!f) continue;
+        std::ostringstream buf;
+        buf << f.rdbuf();
+        return buf.str();
+    }
+    return {};
+}
 
 struct State {
     FILE* pipe = nullptr;
@@ -126,9 +152,10 @@ void handle_chat(const httplib::Request& req, httplib::Response& res, const std:
     state->start = clock::now();
 
     res.set_header("Cache-Control", "no-cache");
+    auto guard = std::make_shared<ActiveGuard>(ActiveGuard{g_active});
     res.set_content_provider(
         "text/event-stream",
-        [state](size_t, httplib::DataSink& sink) {
+        [state, guard](size_t, httplib::DataSink& sink) {
             std::string line;
             while (line.size() < 4096) {
                 int c = std::fgetc(state->pipe);
@@ -184,10 +211,27 @@ int main(int argc, char** argv) {
         }
     }
 
+    const std::string ui_html = load_web_ui();
     httplib::Server svr;
 
     svr.Get("/", [&](const httplib::Request&, httplib::Response& res) {
+        if (!ui_html.empty()) {
+            res.set_content(ui_html, "text/html; charset=utf-8");
+            return;
+        }
         res.set_content("{\"harness\":true,\"upstream\":\"" + upstream + "\"}", "application/json");
+    });
+
+    svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
+        res.set_content("{\"status\":\"ok\",\"harness\":true,\"upstream\":\"" + upstream + "\"}",
+                        "application/json");
+    });
+
+    svr.Get("/v1/stats", [&](const httplib::Request&, httplib::Response& res) {
+        json stats = {{"model", "harness"},
+                      {"has_vision", false},
+                      {"queue", {{"running", g_active.load()}, {"waiting", 0}}}};
+        res.set_content(stats.dump(), "application/json");
     });
 
     svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
