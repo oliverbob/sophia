@@ -131,6 +131,50 @@ DRAFTER_PATH="./Qwen4-35B-A3B/DFlash2"
 
 # ─── settings end ────────────────────────────────────────────────────────────
 
+# Ensure the sophia CLI (sophia code / sophiacode) is installed so `sophia` works
+# from a shell after this script runs: PATH first, then ~/.local/bin, then any
+# local build tree, then a direct g++/c++ compile of the single translation unit.
+ensure_sophia_cli() {
+  if command -v sophia >/dev/null 2>&1; then return 0; fi
+  local dest="$HOME/.local/bin/sophia"
+  if [ -x "$dest" ]; then
+    if [ -w /usr/local/bin ] && [ ! -e /usr/local/bin/sophia ]; then
+      ln -s "$dest" /usr/local/bin/sophia 2>/dev/null
+    fi
+    return 0
+  fi
+  local d
+  for d in build/sm89 build/sm86 build/sm120 build/dev build/release build/cpu-asan; do
+    if [ -x "$d/sophia" ]; then
+      mkdir -p "$HOME/.local/bin"
+      cp -f "$d/sophia" "$dest"
+      if [ -w /usr/local/bin ] && [ ! -e /usr/local/bin/sophia ]; then
+        ln -s "$dest" /usr/local/bin/sophia 2>/dev/null
+      fi
+      echo "[run] installed sophia CLI from $d/sophia"
+      return 0
+    fi
+  done
+  if command -v g++ >/dev/null 2>&1 || command -v c++ >/dev/null 2>&1; then
+    mkdir -p "$HOME/.local/bin"
+    local cxx=g++
+    command -v g++ >/dev/null 2>&1 || cxx=c++
+    if "$cxx" -std=c++20 -O2 -Ithird_party -Iinclude tools/sophia_code.cpp -o "$dest" -pthread 2>/dev/null; then
+      echo "[run] compiled sophia CLI into ~/.local/bin"
+      if [ -w /usr/local/bin ] && [ ! -e /usr/local/bin/sophia ]; then
+        ln -s "$dest" /usr/local/bin/sophia 2>/dev/null
+      fi
+      return 0
+    fi
+    echo "[run] WARNING: sophia CLI compile failed" >&2
+  else
+    echo "[run] NOTE: sophia CLI not installed (no build tree, no C++ compiler);" >&2
+    echo "[run]       run ./install.sh or build on a toolchain machine" >&2
+  fi
+  return 0
+}
+ensure_sophia_cli
+
 if [ "$STOP_STRATA" = "1" ]; then
   echo "[run] stopping strata (control plane first so it cannot relaunch the engine)..."
   pkill -f 'strata\.py launch' 2>/dev/null
@@ -163,7 +207,7 @@ fi
 if [ ! -f "$MODEL" ]; then
   echo "[run] no local weights found — starting harness mode (OpenAI-compatible proxy)"
   HB="./build/sm89/sophia_harness"
-  for cand in "$(command -v sophia_harness 2>/dev/null)" "$HOME/.local/bin/sophia_harness" "$HB"; do
+  for cand in "$(command -v sophia_harness 2>/dev/null)" "$HOME/.local/bin/sophia_harness" "$HOME/.local/bin/seppia_harness" "$HB"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
   done
   [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no sophia_harness binary" >&2; exit 1; }
