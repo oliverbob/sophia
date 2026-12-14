@@ -91,6 +91,11 @@ abstraction) is the path to bigger consumer rigs later. First supported GPU: **4
 - **Phase 4 (done):** `/compact` (model-summarized recap), markdown rendering in the
   terminal (fences, headings, inline code/bold/italic; color only on a TTY), shell
   completions (`sophia --print-completions [bash|zsh]`), man page (`docs/sophia.1`).
+- **Phase 5 (done):** full-screen TUI (opencode-style): welcome screen with block logo,
+  live streaming conversation, right-hand context sidebar (tokens + % of context window),
+  red-bordered input panel, model line, footer with cwd/branch/usage; Ctrl+P command
+  palette, Shift+Tab agent toggle, Ctrl+C cancel/quit, resize-aware. Piped stdin or
+  `SOPHIA_NO_TUI=1` falls back to the line REPL.
 
 ## Skills
 

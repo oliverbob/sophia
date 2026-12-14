@@ -19,7 +19,9 @@
 #include <signal.h>
 #include <sstream>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <unistd.h>
 #include <vector>
 
@@ -631,6 +633,570 @@ int headless(const Config& cfg, const std::string& prompt_in) {
     return ok ? 0 : 2;
 }
 
+// ─── TUI (opencode-style full-screen interface) ─────────────────────────────
+namespace tui {
+
+struct Tty {
+    termios old{};
+    bool ok = false;
+    Tty() {
+        if (tcgetattr(STDIN_FILENO, &old) != 0) return;
+        termios t = old;
+        cfmakeraw(&t);
+        t.c_cc[VMIN] = 1;
+        t.c_cc[VTIME] = 0;
+        ok = (tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0);
+    }
+    ~Tty() {
+        if (ok) tcsetattr(STDIN_FILENO, TCSANOW, &old);
+    }
+};
+
+struct Size {
+    int w = 80;
+    int h = 24;
+};
+
+Size term_size() {
+    struct winsize ws {};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0)
+        return {(int)ws.ws_col, (int)ws.ws_row};
+    return {80, 24};
+}
+
+namespace C {
+constexpr const char* text = "\033[38;2;214;222;208m";
+constexpr const char* dim = "\033[38;2;124;114;104m";
+constexpr const char* red = "\033[38;2;226;88;64m";
+constexpr const char* orange = "\033[38;2;214;140;84m";
+constexpr const char* green = "\033[38;2;142;190;122m";
+constexpr const char* blue = "\033[38;2;122;160;220m";
+constexpr const char* panel = "\033[48;2;36;28;23m";
+constexpr const char* reset = "\033[0m";
+}  // namespace C
+
+constexpr const char* k_logo[] = {
+    "  ███████╗  ██████╗  ██████╗  ██╗  ██╗ ██╗",
+    "  ██╔════╝ ██╔═══██╗ ██╔═══╝  ██║  ██║ ██║",
+    "  ███████╗ ██║  ██║ █████╗    ███████║ ██║",
+    "  ╚════██║ ██║  ██║ ██╔══╝    ██╔══██║ ██║",
+    "  ███████║ ╚█████╔╝ ███████╗  ██║  ██║ ██║",
+    "  ╚══════╝  ╚════╝  ╚══════╝  ╚═╝  ╚═╝ ╚═╝",
+};
+
+struct Msg {
+    std::string role;  // user | assistant | system | error
+    std::string text;
+    std::string meta;
+};
+
+struct State {
+    Config cfg;
+    std::vector<json> history;
+    std::vector<Msg> log;
+    std::vector<std::string> contexts;
+    std::string input;
+    std::size_t caret = 0;
+    int scroll = 0;
+    bool agent_mode = false;
+    bool streaming = false;
+    std::string title = "New session";
+    long ctx_tokens = 0;
+    long ctx_max = 1048576;
+    std::string branch;
+    std::string cwd;
+};
+
+std::string fmt_commas(long v) {
+    std::string s = std::to_string(v);
+    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(s.begin() + i, ',');
+    return s;
+}
+
+std::string fmt_short(long v) {
+    if (v >= 1000000) {
+        char b[32];
+        snprintf(b, sizeof(b), "%.1fM", v / 1000000.0);
+        return b;
+    }
+    if (v >= 1000) {
+        char b[32];
+        snprintf(b, sizeof(b), "%.1fK", v / 1000.0);
+        return b;
+    }
+    return std::to_string(v);
+}
+
+std::size_t cells(const std::string& s, std::size_t upto) {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < upto && i < s.size(); ++i)
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) ++n;
+    return n;
+}
+
+std::string strip_md(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    std::size_t i = 0;
+    while (i < in.size()) {
+        if (in[i] == '*' && i + 1 < in.size() && in[i + 1] == '*') { i += 2; continue; }
+        if (in[i] == '`') { ++i; continue; }
+        if (out.empty() && in[i] == '#') {
+            while (i < in.size() && in[i] == '#') ++i;
+            while (i < in.size() && in[i] == ' ') ++i;
+            continue;
+        }
+        out += in[i++];
+    }
+    return out;
+}
+
+std::string color_line(const std::string& line) {
+    std::string s = line;
+    if (!s.empty() && s[0] == '#') return std::string(C::text) + s + C::reset;
+    std::string out;
+    std::size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '`') {
+            const std::size_t j = s.find('`', i + 1);
+            if (j != std::string::npos) {
+                out += std::string(C::dim) + s.substr(i + 1, j - i - 1) + C::reset;
+                i = j + 1;
+                continue;
+            }
+        }
+        if (s[i] == '*' && i + 1 < s.size() && s[i + 1] == '*') {
+            const std::size_t j = s.find("**", i + 2);
+            if (j != std::string::npos) {
+                out += std::string(C::text) + s.substr(i + 2, j - i - 2) + C::reset;
+                i = j + 2;
+                continue;
+            }
+        }
+        out += s[i++];
+    }
+    if (!out.empty() && out[0] == '-') out = std::string(C::orange) + "-" + C::reset + out.substr(1);
+    return out.empty() ? s : out;
+}
+
+std::vector<std::string> wrap(const std::string& s, int width) {
+    std::vector<std::string> lines;
+    std::istringstream is(s);
+    std::string word;
+    std::string cur;
+    auto flush = [&]() {
+        if (!cur.empty()) lines.push_back(cur);
+        cur.clear();
+    };
+    while (is >> word) {
+        if ((int)(cur.size() + (cur.empty() ? 0 : 1) + word.size()) > width && !cur.empty()) flush();
+        if (!cur.empty()) cur += " ";
+        cur += word;
+        while ((int)cur.size() > width) {
+            lines.push_back(cur.substr(0, width));
+            cur = cur.substr(width);
+        }
+    }
+    flush();
+    if (lines.empty()) lines.push_back("");
+    return lines;
+}
+
+struct Key {
+    enum Code { None, Up, Down, Left, Right, Home, End, PageUp, PageDown, ShiftTab,
+                Enter, Backspace, Delete, Esc, Char } code = None;
+    char ch = 0;
+};
+
+bool read_key(Key& k) {
+    unsigned char c = 0;
+    if (read(STDIN_FILENO, &c, 1) != 1) return false;
+    if (c == 27) {
+        unsigned char c2 = 0, c3 = 0;
+        if (read(STDIN_FILENO, &c2, 1) != 1) { k.code = Key::None; return true; }
+        if (c2 != '[' && c2 != 'O') { k.code = Key::Esc; return true; }
+        if (read(STDIN_FILENO, &c3, 1) != 1) { k.code = Key::None; return true; }
+        if (c2 == '[' && c3 == 'Z') { k.code = Key::ShiftTab; return true; }
+        switch (c3) {
+            case 'A': k.code = Key::Up; return true;
+            case 'B': k.code = Key::Down; return true;
+            case 'C': k.code = Key::Right; return true;
+            case 'D': k.code = Key::Left; return true;
+            case 'H': case '1': k.code = Key::Home; return true;
+            case 'F': case '4': k.code = Key::End; return true;
+            case '5': k.code = Key::PageUp; return true;
+            case '6': k.code = Key::PageDown; return true;
+            case '3': k.code = Key::Delete; return true;
+            default: k.code = Key::None; return true;
+        }
+    }
+    if (c == '\r' || c == '\n') { k.code = Key::Enter; return true; }
+    if (c == 127 || c == 8) { k.code = Key::Backspace; return true; }
+    k.code = Key::Char;
+    k.ch = (char)c;
+    return true;
+}
+
+std::atomic<bool> g_winch{false};
+void on_winch(int) { g_winch.store(true); }
+
+int run(const Config& cfg, const std::string& resume_path) {
+    std::signal(SIGWINCH, on_winch);
+    g_color = true;
+    Tty tty;
+    if (!tty.ok) return repl(cfg, resume_path);  // fall back if raw mode fails
+    State st;
+    st.cfg = cfg;
+    std::error_code ec;
+    st.cwd = std::filesystem::current_path(ec).string();
+    const std::string home = home_dir();
+    if (st.cwd.rfind(home, 0) == 0) st.cwd = "~" + st.cwd.substr(home.size());
+    {
+        FILE* p = popen("git rev-parse --abbrev-ref HEAD 2>/dev/null", "r");
+        if (p) {
+            char b[128];
+            if (fgets(b, sizeof(b), p)) {
+                st.branch = trim(b);
+            }
+            pclose(p);
+        }
+    }
+    std::string title_candidate;
+    if (!resume_path.empty()) {
+        std::ifstream f(resume_path);
+        json j;
+        if (f && (f >> j) && j.is_object() && j.contains("messages") && j["messages"].is_array()) {
+            st.history = j["messages"].get<std::vector<json>>();
+            for (const json& m : st.history) {
+                const std::string role = m.value("role", "?");
+                st.log.push_back(Msg{role == "user" ? "user" : "assistant",
+                                     m.value("content", std::string()), ""});
+            }
+            if (!st.log.empty()) title_candidate = st.log.front().text.substr(0, 40);
+        }
+    }
+    std::string title = title_candidate.empty() ? "New session" : title_candidate;
+    int scroll = 0;
+    bool palette = false;
+    int pal_sel = 0;
+    bool quit = false;
+    bool streaming = false;
+    auto last_draw = std::chrono::steady_clock::now();
+    Size sz = term_size();
+
+    const std::vector<std::pair<std::string, std::string>> pal_cmds = {
+        {"new session", "new"},     {"/help", "help"},
+        {"/clear", "clear"},        {"/compact", "compact"},
+        {"/models", "models"},      {"/status", "status"},
+        {"/skills", "skills"},      {"/save", "save"},
+        {"/agent", "agent"},        {"/exit", "exit"},
+    };
+
+    auto draw = [&]() {
+        const int W = sz.w, H = sz.h;
+        std::string o;
+        o += "\033[2J\033[H";
+        const int body_h = H - 4;
+        const int side_w = st.log.empty() ? 0 : 30;
+        const int main_w = W - side_w - 1;
+        std::vector<std::string> lines;
+        for (const Msg& m : st.log) {
+            if (m.role == "user") {
+                for (auto& l : wrap(strip_md(m.text), main_w - 2))
+                    lines.push_back(std::string(C::text) + l + C::reset);
+                lines.push_back("");
+            } else {
+                for (auto& l : wrap(strip_md(m.text), main_w - 2))
+                    lines.push_back(color_line(l));
+                if (!m.meta.empty())
+                    lines.push_back(std::string(C::orange) + m.meta + C::reset);
+                lines.push_back("");
+            }
+        }
+        const size_t start = lines.size() > (size_t)body_h + (size_t)scroll
+                                 ? lines.size() - (size_t)body_h - (size_t)scroll : 0;
+        std::vector<std::string> side;
+        if (side_w > 0) {
+            for (auto& l : wrap(title, side_w - 2)) side.push_back(std::string(C::text) + l + C::reset);
+            side.push_back("");
+            side.push_back(std::string(C::dim) + "Context" + C::reset);
+            side.push_back(fmt_commas(st.ctx_tokens) + " tokens");
+            if (st.ctx_max > 0)
+                side.push_back(std::to_string(st.ctx_tokens * 100 / st.ctx_max) + "% used");
+        }
+        for (int r = 1; r <= H; ++r) {
+            o += "\033[" + std::to_string(r) + ";1H";
+            if (r == 1) {
+                o += std::string(C::dim) + "  ● " + C::text + title + C::dim + "   + new session" + C::reset;
+            } else if (r <= 1 + body_h) {
+                const int i = r - 2;
+                const size_t li = start + (size_t)i;
+                if (li < lines.size()) o += lines[li];
+                else if (st.log.empty()) {
+                    const int lstart = 2 + (body_h - 6) / 2;
+                    if (r >= lstart && r < lstart + 6)
+                        o += std::string(C::dim) + k_logo[r - lstart] + C::reset;
+                }
+                if (side_w > 0 && i < (int)side.size()) {
+                    int pad = side_w - (int)side[i].size();
+                    if (pad < 0) pad = 0;
+                    o += "\033[" + std::to_string(W - side_w + 1) + "G" + std::string(C::panel) +
+                         side[i] + std::string((size_t)pad, ' ') + C::reset;
+                }
+            } else if (r == H - 2) {
+                o += std::string(C::panel) + C::red + "▌" + C::reset + C::panel + " ";
+                if (st.input.empty())
+                    o += std::string(C::dim) + "Ask anything…  \"Fix a TODO in the codebase\"" + C::reset;
+                else
+                    o += st.input;
+            } else if (r == H - 1) {
+                o += " " + std::string(C::red) + (st.agent_mode ? "Agent" : "Build") + C::reset +
+                     std::string(C::dim) + "  ·  " + C::reset +
+                     (st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)");
+            } else if (r == H) {
+                const std::string left = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
+                const std::string right = "ctrl+p commands";
+                const std::string usage = st.ctx_tokens > 0
+                                              ? fmt_short(st.ctx_tokens) + " (" +
+                                                    std::to_string(st.ctx_tokens * 100 / st.ctx_max) + "%)"
+                                              : "";
+                o += left;
+                const int mid = (W - (int)left.size() - (int)right.size() - (int)usage.size()) / 2;
+                if (mid > 0) o += std::string((size_t)mid, ' ');
+                o += usage;
+                if (mid > 0) o += std::string((size_t)mid, ' ');
+                o += right;
+            }
+        }
+        if (palette) {
+            const int bw = 34;
+            const int bx = (W - bw) / 2;
+            const int by = (H - (int)pal_cmds.size() - 2) / 2;
+            for (int i = 0; i <= (int)pal_cmds.size() + 1; ++i) {
+                o += "\033[" + std::to_string(by + i) + ";" + std::to_string(bx + 1) + "H";
+                if (i == 0 || i == (int)pal_cmds.size() + 1)
+                    o += std::string(C::panel) + std::string((size_t)bw, ' ') + C::reset;
+                else {
+                    const size_t ci = (size_t)(i - 1);
+                    const bool sel = (int)(i - 1) == pal_sel;
+                    o += std::string(C::panel) + (sel ? std::string(C::red) + "▸ " : "   ") +
+                         (sel ? std::string(C::text) : std::string(C::dim)) + pal_cmds[ci].first +
+                         C::reset + std::string((size_t)(bw - 4), ' ') + C::reset;
+                }
+            }
+        }
+        o += "\033[" + std::to_string(H - 2) + ";" +
+             std::to_string(3 + (int)cells(st.input, st.caret)) + "H";
+        write(STDOUT_FILENO, o.data(), o.size());
+    };
+
+    auto redraw = [&]() {
+        last_draw = std::chrono::steady_clock::now();
+        draw();
+    };
+
+    // slash-command handling shared with palette
+    auto run_command = [&](const std::string& name, const std::string& arg) -> bool {
+        if (name == "exit" || name == "quit" || name == "q") { quit = true; return true; }
+        std::string out;
+        if (name == "help") out = "commands: /help /clear /model /models /status /agent /compact /skills /save /add /exit";
+        else if (name == "clear") { st.history.clear(); st.log.clear(); st.contexts.clear(); out = "history cleared"; }
+        else if (name == "model") { st.cfg.model = arg; save_config(st.cfg); out = "model: " + (arg.empty() ? "(server default)" : arg); }
+        else if (name == "models") {
+            const json j = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
+            if (j.is_discarded()) out = "could not reach server";
+            else {
+                for (const json& m : j.value("data", json::array())) out += "  " + m.value("id", "?") + "\n";
+            }
+        } else if (name == "status") {
+            const json j = json::parse(fetch_text(st.cfg.url + "/v1/stats"), nullptr, false);
+            if (j.is_discarded()) out = "could not reach server";
+            else out = "  model: " + j.value("model", "?") + "\n  ctx: " +
+                       std::to_string(j.value("kv", json::object()).value("used_tokens", 0)) + " / " +
+                       std::to_string(j.value("kv", json::object()).value("max_tokens", 0));
+        } else if (name == "agent") {
+            st.agent_mode = (arg == "on") ? true : (arg == "off" ? false : !st.agent_mode);
+            out = std::string("agent mode: ") + (st.agent_mode ? "on" : "off");
+        } else if (name == "skills") {
+            const auto found = seppia::skills::load_skills(
+                seppia::skills::default_dirs(std::filesystem::current_path()));
+            if (found.empty()) out = "no skills found";
+            else for (const auto& s : found) out += "  " + s.name + "  " + s.description + "\n";
+        } else if (name == "save") {
+            const std::string dir = home + "/.local/share/sophia-code/sessions";
+            std::filesystem::create_directories(dir, ec);
+            const std::string path = arg.empty()
+                ? dir + "/" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".json"
+                : arg;
+            std::ofstream f(path);
+            if (f) f << json{{"url", st.cfg.url}, {"messages", st.history}}.dump(2);
+            out = f ? "saved " + path : "could not write " + path;
+        } else if (name == "add") {
+            std::string block;
+            std::size_t total = 0;
+            add_path(arg, block, total, 0);
+            if (total > 0) { st.contexts.push_back(block); out = "added " + arg + " (" + std::to_string(total) + " bytes)"; }
+            else out = "nothing added for " + arg;
+        } else if (name == "compact") {
+            if (st.history.empty()) out = "nothing to compact";
+            else {
+                std::string transcript;
+                for (const json& m : st.history)
+                    transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
+                const json cbody = {{"messages", {json{{"role", "user"},
+                                              {"content", "Summarize this conversation for continuation. "
+                                              "Keep goals, decisions, file paths, and open questions.\n" + transcript}}}},
+                                    {"stream", false}};
+                std::string recap;
+                const std::size_t before = st.history.size();
+                if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
+                    st.history = {json{{"role", "system"}, {"content", "[compact recap]\n" + recap}}};
+                    st.log.push_back(Msg{"system", "compacted " + std::to_string(before) + " messages into a recap", ""});
+                    out = "compacted";
+                } else out = "compaction failed";
+            }
+        } else out = "unknown command: /" + name;
+        st.log.push_back(Msg{"system", out, ""});
+        return false;
+    };
+
+    auto submit = [&]() {
+        std::string raw = st.input;
+        st.input.clear();
+        st.caret = 0;
+        scroll = 0;
+        if (raw.empty()) return;
+        if (raw[0] == '/') {
+            const std::string cmd = trim(raw.substr(1));
+            const std::size_t sp = cmd.find(' ');
+            const std::string name = sp == std::string::npos ? cmd : cmd.substr(0, sp);
+            const std::string arg = sp == std::string::npos ? "" : trim(cmd.substr(sp + 1));
+            if (name == "new") { st.history.clear(); st.log.clear(); st.contexts.clear(); title = "New session"; }
+            else run_command(name, arg);
+            redraw();
+            return;
+        }
+        if (title == "New session") title = trim(raw.substr(0, 40));
+        st.log.push_back(Msg{"user", raw, ""});
+        const std::string expanded = expand_mentions(raw);
+        st.history.push_back({{"role", "user"}, {"content", expanded}});
+        json msgs = json::array();
+        if (!st.contexts.empty()) {
+            std::string sys;
+            for (const std::string& b : st.contexts) {
+                if (!sys.empty()) sys += "\n\n";
+                sys += b;
+            }
+            msgs.push_back({{"role", "system"}, {"content", sys}});
+        }
+        for (const json& m : st.history) msgs.push_back(m);
+        json body = {{"messages", msgs}, {"stream", true}};
+        if (!st.cfg.model.empty()) body["model"] = st.cfg.model;
+        st.log.push_back(Msg{"assistant", "", ""});
+        streaming = true;
+        redraw();
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = chat_stream(st.cfg, body, [&](const std::string&, const json& obj) {
+            const json choices = obj.value("choices", json::array());
+            if (choices.is_array() && !choices.empty()) {
+                const std::string piece =
+                    choices[0].value("delta", json::object()).value("content", std::string());
+                if (!piece.empty()) st.log.back().text += piece;
+            }
+            if (obj.contains("usage") && obj["usage"].is_object())
+                st.ctx_tokens = obj["usage"].value("total_tokens", st.ctx_tokens);
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_draw > std::chrono::milliseconds(50)) redraw();
+        });
+        streaming = false;
+        const std::chrono::duration<double> el = std::chrono::steady_clock::now() - t0;
+        const long gen = (long)st.log.back().text.size() / 4;
+        char meta[128];
+        snprintf(meta, sizeof(meta), "%s · %s · %.0fs · %.1f tok/s",
+                 st.agent_mode ? "Agent" : "Build",
+                 st.cfg.model.empty() ? "server default" : st.cfg.model.c_str(), el.count(),
+                 el.count() > 0 ? gen / el.count() : 0.0);
+        st.log.back().meta = meta;
+        if (gen > 0) {
+            st.ctx_tokens += (long)(expanded.size() / 4) + gen;
+            st.history.push_back({{"role", "assistant"}, {"content", st.log.back().text}});
+        }
+        if (!ok) {
+            if (st.log.back().text.empty())
+                st.log.back().text = "could not reach server (is the sophia server running?)";
+            else
+                st.log.push_back(Msg{"error", "(interrupted)", ""});
+        }
+        redraw();
+    };
+
+    while (!quit) {
+        if (g_winch.exchange(false)) sz = term_size();
+        draw();
+        Key k;
+        if (!read_key(k)) break;
+        if (palette) {
+            if (k.code == Key::Esc) palette = false;
+            else if (k.code == Key::Up) pal_sel = (pal_sel + (int)pal_cmds.size() - 1) % (int)pal_cmds.size();
+            else if (k.code == Key::Down) pal_sel = (pal_sel + 1) % (int)pal_cmds.size();
+            else if (k.code == Key::Enter) {
+                const std::string cmd = pal_cmds[pal_sel].second;
+                palette = false;
+                if (cmd == "new") { st.history.clear(); st.log.clear(); st.contexts.clear(); title = "New session"; }
+                else if (cmd == "exit") quit = true;
+                else run_command(cmd, "");
+            }
+            continue;
+        }
+        if (k.code == Key::Char && k.ch == 3) {  // ctrl+c
+            if (streaming) g_cancel.store(true);
+            else if (!st.input.empty()) { st.input.clear(); st.caret = 0; }
+            else quit = true;
+            continue;
+        }
+        if (k.code == Key::Char && k.ch == 4) {  // ctrl+d
+            if (st.input.empty()) quit = true;
+            continue;
+        }
+        if (k.code == Key::Char && k.ch == 16) { palette = true; pal_sel = 0; continue; }  // ctrl+p
+        if (k.code == Key::ShiftTab) { st.agent_mode = !st.agent_mode; redraw(); continue; }
+        if (k.code == Key::Char && k.ch == 12) { st.log.clear(); continue; }  // ctrl+l
+        if (streaming) continue;  // ignore keys mid-stream except ctrl+c (handled above)
+        if (k.code == Key::Enter) { submit(); continue; }
+        if (k.code == Key::Backspace && st.caret > 0) {
+            st.input.erase(st.caret - 1, 1);
+            --st.caret;
+            continue;
+        }
+        if (k.code == Key::Delete && st.caret < st.input.size()) { st.input.erase(st.caret, 1); continue; }
+        if (k.code == Key::Left && st.caret > 0) { --st.caret; continue; }
+        if (k.code == Key::Right && st.caret < st.input.size()) { ++st.caret; continue; }
+        if (k.code == Key::Home) { st.caret = 0; continue; }
+        if (k.code == Key::End) { st.caret = st.input.size(); continue; }
+        if (k.code == Key::Up) { scroll = std::min(scroll + 3, 1000); continue; }
+        if (k.code == Key::Down) { scroll = std::max(scroll - 3, 0); continue; }
+        if (k.code == Key::PageUp) { scroll = std::min(scroll + 20, 1000); continue; }
+        if (k.code == Key::PageDown) { scroll = std::max(scroll - 20, 0); continue; }
+        if (k.code == Key::Char && (unsigned char)k.ch >= 32) {
+            st.input.insert(st.caret, 1, k.ch);
+            ++st.caret;
+        }
+    }
+    // save session on exit
+    if (!st.history.empty()) {
+        const std::string dir = home + "/.local/share/sophia-code/sessions";
+        std::filesystem::create_directories(dir, ec);
+        const std::string path =
+            dir + "/" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".json";
+        std::ofstream f(path);
+        if (f) f << json{{"url", st.cfg.url}, {"messages", st.history}}.dump(2);
+    }
+    write(STDOUT_FILENO, "\033[2J\033[H", 7);
+    return 0;
+}
+
+}  // namespace tui
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -691,5 +1257,8 @@ complete -F _sophia_complete sophia)BASH");
         }
         return headless(cfg, prompt);
     }
+    const bool use_tui = !headless_mode && isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) &&
+                         std::getenv("SOPHIA_NO_TUI") == nullptr;
+    if (use_tui) return tui::run(cfg, resume);
     return repl(cfg, resume);
 }

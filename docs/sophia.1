@@ -12,6 +12,16 @@ with markdown rendering, an agent mode that runs tools server-side, session
 save/resume, history compaction, and a headless mode for scripts. It talks to a
 sophia server over its OpenAI-compatible API; with no local weights the server
 runs in harness mode and proxies any OpenAI-compatible upstream.
+
+When stdin and stdout are both terminals, sophia starts a full-screen TUI
+(opencode-style): a welcome screen with the block logo, a live streaming
+conversation with markdown coloring, a right-hand context sidebar (token count
+and % of the server context window), a red-bordered input panel, a model line,
+and a footer with cwd/branch and usage. Keys: Enter sends; Backspace/arrow
+keys edit and scroll; Ctrl+P opens the command palette; Shift+Tab toggles
+agent mode; Ctrl+C cancels a stream (or quits when idle); Ctrl+D quits;
+Ctrl+L clears the transcript view. Piping input, or SOPHIA_NO_TUI=1, falls
+back to the line REPL; -p stays headless.
 .SH OPTIONS
 .TP
 .BR \-p ", " \-\-print
