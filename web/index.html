@@ -1441,9 +1441,20 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         const tool = cur && [...cur.tools].reverse().find((t) => t.ok === null && t.name === obj.name);
         if (tool) { tool.ok = Boolean(obj.ok); tool.output = String(obj.output || ''); }
       } else if (event === 'error') msg.agent.error = obj.message || 'error';
+      else if (event === 'harness') msg.agent.harness = obj;
       else if (event === 'done') {
         msg.agent.status = obj.status || 'error';
         if (obj.content && cur && !cur.text) cur.text = obj.content;
+        const h = msg.agent.harness;
+        if (h) {
+          const comp = Number(h.usage?.completion_tokens || 0);
+          const prompt = Number(h.usage?.prompt_tokens || 0);
+          const secs = Number(h.total_ms || 0) / 1000;
+          msg.meta = { ttftS: Number(h.first_byte_ms || 0) / 1000,
+                       tokPerSec: secs > 0 && comp > 0 ? comp / secs : 0,
+                       completionTokens: comp, promptTokens: prompt, aborted: false };
+          updateHudDecode(msg.meta.tokPerSec, comp, msg.meta.ttftS, secs);
+        }
       }
       queueRender();
     };

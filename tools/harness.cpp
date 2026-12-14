@@ -11,14 +11,19 @@
 #include <nlohmann/json.hpp>
 
 #include <atomic>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -26,6 +31,95 @@ using json = nlohmann::json;
 using clock = std::chrono::steady_clock;
 
 std::atomic<int> g_active{0};
+
+struct UpstreamConfig {
+    std::string base;
+    std::string model;
+    std::string key;
+};
+
+std::mutex g_cfg_mtx;
+UpstreamConfig g_cfg;
+
+UpstreamConfig get_cfg() {
+    std::lock_guard<std::mutex> lk(g_cfg_mtx);
+    return g_cfg;
+}
+
+std::string cfg_path() {
+    const char* home = std::getenv("HOME");
+    if (!home || !*home) return {};
+    return std::string(home) + "/.config/sophia/harness-upstream.json";
+}
+
+void load_cfg_file(std::string& base, std::string& model) {
+    const std::string path = cfg_path();
+    if (path.empty()) return;
+    std::ifstream f(path);
+    if (!f) return;
+    json j;
+    try {
+        f >> j;
+    } catch (...) {
+        return;
+    }
+    if (!j.is_object()) return;
+    base = j.value("upstream", base);
+    model = j.value("model", model);
+}
+
+void save_cfg_file(const std::string& base, const std::string& model) {
+    const std::string path = cfg_path();
+    if (path.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    json out = {{"upstream", base}, {"model", model}};
+    std::ofstream f(path);
+    if (f) f << out.dump();
+}
+
+bool usable_base(const std::string& base) {
+    if (base.rfind("http://", 0) != 0 && base.rfind("https://", 0) != 0) return false;
+    return base.find('\'') == std::string::npos && base.find('\n') == std::string::npos;
+}
+
+std::string read_all(FILE* f);
+void note_usage(const json& reply);
+
+bool upstream_chat_once(const json& body, json& out) {
+    const UpstreamConfig cfg = get_cfg();
+    if (cfg.base.empty()) return false;
+    char tpl[] = "/tmp/sophia-harness-XXXXXX";
+    const int tfd = mkstemp(tpl);
+    if (tfd < 0) return false;
+    const std::string payload = body.dump();
+    if (write(tfd, payload.data(), payload.size()) < 0) {
+        close(tfd);
+        unlink(tpl);
+        return false;
+    }
+    close(tfd);
+    std::string cmd = "curl -sS -m 300";
+    if (!cfg.key.empty()) cmd += " -H 'Authorization: Bearer " + cfg.key + "'";
+    cmd += " --data-binary @" + std::string(tpl) + " '" + cfg.base + "/chat/completions'";
+    FILE* pipe = popen(cmd.c_str(), "r");
+    if (!pipe) {
+        unlink(tpl);
+        return false;
+    }
+    std::string raw = read_all(pipe);
+    pclose(pipe);
+    unlink(tpl);
+    if (raw.empty()) return false;
+    try {
+        out = json::parse(raw);
+    } catch (...) {
+        return false;
+    }
+    if (!out.is_object()) return false;
+    note_usage(out);
+    return true;
+}
 
 struct ActiveGuard {
     std::atomic<int>& n;
@@ -108,8 +202,8 @@ void scan_usage(State* st, const char* data, size_t len) {
     }
 }
 
-void handle_chat(const httplib::Request& req, httplib::Response& res, const std::string& upstream,
-                 const std::string& default_model, const std::string& auth) {
+void handle_chat(const httplib::Request& req, httplib::Response& res, const std::string& auth) {
+    const UpstreamConfig cfg = get_cfg();
     json body;
     try {
         body = json::parse(req.body.empty() ? std::string("{}") : req.body);
@@ -120,8 +214,8 @@ void handle_chat(const httplib::Request& req, httplib::Response& res, const std:
     }
     if (body.contains("model") && !body["model"].get<std::string>().empty()) {
         // caller chose the model via the api
-    } else if (!default_model.empty()) {
-        body["model"] = default_model;
+    } else if (!cfg.model.empty()) {
+        body["model"] = cfg.model;
     } else {
         res.status = 400;
         res.set_content("{\"error\":\"no model: set 'model' in the request or --model\"}",
@@ -139,7 +233,7 @@ void handle_chat(const httplib::Request& req, httplib::Response& res, const std:
     std::string body_str = body.dump();
     if (write(tfd, body_str.data(), body_str.size()) < 0) {}
     close(tfd);
-    FILE* pipe = open_upstream_stream(upstream, tpl, auth);
+    FILE* pipe = open_upstream_stream(cfg.base, tpl, auth.empty() ? cfg.key : auth);
     if (!pipe) {
         res.status = 502;
         res.set_content("{\"error\":\"upstream spawn failed\"}", "application/json");
@@ -185,6 +279,292 @@ void handle_chat(const httplib::Request& req, httplib::Response& res, const std:
         });
 }
 
+constexpr int k_agent_max_turns_default = 16;
+constexpr int k_agent_timeout_s = 900;
+constexpr std::size_t k_agent_result_bytes = 4096;
+constexpr std::size_t k_agent_total_bytes = 256 * 1024;
+
+struct ToolResult {
+    bool ok = false;
+    std::string output;
+};
+
+std::string agent_expand(const std::string& p) {
+    if (p == "~" || p.rfind("~/", 0) == 0) {
+        const char* home = std::getenv("HOME");
+        if (home && *home) return std::string(home) + p.substr(1);
+    }
+    return p;
+}
+
+std::string agent_canon(const std::string& p) {
+    std::error_code ec;
+    const std::filesystem::path c = std::filesystem::weakly_canonical(std::filesystem::path(p), ec);
+    if (ec) return {};
+    return c.string();
+}
+
+json agent_tools_schema() {
+    return json::array({
+        {{"type", "function"}, {"function", {{"name", "list_dir"},
+                                            {"description", "List entries of a directory."},
+                                            {"parameters", {{"type", "object"},
+                                                             {"properties",
+                                                              {{"path", {{"type", "string"}}}}}}}}}},
+        {{"type", "function"}, {"function", {{"name", "read_file"},
+                                            {"description", "Read a text file (max 64 KiB)."},
+                                            {"parameters",
+                                             {{"type", "object"},
+                                              {"properties", {{"path", {{"type", "string"}}}}},
+                                              {"required", json::array({"path"})}}}}}},
+        {{"type", "function"}, {"function", {{"name", "write_file"},
+                                            {"description", "Write a text file."},
+                                            {"parameters",
+                                             {{"type", "object"},
+                                              {"properties",
+                                               {{"path", {{"type", "string"}}},
+                                                {"content", {{"type", "string"}}}}},
+                                              {"required", json::array({"path", "content"})}}}}}},
+        {{"type", "function"}, {"function", {{"name", "bash"},
+                                            {"description",
+                                             "Run a shell command with the workspace as cwd "
+                                             "(10 s timeout)."},
+                                            {"parameters",
+                                             {{"type", "object"},
+                                              {"properties",
+                                               {{"command", {{"type", "string"}}}}},
+                                              {"required", json::array({"command"})}}}}}},
+        {{"type", "function"}, {"function", {{"name", "set_workspace"},
+                                            {"description",
+                                             "Change the active workspace directory."},
+                                            {"parameters",
+                                             {{"type", "object"},
+                                              {"properties",
+                                               {{"path", {{"type", "string"}}}}},
+                                              {"required", json::array({"path"})}}}}}},
+    });
+}
+
+ToolResult agent_run_tool(const std::string& name, const json& args, const std::string& ws) {
+    if (name == "set_workspace") {
+        const std::string want = agent_expand(args.value("path", std::string()));
+        const std::string canon = agent_canon(want);
+        if (canon.empty() || !std::filesystem::is_directory(canon))
+            return {false, "not a directory: " + want};
+        return {true, canon};
+    }
+    std::string joined = args.value("path", std::string("."));
+    std::string target;
+    if (name != "bash") {
+        if (!joined.empty() && joined[0] != '/') joined = ws + "/" + joined;
+        target = agent_canon(agent_expand(joined));
+        if (target.empty() || !(target == ws || target.rfind(ws + "/", 0) == 0))
+            return {false, "outside workspace: " + args.value("path", std::string("."))};
+    }
+    if (name == "list_dir") {
+        std::string out;
+        std::size_t n = 0;
+        try {
+            for (const auto& e : std::filesystem::directory_iterator(target)) {
+                if (++n > 200) {
+                    out += "... (truncated)\n";
+                    break;
+                }
+                out += e.path().filename().string() + (e.is_directory() ? "/" : "") + "\n";
+            }
+        } catch (const std::exception& e) {
+            return {false, e.what()};
+        }
+        return {true, out.empty() ? "(empty)" : out};
+    }
+    if (name == "read_file") {
+        std::ifstream f(target, std::ios::binary);
+        if (!f) return {false, "cannot open: " + joined};
+        std::string out;
+        std::string line;
+        while (out.size() < 64 * 1024 && std::getline(f, line)) {
+            out += line;
+            out += '\n';
+        }
+        return {true, out.empty() ? "(empty)" : out};
+    }
+    if (name == "write_file") {
+        std::ofstream f(target, std::ios::binary);
+        if (!f) return {false, "cannot open: " + joined};
+        f << args.value("content", std::string());
+        return {true, "wrote " + joined};
+    }
+    if (name == "bash") {
+        char tpl[] = "/tmp/sophia-agent-XXXXXX";
+        const int tfd = mkstemp(tpl);
+        if (tfd < 0) return {false, "mkstemp failed"};
+        const std::string cmd = args.value("command", std::string());
+        if (write(tfd, cmd.data(), cmd.size()) < 0) {
+            close(tfd);
+            unlink(tpl);
+            return {false, "write failed"};
+        }
+        close(tfd);
+        std::string quoted = "'";
+        for (const char ch : ws) {
+            if (ch == '\'') quoted += "'\\''";
+            else quoted += ch;
+        }
+        quoted += "'";
+        FILE* pipe =
+            popen(("cd " + quoted + " && timeout 10 /bin/bash " + tpl).c_str(), "r");
+        if (!pipe) {
+            unlink(tpl);
+            return {false, "spawn failed"};
+        }
+        std::string out;
+        char buf[8192];
+        std::size_t n;
+        while (out.size() < 64 * 1024 && (n = fread(buf, 1, sizeof(buf), pipe)) > 0) out.append(buf, n);
+        pclose(pipe);
+        unlink(tpl);
+        return {true, out.empty() ? "(no output)" : out};
+    }
+    return {false, "unknown tool: " + name};
+}
+
+std::atomic<long long> g_prompt_tokens{0};
+
+void note_usage(const json& reply) {
+    const json u = reply.value("usage", json::object());
+    if (u.is_object() && u.contains("prompt_tokens") && u["prompt_tokens"].is_number())
+        g_prompt_tokens += u["prompt_tokens"].get<long long>();
+}
+
+json system_stats_json() {
+    json out = json::object();
+    {
+        std::ifstream mi("/proc/meminfo");
+        std::string line;
+        long long total_kb = 0, avail_kb = 0, swap_total_kb = 0, swap_free_kb = 0;
+        while (std::getline(mi, line)) {
+            std::istringstream ls(line);
+            std::string key, value;
+            ls >> key >> value;
+            if (key == "MemTotal:") total_kb = std::atoll(value.c_str());
+            else if (key == "MemAvailable:") avail_kb = std::atoll(value.c_str());
+            else if (key == "SwapTotal:") swap_total_kb = std::atoll(value.c_str());
+            else if (key == "SwapFree:") swap_free_kb = std::atoll(value.c_str());
+        }
+        if (total_kb > 0) {
+            out["ram_total_bytes"] = total_kb * 1024;
+            out["ram_used_bytes"] = (total_kb - avail_kb) * 1024;
+        }
+        if (swap_total_kb > 0) {
+            out["swap_total_bytes"] = swap_total_kb * 1024;
+            out["swap_used_bytes"] = (swap_total_kb - swap_free_kb) * 1024;
+        }
+    }
+    {
+        std::ifstream ci("/proc/cpuinfo");
+        std::string line;
+        while (std::getline(ci, line)) {
+            if (line.rfind("model name", 0) == 0) {
+                const std::size_t colon = line.find(':');
+                if (colon != std::string::npos) out["cpu_name"] = line.substr(colon + 2);
+                break;
+            }
+        }
+    }
+    {
+        std::ifstream st("/proc/stat");
+        std::string line;
+        if (st && std::getline(st, line)) {
+            std::istringstream ls(line);
+            std::string tag;
+            long long user = 0, nice = 0, system = 0, idle = 0;
+            long long iowait = 0, irq = 0, softirq = 0, steal = 0;
+            ls >> tag >> user >> nice >> system >> idle >> iowait >> irq >> softirq >> steal;
+            const long long total = user + nice + system + idle + iowait + irq + softirq + steal;
+            const long long idle_all = idle + iowait;
+            static long long prev_total = 0;
+            static long long prev_idle = 0;
+            if (prev_total > 0 && total > prev_total) {
+                const long long d_total = total - prev_total;
+                const long long d_idle = idle_all - prev_idle;
+                if (d_total > 0)
+                    out["cpu_pct"] = 100.0 * (1.0 - static_cast<double>(d_idle) / d_total);
+            }
+            prev_total = total;
+            prev_idle = idle_all;
+        }
+    }
+    return out;
+}
+
+json gpu_stats_json() {
+    json out = json::object();
+    FILE* f = popen("nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu,"
+                    "power.draw,power.limit,temperature.gpu --format=csv,noheader,nounits "
+                    "2>/dev/null",
+                    "r");
+    if (!f) return out;
+    char buf[512] = {0};
+    const bool got = fgets(buf, sizeof(buf), f) != nullptr;
+    pclose(f);
+    if (!got) return out;
+    std::vector<std::string> parts;
+    std::string cur;
+    for (const char* p = buf; *p; ++p) {
+        if (*p == ',') {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur += *p;
+        }
+    }
+    parts.push_back(cur);
+    const auto num = [&parts](std::size_t i) {
+        return parts.size() > i && !parts[i].empty() ? std::atof(parts[i].c_str()) : -1.0;
+    };
+    if (!parts.empty() && !parts[0].empty()) out["name"] = parts[0];
+    if (num(1) >= 0) out["vram_used_bytes"] = static_cast<long long>(num(1) * 1024 * 1024);
+    if (num(2) > 0) out["vram_total_bytes"] = static_cast<long long>(num(2) * 1024 * 1024);
+    if (num(3) >= 0) out["util_pct"] = num(3);
+    if (num(4) >= 0) out["power_w"] = num(4);
+    if (num(5) > 0) out["power_limit_w"] = num(5);
+    if (num(6) >= 0) out["temp_c"] = num(6);
+    return out;
+}
+
+long long kv_max_tokens() {
+    const std::string model = get_cfg().model;
+    if (model.empty()) return 0;
+    static std::unordered_map<std::string, long long> cache;
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lk(mtx);
+    const auto it = cache.find(model);
+    if (it != cache.end()) return it->second;
+    std::string base = get_cfg().base;
+    std::string native = base;
+    if (base.size() > 3 && base.compare(base.size() - 3, 3, "/v1") == 0) native.resize(base.size() - 3);
+    std::string cmd = "curl -s -m 5 -H 'Content-Type: application/json' -d '{\"model\":\"" + model +
+                      "\"}' '" + native + "/api/show'";
+    FILE* f = popen(cmd.c_str(), "r");
+    std::string raw = f ? read_all(f) : std::string();
+    if (f) pclose(f);
+    long long value = 0;
+    try {
+        const json j = json::parse(raw);
+        const json mi = j.value("model_info", json::object());
+        for (auto it = mi.begin(); it != mi.end(); ++it) {
+            if (std::string(it.key()).ends_with("context_length") && it.value().is_number()) {
+                value = it.value().get<long long>();
+                break;
+            }
+        }
+    } catch (...) {
+        value = 0;
+    }
+    cache[model] = value;
+    return value;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -212,6 +592,16 @@ int main(int argc, char** argv) {
     }
 
     const std::string ui_html = load_web_ui();
+    {
+        std::string base = "http://127.0.0.1:11434/v1";
+        std::string model;
+        load_cfg_file(base, model);
+        if (!upstream.empty()) base = upstream;
+        if (!default_model.empty()) model = default_model;
+        std::lock_guard<std::mutex> lk(g_cfg_mtx);
+        g_cfg = UpstreamConfig{base, model, std::string()};
+    }
+
     httplib::Server svr;
 
     svr.Get("/", [&](const httplib::Request&, httplib::Response& res) {
@@ -219,23 +609,72 @@ int main(int argc, char** argv) {
             res.set_content(ui_html, "text/html; charset=utf-8");
             return;
         }
-        res.set_content("{\"harness\":true,\"upstream\":\"" + upstream + "\"}", "application/json");
+        res.set_content("{\"harness\":true,\"upstream\":\"" + get_cfg().base + "\"}", "application/json");
     });
 
     svr.Get("/health", [&](const httplib::Request&, httplib::Response& res) {
-        res.set_content("{\"status\":\"ok\",\"harness\":true,\"upstream\":\"" + upstream + "\"}",
+        res.set_content("{\"status\":\"ok\",\"harness\":true,\"upstream\":\"" + get_cfg().base + "\"}",
                         "application/json");
     });
 
     svr.Get("/v1/stats", [&](const httplib::Request&, httplib::Response& res) {
-        json stats = {{"model", default_model.empty() ? std::string("harness") : default_model},
+        const std::string model = get_cfg().model;
+        json stats = {{"model", model.empty() ? std::string("harness") : model},
                       {"has_vision", false},
+                      {"agent", {{"enabled", true}}},
+                      {"system", system_stats_json()},
+                      {"gpu", gpu_stats_json()},
+                      {"kv", {{"used_tokens", g_prompt_tokens.load()},
+                              {"max_tokens", kv_max_tokens()}}},
                       {"queue", {{"running", g_active.load()}, {"waiting", 0}}}};
         res.set_content(stats.dump(), "application/json");
     });
 
-    svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
-        std::string cmd = "curl -sS '" + upstream + "/models'";
+    svr.Get("/v1/upstream", [&](const httplib::Request&, httplib::Response& res) {
+        const UpstreamConfig cfg = get_cfg();
+        json out = {{"upstream", cfg.base}, {"model", cfg.model}, {"key_set", !cfg.key.empty()}};
+        res.set_content(out.dump(), "application/json");
+    });
+
+    svr.Post("/v1/upstream", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try {
+            body = json::parse(req.body.empty() ? std::string("{}") : req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        const std::string base = body.value("upstream", std::string());
+        if (!usable_base(base)) {
+            res.status = 400;
+            res.set_content("{\"error\":\"upstream must be an http(s) url\"}", "application/json");
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_cfg_mtx);
+            g_cfg.base = base;
+            g_cfg.model = body.value("model", std::string());
+            if (body.contains("api_key")) g_cfg.key = body.value("api_key", std::string());
+            save_cfg_file(g_cfg.base, g_cfg.model);
+        }
+        res.set_content("{\"ok\":true}", "application/json");
+    });
+
+    svr.Get("/v1/upstream/models", [&](const httplib::Request& req, httplib::Response& res) {
+        const UpstreamConfig cfg = get_cfg();
+        std::string base = cfg.base;
+        if (req.has_param("base")) {
+            base = req.get_param_value("base");
+            if (!usable_base(base)) {
+                res.status = 400;
+                res.set_content("{\"error\":\"bad base url\"}", "application/json");
+                return;
+            }
+        }
+        std::string cmd = "curl -sS";
+        if (!cfg.key.empty()) cmd += " -H 'Authorization: Bearer " + cfg.key + "'";
+        cmd += " '" + base + "/models'";
         FILE* f = popen(cmd.c_str(), "r");
         std::string out = f ? read_all(f) : std::string();
         if (f) pclose(f);
@@ -247,13 +686,166 @@ int main(int argc, char** argv) {
         res.set_content(out, "application/json");
     });
 
+    svr.Get("/v1/models", [&](const httplib::Request&, httplib::Response& res) {
+        const UpstreamConfig cfg = get_cfg();
+        std::string cmd = "curl -sS";
+        if (!cfg.key.empty()) cmd += " -H 'Authorization: Bearer " + cfg.key + "'";
+        cmd += " '" + cfg.base + "/models'";
+        FILE* f = popen(cmd.c_str(), "r");
+        std::string out = f ? read_all(f) : std::string();
+        if (f) pclose(f);
+        if (out.empty()) {
+            res.status = 502;
+            res.set_content("{\"error\":\"upstream models fetch failed\"}", "application/json");
+            return;
+        }
+        res.set_content(out, "application/json");
+    });
+
+    svr.Post("/v1/agent", [&](const httplib::Request& req, httplib::Response& res) {
+        json body;
+        try {
+            body = json::parse(req.body.empty() ? std::string("{}") : req.body);
+        } catch (...) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad json\"}", "application/json");
+            return;
+        }
+        const std::string task = body.value("task", std::string());
+        if (task.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"task required\"}", "application/json");
+            return;
+        }
+        const std::string ws = agent_canon(agent_expand(body.value("workspace", std::string("."))));
+        if (ws.empty() || !std::filesystem::is_directory(ws)) {
+            res.status = 400;
+            res.set_content("{\"error\":\"workspace is not a directory\"}", "application/json");
+            return;
+        }
+        int max_turns = body.value("max_turns", k_agent_max_turns_default);
+        if (max_turns < 1) max_turns = 1;
+        if (max_turns > 64) max_turns = 64;
+        auto messages = std::make_shared<json>(json::array());
+        messages->push_back(
+            {{"role", "system"},
+             {"content", std::string("You are a local coding agent. Tools run on the machine "
+                                     "hosting you; the workspace is ") +
+                             ws + ". Prefer tools over guessing; answer concisely."}});
+        messages->push_back({{"role", "user"}, {"content", task}});
+        res.set_header("Cache-Control", "no-cache");
+        res.set_content_provider(
+            "text/event-stream",
+            [messages, max_turns, ws](std::size_t, httplib::DataSink& sink) -> bool {
+                auto emit = [&sink](const char* event, const json& data) {
+                    std::string line =
+                        std::string("event: ") + event + "\ndata: " + data.dump() + "\n\n";
+                    sink.write(line.data(), line.size());
+                };
+                emit("start", {{"workspace", ws},
+                               {"roots", json::array({ws})},
+                               {"max_turns", max_turns},
+                               {"bash", true},
+                               {"tools", json::array({"list_dir", "read_file", "write_file", "bash",
+                                                      "set_workspace"})}});
+                const json tools = agent_tools_schema();
+                std::string workspace = ws;
+                std::size_t bytes = 0;
+                int turn = 0;
+                const auto start = std::chrono::steady_clock::now();
+                double first_ms = -1.0;
+                json usage_sum = {{"prompt_tokens", 0}, {"completion_tokens", 0}, {"total_tokens", 0}};
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::seconds(k_agent_timeout_s);
+                auto note_tail = [&](const json& reply) {
+                    const json u = reply.value("usage", json::object());
+                    for (const char* key : {"prompt_tokens", "completion_tokens", "total_tokens"})
+                        usage_sum[key] = usage_sum[key].get<long long>() + u.value(key, 0LL);
+                    if (first_ms < 0)
+                        first_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+                };
+                auto finish = [&](const char* status, int turns) -> bool {
+                    const double total_ms = std::chrono::duration<double, std::milli>(
+                                              std::chrono::steady_clock::now() - start)
+                                              .count();
+                    emit("harness", {{"first_byte_ms", first_ms},
+                                     {"total_ms", total_ms},
+                                     {"usage", usage_sum}});
+                    emit("done", {{"status", status}, {"turns", turns}});
+                    return false;
+                };
+                while (turn < max_turns) {
+                    if (std::chrono::steady_clock::now() >= deadline) {
+                        return finish("timeout", turn);
+                    }
+                    ++turn;
+                    emit("turn", {{"turn", turn}});
+                    json up = {{"messages", *messages}, {"tools", tools}, {"stream", false}};
+                    const std::string model = get_cfg().model;
+                    if (!model.empty()) up["model"] = model;
+                    json reply;
+                    if (!upstream_chat_once(up, reply)) {
+                        emit("error", {{"message", "upstream chat failed"}});
+                        return finish("error", turn - 1);
+                    }
+                    note_tail(reply);
+                    const json choices = reply.value("choices", json::array());
+                    if (!choices.is_array() || choices.empty()) {
+                        emit("error", {{"message", "upstream returned no choices"}});
+                        return finish("error", turn - 1);
+                    }
+                    const json msg = choices[0].value("message", json::object());
+                    const std::string content = msg.value("content", std::string());
+                    if (!content.empty()) {
+                        bytes += content.size();
+                        emit("delta", {{"content", content}});
+                        messages->push_back({{"role", "assistant"}, {"content", content}});
+                    }
+                    const json calls = msg.value("tool_calls", json::array());
+                    if (!calls.is_array() || calls.empty()) {
+                        return finish("complete", turn);
+                    }
+                    messages->push_back(
+                        {{"role", "assistant"},
+                         {"content", content},
+                         {"tool_calls", calls}});
+                    for (const json& call : calls) {
+                        const std::string id = call.value("id", std::string());
+                        const json fn = call.value("function", json::object());
+                        const std::string name = fn.value("name", std::string());
+                        const std::string arg_str = fn.value("arguments", std::string("{}"));
+                        json args = json::parse(arg_str, nullptr, false);
+                        if (args.is_discarded()) args = json::object();
+                        emit("tool_call", {{"name", name}, {"arguments", arg_str}});
+                        ToolResult tr = agent_run_tool(name, args, workspace);
+                        if (name == "set_workspace" && tr.ok) {
+                            workspace = tr.output;
+                            emit("workspace_changed", {{"workspace", workspace}});
+                        }
+                        std::string shown = tr.output;
+                        if (bytes > k_agent_total_bytes) shown = "[omitted: budget exhausted]";
+                        else if (shown.size() > k_agent_result_bytes)
+                            shown.resize(k_agent_result_bytes);
+                        bytes += tr.output.size();
+                        emit("tool_result", {{"name", name}, {"ok", tr.ok}, {"output", shown}});
+                        messages->push_back(
+                            {{"role", "tool"},
+                             {"tool_call_id", id},
+                             {"content", tr.ok ? tr.output : "error: " + tr.output}});
+                    }
+                }
+                return finish("max_turns", max_turns);
+            });
+    });
+
     svr.Post("/v1/chat/completions", [&](const httplib::Request& req, httplib::Response& res) {
-        handle_chat(req, res, upstream, default_model,
-                    req.get_header_value("Authorization"));
+        handle_chat(req, res, req.get_header_value("Authorization"));
     });
 
     std::fprintf(stderr, "[harness] serving on %s:%d, upstream %s\n", host.c_str(), port,
-                 upstream.c_str());
+                 get_cfg().base.c_str());
     if (!svr.listen(host.c_str(), port)) {
         std::fprintf(stderr, "[harness] listen failed on %s:%d\n", host.c_str(), port);
         return 1;
