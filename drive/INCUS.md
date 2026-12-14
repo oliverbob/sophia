@@ -22,7 +22,7 @@ not by password).
 
 | Alias | Fingerprint | Contents |
 |---|---|---|
-| `ubuntu-server-base` | `39573c…` | bare resolute rootfs **plus** the whole stack, enabled-service symlinks, and the static DNS posture below |
+| `ubuntu-server-base` | `91d65c…` | bare resolute rootfs **plus** the whole stack, enabled-service symlinks, and the static DNS posture below |
 
 Any `incus launch ubuntu-server-base <name>` starts with the stack preinstalled and its
 services active on boot. The earlier bare image (`4cc2a1…`) was deleted when the alias was
@@ -50,6 +50,8 @@ The rootfs ships `/etc/resolv.conf` as a symlink to a nonexistent stub file, so 
 into it fails silently with ENOENT. Every provisioning step therefore `rm -f`s the symlink
 before writing the static file (`finish-chain*.sh`, `install-incus-stack.sh`); an instance
 launched from an image baked before this fix needs the same two commands by hand.
+Rebaked 2026-12-14 (`91d65c…`) so instances launched from the alias carry the static file
+out of the box; verified with a throwaway launch (real file, `getent hosts github.com` ok).
 
 ## Related docs
 
