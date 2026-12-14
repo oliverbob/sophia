@@ -650,9 +650,18 @@ target_link_libraries(sophia_harness PRIVATE httplib::httplib nlohmann_json::nlo
 target_include_directories(sophia_harness PRIVATE "${CMAKE_SOURCE_DIR}/include")
 
 # ── sophia code: terminal client (sophiacode) ────────────────────────────────
-add_executable(sophia_code tools/sophia_code.cpp)
+add_executable(sophia_code
+    tools/sophia_code.cpp
+    tools/sophon/term.cpp
+    tools/sophon/transport.cpp
+    tools/sophon/markdown.cpp
+    tools/sophon/codehl.cpp
+    tools/sophon/text.cpp
+    tools/sophon/session.cpp
+    tools/sophon/stream.cpp
+    tools/sophon/style.cpp)
 target_link_libraries(sophia_code PRIVATE nlohmann_json::nlohmann_json)
-target_include_directories(sophia_code PRIVATE "${CMAKE_SOURCE_DIR}/include")
+target_include_directories(sophia_code PRIVATE "${CMAKE_SOURCE_DIR}/include" "${CMAKE_SOURCE_DIR}/tools")
 set_target_properties(sophia_code PROPERTIES OUTPUT_NAME sophia)
 install(TARGETS sophia_code RUNTIME DESTINATION bin)
 install(TARGETS sophia_harness RUNTIME DESTINATION bin)

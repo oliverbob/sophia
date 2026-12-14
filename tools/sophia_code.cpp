@@ -40,33 +40,30 @@
 #include <unistd.h>
 #include <vector>
 
+#include "sophon/codehl.h"
+#include "sophon/markdown.h"
+#include "sophon/palette.h"
+#include "sophon/session.h"
+#include "sophon/stream.h"
+#include "sophon/style.h"
+#include "sophon/term.h"
+#include "sophon/text.h"
+#include "sophon/transport.h"
+
 using json = nlohmann::json;
 
 constexpr const char* k_sophia_version = "0.0.1";  // pre-alpha
 
 namespace {
 
-std::atomic<bool> g_cancel{false};
+using namespace sophon;
+using namespace sophon::md;
+using namespace sophon::transport;
+using namespace sophon::session;
+namespace strm = sophon::stream;
 
-void on_sigint(int) { g_cancel.store(true); }
 
-// Streaming handoff: the blocking curl/SSE read runs on a worker thread and
-// pushes normalized events here; the UI thread drains the queue every tick so
-// it keeps rendering and reading keys while the agent is busy. g_strm_pid lets
-// Esc/Ctrl-C kill curl to interrupt a stream (fgets alone would not unblock).
-struct StreamEv {
-    std::string ev;
-    json obj;
-};
-std::mutex g_strm_mtx;
-std::deque<StreamEv> g_strm_q;
-std::atomic<long> g_strm_pid{0};
-std::atomic<bool> g_stream_running{false};  // true while a stream worker is alive (submit gate + footer)
-
-void push_stream_event(const std::string& ev, const json& obj) {
-    std::lock_guard<std::mutex> lk(g_strm_mtx);
-    g_strm_q.push_back(StreamEv{ev, obj});
-}
+void on_sigint(int) { strm::cancel.store(true); }
 
 // AI session-title generation: a background thread asks the model for a short
 // title; the main loop applies it when ready (epoch guards against /new races).
@@ -77,724 +74,6 @@ bool g_title_ready = false;
 std::atomic<uint64_t> g_session_epoch{0};  // bumped on /new; stale titles are dropped
 std::atomic<uint64_t> g_title_req_epoch{~0ull};  // epoch a title was already requested for
 std::thread g_title_thread;                // joined before exit (dtor would terminate)
-
-std::string trim(std::string s) {
-    const auto b = s.find_first_not_of(" \t\r\n");
-    if (b == std::string::npos) return {};
-    const auto e = s.find_last_not_of(" \t\r\n");
-    return s.substr(b, e - b + 1);
-}
-
-// Session title from the first prompt: single line, word-boundary truncated.
-std::string session_title(const std::string& raw) {
-    std::string t;
-    for (char ch : raw) {
-        const unsigned char b = static_cast<unsigned char>(ch);
-        const bool sp = b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\v' || b == '\f';
-        if (sp) {
-            if (!t.empty() && t.back() != ' ') t += ' ';
-        } else {
-            t += ch;
-        }
-    }
-    while (!t.empty() && t.back() == ' ') t.pop_back();
-    std::size_t chars = 0;
-    for (char c : t)
-        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) ++chars;
-    if (chars > 40) {
-        std::size_t cut = t.rfind(' ', 38);
-        if (cut != std::string::npos && cut >= 16) {
-            t = t.substr(0, cut);
-        } else {
-            std::size_t n = 38;
-            while (n > 0 && ((static_cast<unsigned char>(t[n]) & 0xC0) == 0x80)) --n;
-            t = t.substr(0, n);
-        }
-        t += "…";
-    }
-    return t;
-}
-
-std::string home_dir() {
-    const char* h = std::getenv("HOME");
-    return h ? h : ".";
-}
-
-// Session storage dir; SOPHIA_SESSIONS_DIR overrides it (used by tests to isolate).
-std::string sessions_dir() {
-    const char* d = std::getenv("SOPHIA_SESSIONS_DIR");
-    if (d && *d) return d;
-    return home_dir() + "/.local/share/sophia-code/sessions";
-}
-
-struct Config {
-    std::string url = "http://127.0.0.1:8003";
-    std::string model;
-    std::string verbosity;    // reasoning effort: low|medium|high|max ("" = server default)
-    long compact_in = 0;      // tokens; >0 → auto-compact once the context exceeds it
-    long compact_out = 4096;  // max chars for a compaction recap
-    std::vector<std::string> recent_models;  // recently selected models, newest first
-};
-
-Config load_config() {
-    Config c;
-    const std::string path = home_dir() + "/.config/sophia-code/config.json";
-    std::ifstream f(path);
-    if (!f) return c;
-    json j;
-    try {
-        f >> j;
-    } catch (...) {
-        return c;
-    }
-    if (!j.is_object()) return c;
-    if (j.contains("url") && j["url"].is_string()) c.url = j["url"].get<std::string>();
-    if (j.contains("model") && j["model"].is_string()) c.model = j["model"].get<std::string>();
-    if (j.contains("verbosity") && j["verbosity"].is_string())
-        c.verbosity = j["verbosity"].get<std::string>();
-    if (j.contains("compact_in") && j["compact_in"].is_number_integer())
-        c.compact_in = j["compact_in"].get<long>();
-    if (j.contains("compact_out") && j["compact_out"].is_number_integer())
-        c.compact_out = j["compact_out"].get<long>();
-    if (j.contains("recent_models") && j["recent_models"].is_array())
-        c.recent_models = j["recent_models"].get<std::vector<std::string>>();
-    if (const char* env = std::getenv("SOPHIA_URL"); env && *env) c.url = env;
-    return c;
-}
-
-void save_config(const Config& c) {
-    const std::string path = home_dir() + "/.config/sophia-code/config.json";
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    std::ofstream f(path);
-    if (f)
-        f << json{{"url", c.url},
-                  {"model", c.model},
-                  {"verbosity", c.verbosity},
-                  {"compact_in", c.compact_in},
-                  {"compact_out", c.compact_out},
-                  {"recent_models", c.recent_models}}
-                 .dump(2);
-}
-
-struct Proc {
-    pid_t pid = -1;
-    FILE* fp = nullptr;
-    std::string body_path;
-};
-
-Proc spawn_curl(const std::string& url, const std::string& body, bool stream, int max_time = 0) {
-    Proc p;
-    char tpl[] = "/tmp/sophia-code-XXXXXX";
-    const int fd = mkstemp(tpl);
-    if (fd < 0) return p;
-    p.body_path = tpl;
-    if (write(fd, body.data(), body.size()) < 0) {
-        close(fd);
-        unlink(tpl);
-        return p;
-    }
-    close(fd);
-    int pfd[2];
-    if (pipe(pfd) != 0) {
-        unlink(tpl);
-        return p;
-    }
-    p.pid = fork();
-    if (p.pid < 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        unlink(tpl);
-        return p;
-    }
-    if (p.pid == 0) {
-        close(pfd[0]);
-        dup2(pfd[1], STDOUT_FILENO);
-        dup2(pfd[1], STDERR_FILENO);
-        close(pfd[1]);
-        const std::string at = "@" + p.body_path;
-        const std::string mt = max_time > 0 ? std::to_string(max_time) : (stream ? std::string("600") : "120");
-        execlp("curl", "curl", "-sN", "--connect-timeout", "5", "-m",
-               mt.c_str(), "-H", "Content-Type: application/json",
-               "--data-binary", at.c_str(), url.c_str(), (char*)nullptr);
-        _exit(127);
-    }
-    close(pfd[1]);
-    p.fp = fdopen(pfd[0], "r");
-    return p;
-}
-
-void reap(Proc& p) {
-    if (p.fp) fclose(p.fp);
-    if (p.pid > 0) {
-        kill(p.pid, 15);
-        int st = 0;
-        for (int i = 0; i < 20 && waitpid(p.pid, &st, WNOHANG) == 0; ++i) usleep(50000);
-        kill(p.pid, 9);
-        waitpid(p.pid, &st, WNOHANG);
-    }
-    if (!p.body_path.empty()) unlink(p.body_path.c_str());
-    p = Proc{};
-}
-
-void stream_sse(Proc& p, const std::function<void(const std::string&, const json&)>& on) {
-    char buf[65536];
-    std::string event = "message";
-    std::string data;
-    const bool dbg = std::getenv("SOPHIA_CODE_DEBUG") != nullptr;
-    long lines = 0;
-    auto flush = [&]() {
-        if (data.empty()) {
-            event = "message";
-            return;
-        }
-        json j;
-        try {
-            j = json::parse(data);
-        } catch (...) {
-            data.clear();
-            event = "message";
-            return;
-        }
-        on(event, j);
-        data.clear();
-        event = "message";
-    };
-    while (!g_cancel.load() && fgets(buf, sizeof(buf), p.fp)) {
-        ++lines;
-        if (dbg) fputs(buf, stderr);
-        std::string line(buf);
-        while (!line.empty() && (line.back() == '\n' || line.empty() || line.back() == '\r'))
-            line.pop_back();
-        if (line.empty()) {
-            flush();
-            continue;
-        }
-        if (line.rfind("event:", 0) == 0) {
-            event = trim(line.substr(6));
-        } else if (line.rfind("data:", 0) == 0) {
-            std::string d = trim(line.substr(5));
-            if (!data.empty()) data += '\n';
-            data += d;
-        }
-    }
-    flush();
-    if (dbg) fprintf(stderr, "[sophia-code] stream_sse: %ld lines\n", lines);
-}
-
-std::string fetch_text(const std::string& url) {
-    std::string out;
-    const std::string cmd = "curl -s -m 10 '" + url + "'";
-    FILE* p = popen(cmd.c_str(), "r");
-    if (!p) return {};
-    char buf[16384];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
-    pclose(p);
-    return out;
-}
-
-bool chat_stream(const Config& cfg, const json& body,
-                 const std::function<void(const std::string&, const json&)>& on) {
-    Proc p = spawn_curl(cfg.url + "/v1/chat/completions", body.dump(), true);
-    if (!p.fp) return false;
-    g_strm_pid.store(p.pid);
-    stream_sse(p, on);
-    const bool cancelled = g_cancel.load();
-    reap(p);
-    g_strm_pid.store(0);
-    g_cancel.store(false);
-    return !cancelled;
-}
-
-bool agent_stream(const Config& cfg, const std::string& task, const std::string& workspace,
-                  const std::function<void(const std::string&, const json&)>& on,
-                  const std::vector<json>& history = {},
-                  int session = 0, const std::string& session_tag = "",
-                  bool read_only = false, const std::vector<std::string>& images = {}) {
-    json body = {{"task", task}, {"workspace", workspace}, {"max_turns", 16}};
-    if (read_only) body["read_only"] = true;
-    if (!images.empty()) body["images"] = images;
-    if (!cfg.verbosity.empty()) body["effort"] = cfg.verbosity;
-    if (!history.empty()) body["history"] = history;
-    if (session > 0) {
-        body["session"] = session;
-        if (!session_tag.empty()) body["session_tag"] = session_tag;
-    }
-    Proc p = spawn_curl(cfg.url + "/v1/agent", body.dump(), true);
-    if (!p.fp) return false;
-    g_strm_pid.store(p.pid);
-    stream_sse(p, on);
-    const bool cancelled = g_cancel.load();
-    reap(p);
-    g_strm_pid.store(0);
-    g_cancel.store(false);
-    return !cancelled;
-}
-
-constexpr std::size_t k_mention_cap = 64 * 1024;
-constexpr std::size_t k_add_file_cap = 8 * 1024;
-constexpr std::size_t k_add_total_cap = 256 * 1024;
-constexpr std::size_t k_add_entries_cap = 400;
-
-std::string read_capped(const std::string& path, std::size_t cap) {
-    std::ifstream f(path, std::ios::binary);
-    std::string out;
-    char buf[8192];
-    std::size_t n = 0;
-    while (out.size() < cap && (n = f.readsome(buf, sizeof(buf))) > 0) out.append(buf, n);
-    return out;
-}
-
-std::string expand_mentions(const std::string& input,
-                            std::vector<std::string>* missing = nullptr) {
-    std::string out = input;
-    std::istringstream is(input);
-    std::string tok;
-    while (is >> tok) {
-        if (tok.size() < 2 || tok[0] != '@') continue;
-        std::string p = tok.substr(1);
-        if (p == "~" || p.rfind("~/", 0) == 0) {
-            const char* h = std::getenv("HOME");
-            if (h) p = std::string(h) + p.substr(1);
-        }
-        std::error_code ec;
-        // retry with trailing sentence punctuation stripped so "see @a.cpp." still
-        // resolves to "@a.cpp"
-        if (!std::filesystem::exists(p, ec)) {
-            std::string q = p;
-            const std::string k_punct = ".,:;!?)]}\"'";
-            while (!q.empty() && k_punct.find(q.back()) != std::string::npos) q.pop_back();
-            if (!q.empty() && std::filesystem::exists(q, ec)) p = q;
-        }
-        if (std::filesystem::is_directory(p, ec)) {
-            std::string block = "\n\n<" + p + ">\n```\n";
-            int entries = 0;
-            try {
-                for (const auto& e : std::filesystem::directory_iterator(p, ec)) {
-                    if (++entries > 200) {
-                        block += "...[truncated]\n";
-                        break;
-                    }
-                    block += e.path().filename().string() + (e.is_directory() ? "/" : "") + "\n";
-                }
-            } catch (...) {
-            }
-            out += block + "```\n";
-            continue;
-        }
-        if (!std::filesystem::exists(p, ec)) {
-            if (missing) missing->push_back(tok);
-            else fprintf(stderr, "sophia: @mention not found: %s\n", p.c_str());
-            continue;
-        }
-        out += "\n\n<" + p + ">\n```\n" + read_capped(p, k_mention_cap) + "```\n";
-    }
-    return out;
-}
-
-void add_path(const std::string& path, std::string& block, std::size_t& total, int depth) {
-    if (total >= k_add_total_cap || depth > 6) return;
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec)) {
-        block += "## " + path + "\n";
-        int entries = 0;
-        try {
-            for (const auto& e : std::filesystem::directory_iterator(path, ec)) {
-                if (++entries > k_add_entries_cap) {
-                    block += "...[truncated]\n";
-                    break;
-                }
-                add_path(e.path().string(), block, total, depth + 1);
-            }
-        } catch (...) {
-        }
-        return;
-    }
-    if (!std::filesystem::exists(path, ec)) return;
-    const std::string content = read_capped(path, k_add_file_cap);
-    block += "<" + path + ">\n```\n" + content + "```\n";
-    total += content.size();
-}
-
-std::string latest_session() {
-    std::string picked;
-    std::filesystem::file_time_type best{};
-    bool have = false;
-    std::error_code ec;
-    for (const auto& e :
-         std::filesystem::directory_iterator(sessions_dir(), ec)) {
-        if (e.path().extension() != ".json") continue;
-        const auto t = e.last_write_time(ec);
-        if (ec) continue;
-        if (!have || t > best) {
-            have = true;
-            best = t;
-            picked = e.path().string();
-        }
-    }
-    return picked;
-}
-
-bool g_color = false;
-
-std::string md_dim(const std::string& s) { return g_color ? "\033[2m" + s + "\033[0m" : s; }
-std::string md_bold(const std::string& s) { return g_color ? "\033[1m" + s + "\033[0m" : s; }
-std::string md_ital(const std::string& s) { return g_color ? "\033[3m" + s + "\033[0m" : s; }
-// opencode markdown theme: blockQuote + emphasis are yellow (#e5c07b)
-std::string md_yellow(const std::string& s) { return g_color ? "\033[38;2;229;192;123m" + s + "\033[0m" : s; }
-std::string md_emph(const std::string& s) { return g_color ? "\033[3;38;2;229;192;123m" + s + "\033[0m" : s; }
-// opencode markdown theme (theme/assets/v2/opencode.json "markdown")
-std::string md_heading(const std::string& s) { return g_color ? "\033[1;38;2;157;124;216m" + s + "\033[0m" : s; }
-std::string md_strong(const std::string& s) { return g_color ? "\033[1;38;2;245;167;66m" + s + "\033[0m" : s; }
-std::string md_code(const std::string& s) { return g_color ? "\033[38;2;127;216;143m" + s + "\033[0m" : s; }
-std::string md_bullet(const std::string& s) { return g_color ? "\033[38;2;250;178;131m" + s + "\033[0m" : s; }
-std::string md_enum(const std::string& s) { return g_color ? "\033[38;2;86;182;194m" + s + "\033[0m" : s; }
-std::string md_link(const std::string& s) { return g_color ? "\033[38;2;86;182;194m" + s + "\033[0m" : s; }
-// diff view: added lines green, removed red (opencode diff palette, sophia hues)
-std::string md_diff_add(const std::string& s) { return g_color ? "\033[38;2;127;216;143m" + s + "\033[0m" : s; }
-std::string md_diff_del(const std::string& s) { return g_color ? "\033[38;2;224;108;117m" + s + "\033[0m" : s; }
-// full-width bands for diff-fence lines (opencode style): muted dark green for
-// additions, dark maroon for removals — readable code on top, instant skimmability
-std::string md_diff_add_bg() { return g_color ? "\033[48;2;30;52;34m" : std::string(); }
-std::string md_diff_del_bg() { return g_color ? "\033[48;2;58;30;32m" : std::string(); }
-// dark card the diff code view sits on (slightly lifted from the message bg so the
-// block reads as a contained panel); add/del bands paint on top of it
-std::string md_diff_box_bg() { return g_color ? "\033[48;2;24;25;30m" : std::string(); }
-
-// ── LaTeX → Unicode (terminal math) ────────────────────────────────────────
-// Terminals cannot render KaTeX/LaTeX, so convert the notation models actually
-// emit (calculus / analysis) to Unicode: Greek letters, ∫ ∑ ∂ ∇ ∞, fractions,
-// roots, super/subscripts, relations and arrows. Best-effort, not exhaustive —
-// anything unmapped is passed through minus its backslash.
-namespace ltx {
-
-inline const char* sup_ch(char c) {
-    switch (c) {
-        case '0': return "⁰"; case '1': return "¹"; case '2': return "²";
-        case '3': return "³"; case '4': return "⁴"; case '5': return "⁵";
-        case '6': return "⁶"; case '7': return "⁷"; case '8': return "⁸";
-        case '9': return "⁹";
-        case '+': return "⁺"; case '-': return "⁻"; case '=': return "⁼";
-        case '(': return "⁽"; case ')': return "⁾";
-        case 'n': return "ⁿ"; case 'i': return "ⁱ"; case 'x': return "ˣ";
-        case 't': return "ᵗ"; case 'a': return "ᵃ"; case 'k': return "ᵏ";
-        case 'm': return "ᵐ"; case 's': return "ˢ"; case 'p': return "ᵖ";
-        default: return nullptr;
-    }
-}
-
-inline const char* sub_ch(char c) {
-    switch (c) {
-        case '0': return "₀"; case '1': return "₁"; case '2': return "₂";
-        case '3': return "₃"; case '4': return "₄"; case '5': return "₅";
-        case '6': return "₆"; case '7': return "₇"; case '8': return "₈";
-        case '9': return "₉";
-        case '+': return "₊"; case '-': return "₋"; case '=': return "₌";
-        case '(': return "₍"; case ')': return "₎";
-        case 'a': return "ₐ"; case 'e': return "ₑ"; case 'o': return "ₒ";
-        case 'x': return "ₓ"; case 'h': return "ₕ"; case 'k': return "ₖ";
-        case 'l': return "ₗ"; case 'm': return "ₘ"; case 'n': return "ₙ";
-        case 'p': return "ₚ"; case 's': return "ₛ"; case 't': return "ₜ";
-        case 'i': return "ᵢ"; case 'j': return "ⱼ";
-        default: return nullptr;
-    }
-}
-
-inline const std::map<std::string, std::string>& symbols() {
-    static const std::map<std::string, std::string> m = {
-        // Greek (lowercase)
-        {"alpha", "α"}, {"beta", "β"}, {"gamma", "γ"}, {"delta", "δ"},
-        {"epsilon", "ε"}, {"varepsilon", "ε"}, {"varepsilon", "ε"}, {"zeta", "ζ"},
-        {"eta", "η"}, {"theta", "θ"}, {"vartheta", "θ"}, {"vartheta", "ϑ"},
-        {"iota", "ι"}, {"kappa", "κ"}, {"lambda", "λ"}, {"lamda", "λ"},
-        {"mu", "μ"}, {"nu", "ν"}, {"xi", "ξ"}, {"xi", "ξ"}, {"rho", "ρ"},
-        {"varrho", "ρ"}, {"sigma", "σ"}, {"sigma", "σ"}, {"varsigma", "ς"},
-        {"tau", "τ"}, {"upsilon", "υ"}, {"phi", "φ"}, {"phi", "ϕ"},
-        {"varphi", "φ"}, {"chi", "χ"}, {"chi", "χ"}, {"psi", "ψ"},
-        {"omega", "ω"}, {"omega", "ω"},
-        // Greek (uppercase)
-        {"Gamma", "Γ"}, {"Delta", "Δ"}, {"Theta", "Θ"}, {"Theta", "Θ"},
-        {"Lambda", "Λ"}, {"Lambda", "Λ"}, {"Xi", "Ξ"}, {"Pi", "Π"},
-        {"Sigma", "Σ"}, {"Upsilon", "Υ"}, {"Upsilon", "Υ"}, {"Phi", "Φ"},
-        {"Phi", "Φ"}, {"Psi", "Ψ"}, {"Omega", "Ω"},
-        // Calculus / analysis operators
-        {"int", "∫"}, {"int", "∫"}, {"iint", "∬"}, {"iint", "∬"},
-        {"iiint", "∭"}, {"oint", "∮"}, {"sum", "∑"}, {"prod", "∏"},
-        {"partial", "∂"}, {"nabla", "∇"}, {"infty", "∞"},
-        // Relations & binary operators
-        {"cdot", "⋅"}, {"times", "×"}, {"div", "÷"}, {"pm", "±"},
-        {"mp", "∓"}, {"le", "≤"}, {"leq", "≤"}, {"ge", "≥"}, {"geq", "≥"},
-        {"ne", "≠"}, {"neq", "≠"}, {"approx", "≈"}, {"equiv", "≡"},
-        {"sim", "∼"}, {"simeq", "≃"}, {"propto", "∝"}, {"subset", "⊂"},
-        {"subseteq", "⊆"}, {"supset", "⊃"}, {"supseteq", "⊇"},
-        {"in", "∈"}, {"notin", "∉"}, {"cup", "∪"}, {"cap", "∩"},
-        {"emptyset", "∅"}, {"varnothing", "∅"}, {"varnothing", "∅"},
-        {"forall", "∀"}, {"exists", "∃"}, {"angle", "∠"}, {"perp", "⊥"},
-        {"parallel", "∥"}, {"mid", "∣"}, {"vdash", "⊢"},
-        // Arrows
-        {"to", "→"}, {"rightarrow", "→"}, {"to", "→"}, {"leftarrow", "←"},
-        {"gets", "←"}, {"Rightarrow", "⇒"}, {"Rightarrow", "⇒"},
-        {"implies", "⇒"}, {"Leftarrow", "⇐"}, {"iff", "⇔"},
-        {"Leftrightarrow", "⇔"}, {"leftrightarrow", "↔"},
-        {"mapsto", "↦"}, {"uparrow", "↑"}, {"downarrow", "↓"},
-        // Misc
-        {"ldots", "…"}, {"dots", "…"}, {"dots", "…"}, {"cdots", "⋯"},
-        {"vdots", "⋮"}, {"ddots", "⋱"}, {"prime", "′"}, {"deg", "°"},
-        {"aleph", "ℵ"}, {"ell", "ℓ"}, {"hbar", "ℏ"}, {"Re", "ℜ"}, {"Im", "ℑ"},
-    };
-    return m;
-}
-
-inline bool simple_term(const std::string& x) {
-    if (x.empty()) return false;
-    for (char ch : x)
-        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')))
-            return false;
-    return true;
-}
-
-std::string to_unicode(const std::string& s);
-
-// Read a {…} group (or a single token) starting at p; advance p past it.
-inline std::string read_group(const std::string& s, std::size_t& p) {
-    const std::size_t n = s.size();
-    if (p >= n) return "";
-    if (s[p] != '{') { std::string g(1, s[p]); ++p; return g; }
-    ++p;
-    std::string g;
-    int depth = 1;
-    while (p < n) {
-        const char c = s[p];
-        if (c == '{') { ++depth; g += c; }
-        else if (c == '}') { if (--depth == 0) { ++p; break; } g += c; }
-        else g += c;
-        ++p;
-    }
-    return g;
-}
-
-inline std::string sup_string(const std::string& g) {
-    std::string out;
-    for (char c : g) {
-        const char* u = sup_ch(c);
-        if (u) out += u;
-        else out += c;
-    }
-    return out;
-}
-
-inline std::string to_unicode(const std::string& s) {
-    std::string out;
-    const std::size_t n = s.size();
-    std::size_t i = 0;
-    while (i < n) {
-        const char c = s[i];
-        if (c == '\\') {
-            std::size_t j = i + 1;
-            if (j < n && (s[j] == '\\' || s[j] == '{' || s[j] == '}' || s[j] == '%' ||
-                          s[j] == '$' || s[j] == '#' || s[j] == '&')) {
-                out += s[j];
-                i = j + 1;
-                continue;
-            }
-            std::string cmd;
-            while (j < n && ((s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z') ||
-                             (s[j] >= '0' && s[j] <= '9')))
-                cmd += s[j], ++j;
-            if (cmd.empty()) {  // \, \; \, \  \! … spacing / punctuation
-                if (j < n && (s[j] == ',' || s[j] == ';' || s[j] == ':' || s[j] == ' '))
-                    out += ' ';
-                i = (j < n) ? j + 1 : j;
-                continue;
-            }
-            while (j < n && s[j] == ' ') ++j;
-            if (cmd == "frac" || cmd == "frac" || cmd == "dfrac" || cmd == "tfrac") {
-                const std::string num = to_unicode(read_group(s, j));
-                const std::string den = to_unicode(read_group(s, j));
-                if (simple_term(num) && simple_term(den)) out += num + "/" + den;
-                else out += "(" + num + ")/(" + den + ")";
-            } else if (cmd == "sqrt") {
-                std::string root;
-                if (j < n && s[j] == '[') {
-                    ++j;
-                    while (j < n && s[j] != ']') root += s[j++];
-                    if (j < n) ++j;
-                    out += sup_string(root);  // ⁿ√ …
-                }
-                const std::string rad = to_unicode(read_group(s, j));
-                if (rad.size() == 1) out += "√" + rad;
-                else out += "√(" + rad + ")";
-            } else if (cmd == "text" || cmd == "text" || cmd == "mathrm" ||
-                       cmd == "mathit" || cmd == "operatorname") {
-                out += read_group(s, j);
-            } else if (cmd == "left" || cmd == "right") {
-                if (j < n && s[j] == '.') ++j;  // \left. / \right. → nothing
-            } else if (cmd == "begin" || cmd == "end") {
-                read_group(s, j);  // drop \begin{env} / \end{…}
-            } else {
-                const auto& tbl = symbols();
-                auto it = tbl.find(cmd);
-                out += (it != tbl.end()) ? it->second : cmd;  // unknown: drop backslash
-            }
-            i = j;
-            continue;
-        }
-        if (c == '^' || c == '_') {
-            const bool up = (c == '^');
-            ++i;
-            const std::string g = read_group(s, i);
-            std::string conv;
-            for (char ch : g) {
-                const char* u = up ? sup_ch(ch) : sub_ch(ch);
-                if (u) conv += u;
-                else conv += ch;
-            }
-            out += conv;
-            continue;
-        }
-        out += c;
-        ++i;
-    }
-    return out;
-}
-
-}  // namespace ltx
-
-// Render a LaTeX math span as Unicode, tinted so it reads as math.
-std::string md_math(const std::string& latex) {
-    const std::string u = ltx::to_unicode(latex);
-    if (u.empty()) return u;
-    return g_color ? "\033[38;2;97;175;239m" + u + "\033[0m" : u;
-}
-
-std::string md_inline(const std::string& s) {
-    std::string out;
-    std::size_t i = 0;
-    while (i < s.size()) {
-        const char c = s[i];
-        if (c == '`') {
-            const std::size_t j = s.find('`', i + 1);
-            if (j != std::string::npos) {
-                out += md_code(s.substr(i + 1, j - i - 1));
-                i = j + 1;
-                continue;
-            }
-        } else if (c == '*' && i + 1 < s.size() && s[i + 1] == '*') {
-            const std::size_t j = s.find("**", i + 2);
-            if (j != std::string::npos) {
-                out += md_strong(s.substr(i + 2, j - i - 2));
-                i = j + 2;
-                continue;
-            }
-        } else if (c == '*') {
-            const std::size_t j = s.find('*', i + 1);
-            if (j != std::string::npos) {
-                out += md_emph(s.substr(i + 1, j - i - 1));
-                i = j + 1;
-                continue;
-            }
-        } else if (c == '[') {
-            const std::size_t rb = s.find(']', i + 1);
-            if (rb != std::string::npos && rb + 1 < s.size() && s[rb + 1] == '(') {
-                const std::size_t lp = s.find(')', rb + 2);
-                if (lp != std::string::npos) {
-                    out += md_link(s.substr(i + 1, rb - i - 1));
-                    i = lp + 1;
-                    continue;
-                }
-            }
-        } else if (c == '$') {
-            // math: $$…$$ (display) or $…$ (inline) → Unicode
-            if (i + 1 < s.size() && s[i + 1] == '$') {
-                const std::size_t j = s.find("$$", i + 2);
-                if (j != std::string::npos) {
-                    out += md_math(s.substr(i + 2, j - i - 2));
-                    i = j + 2;
-                    continue;
-                }
-            } else {
-                const std::size_t j = s.find('$', i + 1);
-                if (j != std::string::npos) {
-                    out += md_math(s.substr(i + 1, j - i - 1));
-                    i = j + 1;
-                    continue;
-                }
-            }
-        } else if (c == '\\' && i + 1 < s.size() &&
-                   (s[i + 1] == '(' || s[i + 1] == '[')) {
-            // \(…\) or \[…\] math
-            const char cl = (s[i + 1] == '(') ? ')' : ']';
-            const std::size_t j = s.find(cl, i + 2);
-            if (j != std::string::npos) {
-                out += md_math(s.substr(i + 2, j - i - 2));
-                i = j + 1;
-                continue;
-            }
-        }
-        out += c;
-        ++i;
-    }
-    return out;
-}
-
-struct MdStream {
-    bool fence = false;
-    std::string buf;
-    void feed(const std::string& piece, std::string& out) {
-        for (const char c : piece) {
-            if (c == '\n') flush(out);
-            else buf += c;
-        }
-    }
-    void flush(std::string& out) {
-        if (buf.empty()) return;
-        if (buf.rfind("```", 0) == 0) {
-            fence = !fence;
-            out += md_dim(buf) + "\n";
-        } else if (fence) {
-            out += md_dim(buf) + "\n";
-        } else if (buf[0] == '#') {
-            std::size_t h = 0;
-            while (h < buf.size() && buf[h] == '#' && h < 6) ++h;
-            while (h < buf.size() && buf[h] == ' ') ++h;
-            out += md_heading(buf.substr(h)) + "\n";
-        } else if (buf.rfind("> ", 0) == 0) {
-            out += md_yellow(buf) + "\n";
-        } else {
-            out += md_inline(buf) + "\n";
-        }
-        buf.clear();
-    }
-    void finish(std::string& out) {
-        if (!buf.empty()) {
-            out += md_inline(buf) + "\n";
-            buf.clear();
-        }
-    }
-};
-
-bool chat_oneshot(const Config& cfg, const json& body, std::string& answer, int max_time = 0) {
-    Proc p = spawn_curl(cfg.url + "/v1/chat/completions", body.dump(), false, max_time);
-    if (!p.fp) return false;
-    std::string raw;
-    char buf[65536];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), p.fp)) > 0) raw.append(buf, n);
-    fclose(p.fp);
-    p.fp = nullptr;
-    reap(p);
-    json j;
-    try {
-        j = json::parse(raw);
-    } catch (...) {
-        return false;
-    }
-    const json choices = j.value("choices", json::array());
-    if (!choices.is_array() || choices.empty()) return false;
-    answer = choices[0].value("message", json::object()).value("content", std::string());
-    return !answer.empty();
-}
 
 // Ask the model for a concise session title on a background thread. The result
 // (or a truncated-message fallback if the model call fails) is published under
@@ -1090,73 +369,6 @@ int headless(const Config& cfg, const std::string& prompt_in) {
 // ─── TUI (opencode-style full-screen interface) ─────────────────────────────
 namespace tui {
 
-struct Tty {
-    termios old{};
-    bool ok = false;
-    Tty() {
-        if (tcgetattr(STDIN_FILENO, &old) != 0) return;
-        termios t = old;
-        cfmakeraw(&t);
-        t.c_cc[VMIN] = 0;   // poll: return on input or after VTIME
-        t.c_cc[VTIME] = 1;  // 100ms tick — keeps the busy spinner animating & Esc standalone
-        ok = (tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0);
-        if (ok) {
-            // alt screen + mouse + kitty keyboard protocol (so Shift+Enter is
-            // distinguishable from Enter; decoded in read_key) + bracketed paste
-            const char on[] = "\033[?1049h\033[?1000h\033[?1006h\033[?2004h\033[>4u";
-            if (write(STDOUT_FILENO, on, sizeof(on) - 1) < 0) {
-            }
-        }
-    }
-    ~Tty() {
-        if (ok) {
-            const char off[] = "\033[?2004l\033[?1000l\033[?1006l\033[?1049l\033[<u";
-            if (write(STDOUT_FILENO, off, sizeof(off) - 1) < 0) {
-            }
-            tcsetattr(STDIN_FILENO, TCSANOW, &old);
-        }
-    }
-};
-
-struct Size {
-    int w = 80;
-    int h = 24;
-};
-
-Size term_size() {
-    struct winsize ws {};
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0)
-        return {(int)ws.ws_col, (int)ws.ws_row};
-    return {80, 24};
-}
-
-// opencode brand palette (sst/opencode internal/tui/theme/opencode.go, dark mode)
-namespace C {
-constexpr const char* text = "\033[38;2;224;224;224m";    // #e0e0e0 foreground
-constexpr const char* dim = "\033[38;2;106;106;106m";     // #6a6a6a comment/muted
-constexpr const char* muted = "\033[38;2;154;160;166m";   // #9aa0a6 readable meta (stats)
-constexpr const char* label = "\033[38;2;165;165;160m";   // #a5a5a0 meta headers (Thought / activity)
-constexpr const char* primary = "\033[38;2;250;178;131m"; // #fab283 primary orange
-constexpr const char* secondary = "\033[38;2;92;156;245m"; // #5c9cf5 secondary blue
-constexpr const char* accent = "\033[38;2;157;124;216m";  // #9d7cd8 accent purple
-constexpr const char* red = "\033[38;2;224;108;117m";     // #e06c75 error red
-constexpr const char* orange = "\033[38;2;250;178;131m";  // meta = primary
-constexpr const char* green = "\033[38;2;127;216;143m";   // #7fd88f success
-constexpr const char* blue = "\033[38;2;92;156;245m";     // link/info
-constexpr const char* blue_bg = "\033[48;2;92;156;245m";  // #5c9cf5 text-chip highlight
-constexpr const char* red_bg = "\033[48;2;224;108;117m";   // #e06c75 image-chip highlight
-constexpr const char* green_bg = "\033[48;2;127;216;143m";  // #7fd88f image-chip highlight (matches sent [image])
-constexpr const char* ink = "\033[38;2;18;18;18m";        // #121212 fg on light highlights
-constexpr const char* panel = "\033[48;2;37;37;37m";      // #252525 secondary bg
-constexpr const char* sidebar = "\033[48;2;30;30;30m";    // #1e1e1e sidebar bg (a step darker than panel)
-constexpr const char* darker = "\033[48;2;18;18;18m";     // #121212 darker bg
-constexpr const char* shadow = "\033[48;2;58;58;56m";     // logo shadow tint (bg)
-constexpr const char* shadow_fg = "\033[38;2;58;58;56m";  // logo shadow tint (fg)
-constexpr const char* pix_light = "\033[38;2;224;224;224m";
-constexpr const char* pix_dark = "\033[38;2;106;106;106m";
-constexpr const char* reset = "\033[0m";
-}  // namespace C
-
 // uniform 6-wide block glyphs (5 rows), word order s o p h i a c o d e
 constexpr const char* k_glyph[10][5] = {
     {"█████ ", "█     ", "█████ ", "    █ ", "█████ "},  // s
@@ -1231,124 +443,6 @@ inline std::string rand_tag() {
     std::string s;
     for (int i = 0; i < 4; ++i) s += alnum[dist(rng)];
     return s;
-}
-
-// Copy text to the system clipboard. Prefer wl-copy (Wayland-native; works in
-// foot and other terminals that don't accept OSC 52), falling back to OSC 52.
-inline void copy_to_clipboard(const std::string& text) {
-    if (FILE* p = popen("wl-copy", "w")) {
-        if (!text.empty()) fwrite(text.data(), 1, text.size(), p);
-        fflush(p);
-        if (pclose(p) == 0) return;  // wl-copy handled it; else fall through to OSC 52
-    }
-    // OSC 52 fallback (terminal-native, no external tools)
-    static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string enc;
-    for (std::size_t i = 0; i < text.size(); i += 3) {
-        const unsigned char a = (unsigned char)text[i];
-        const unsigned char b = (i + 1 < text.size()) ? (unsigned char)text[i + 1] : 0;
-        const unsigned char c = (i + 2 < text.size()) ? (unsigned char)text[i + 2] : 0;
-        enc += b64[a >> 2];
-        enc += b64[((a & 3) << 4) | (b >> 4)];
-        enc += (i + 1 < text.size()) ? b64[((b & 15) << 2) | (c >> 6)] : '=';
-        enc += (i + 2 < text.size()) ? b64[c & 63] : '=';
-    }
-    const std::string seq = "\033]52;c;" + enc + "\a";
-    write(STDOUT_FILENO, seq.data(), seq.size());
-}
-
-// Paste from the system clipboard: Wayland first, then X11/other fallbacks.
-// Returns the first tool that exits 0; empty string when nothing is available.
-inline std::string clipboard_paste() {
-    for (const char* tool : {"wl-paste", "xclip -selection clipboard -o",
-                             "xsel --clipboard --output", "pbpaste"}) {
-        FILE* p = popen(tool, "r");
-        if (!p) continue;
-        std::string out;
-        char buf[4096];
-        std::size_t n = 0;
-        while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
-        const int rc = pclose(p);
-        if (rc == 0) return out;
-    }
-    return std::string();
-}
-
-// Base64-encode binary data (pasted clipboard images).
-inline std::string b64_encode(const std::string& in) {
-    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve((in.size() + 2) / 3 * 4);
-    std::size_t i = 0;
-    while (i + 2 < in.size()) {
-        const unsigned char a = in[i], b = in[i + 1], c = in[i + 2];
-        out += {t[a >> 2], t[((a << 4) | (b >> 4)) & 63], t[((b << 2) | (c >> 6)) & 63],
-                t[c & 63]};
-        i += 3;
-    }
-    const std::size_t rem = in.size() - i;
-    if (rem == 1) {
-        const unsigned char a = in[i];
-        out += {t[a >> 2], t[(a << 4) & 63], '=', '='};
-    } else if (rem == 2) {
-        const unsigned char a = in[i], b = in[i + 1];
-        out += {t[a >> 2], t[((a << 4) | (b >> 4)) & 63], t[(b << 2) & 63], '='};
-    }
-    return out;
-}
-
-// Decode base64 (inverse of b64_encode); skips padding and invalid characters.
-inline std::string b64_decode(const std::string& in) {
-    static int tbl[256];
-    static bool init = false;
-    if (!init) {
-        for (int i = 0; i < 256; ++i) tbl[i] = -1;
-        static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        for (int i = 0; t[i]; ++i) tbl[(unsigned char)t[i]] = i;
-        init = true;
-    }
-    std::string out;
-    int val = 0, bits = 0;
-    for (char c : in) {
-        const int v = tbl[(unsigned char)c];
-        if (v < 0) continue;
-        val = (val << 6) | v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out += (char)((val >> bits) & 0xFF);
-        }
-    }
-    return out;
-}
-// Keyboard-initiated pastes only — bracketed paste carries text, never images.
-inline std::string clipboard_image() {
-    struct Tool {
-        const char* cmd;
-        const char* mime;
-    };
-    static const Tool tools[] = {
-        {"wl-paste --type image/png", "image/png"},
-        {"wl-paste --type image/jpeg", "image/jpeg"},
-        {"xclip -selection clipboard -t image/png -o", "image/png"},
-        {"xclip -selection clipboard -t image/jpeg -o", "image/jpeg"},
-    };
-    for (const Tool& t : tools) {
-        FILE* p = popen(t.cmd, "r");
-        if (!p) continue;
-        std::string out;
-        char buf[16384];
-        size_t n;
-        bool big = false;
-        while ((n = fread(buf, 1, sizeof(buf), p)) > 0) {
-            out.append(buf, n);
-            if (out.size() > 16u * 1024 * 1024) break;  // 16 MiB raw cap
-        }
-        const int rc = pclose(p);
-        if (out.size() <= 16u * 1024 * 1024 && rc == 0 && !out.empty())
-            return std::string("IMG:") + t.mime + ":" + b64_encode(out);
-    }
-    return std::string();
 }
 
 // One tab = one independent conversation. Tabs are switched from the tab bar and
@@ -1490,268 +584,6 @@ inline void save_tabs_json(const std::vector<Tab>& tabs, int active, int seq) {
     if (f) f << json{{"active", active}, {"seq", seq}, {"tabs", arr}}.dump(2);
 }
 
-std::string fmt_commas(long v) {
-    std::string s = std::to_string(v);
-    for (int i = (int)s.size() - 3; i > 0; i -= 3) s.insert(s.begin() + i, ',');
-    return s;
-}
-
-std::string fmt_short(long v) {
-    if (v >= 1000000) {
-        char b[32];
-        snprintf(b, sizeof(b), "%.1fM", v / 1000000.0);
-        return b;
-    }
-    if (v >= 1000) {
-        char b[32];
-        snprintf(b, sizeof(b), "%.1fK", v / 1000.0);
-        return b;
-    }
-    return std::to_string(v);
-}
-
-std::size_t cells(const std::string& s, std::size_t upto) {
-    std::size_t n = 0;
-    for (std::size_t i = 0; i < upto && i < s.size(); ++i)
-        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) ++n;
-    return n;
-}
-
-// visible width of a string that may contain ANSI escape sequences
-std::size_t disp_width(const std::string& s) {
-    std::size_t n = 0;
-    for (std::size_t i = 0; i < s.size();) {
-        if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '[') {
-            i += 2;
-            while (i < s.size() && !(s[i] >= 0x40 && s[i] <= 0x7E)) ++i;
-            if (i < s.size()) ++i;
-            continue;
-        }
-        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) ++n;
-        ++i;
-    }
-    return n;
-}
-
-// truncate plain text to w display columns (1 col per UTF-8 lead byte, matching disp_width);
-// ANSI escape sequences are copied through at zero column cost
-std::string clip_cols(const std::string& s, std::size_t w) {
-    std::string out;
-    std::size_t cols = 0;
-    for (std::size_t i = 0; i < s.size();) {
-        if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '[') {
-            std::size_t j = i + 2;
-            while (j < s.size() && !(s[j] >= 0x40 && s[j] <= 0x7E)) ++j;
-            if (j < s.size()) ++j;
-            out.append(s, i, j - i);
-            i = j;
-            continue;
-        }
-        const bool lead = ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80);
-        if (lead && cols >= w) break;
-        out += s[i];
-        if (lead) ++cols;
-        ++i;
-    }
-    return out;
-}
-
-// Composer paste chips: a pasted payload never lands in the input as raw text.
-// Instead one control byte (1..31, skipping '\n'/'\r' — bytes the composer can
-// never receive from the keyboard or a UTF-8 string) indexes the tab's paste
-// store. The chip renders as a blue highlight ([Text · N lines]) and expands to
-// the full payload on submit.
-inline bool is_paste_marker(unsigned char u) { return u >= 1 && u <= 31 && u != 10 && u != 13; }
-inline int paste_slot(unsigned char u) { return (int)u - (u > 9 ? 2 : 1); }
-inline unsigned char paste_marker(int slot) { return (unsigned char)(slot < 9 ? slot + 1 : slot + 2); }
-
-inline std::string paste_label(const std::string& text) {
-    if (text.rfind("IMG:", 0) == 0) {  // clipboard image: IMG:<mime>:<base64>
-        const std::size_t c = text.find(':', 4);
-        if (c == std::string::npos) return "[Image]";
-        const std::size_t bytes = (text.size() - c - 1) * 3 / 4;  // approx decoded size
-        if (bytes >= 1024 * 1024)
-            return "[Image · " + std::to_string(bytes / (1024 * 1024)) + " MB]";
-        return "[Image · " + std::to_string((bytes + 1023) / 1024) + " KB]";
-    }
-    std::size_t lines = 1;
-    for (char c : text) if (c == '\n') ++lines;
-    return "[Text · " + std::to_string(lines) + (lines == 1 ? " line]" : " lines]");
-}
-
-inline std::string paste_chip(int slot, const std::vector<std::string>& pastes) {
-    const std::string label =
-        slot >= 0 && slot < (int)pastes.size() ? paste_label(pastes[slot]) : std::string("[Text]");
-    // Highlight; the trailing reset is followed by re-applying the composer's
-    // panel bg + text fg, else text after the chip falls back to the terminal's
-    // default background (a different black than the panel). Images get red,
-    // text gets blue.
-    return std::string(slot >= 0 && slot < (int)pastes.size() &&
-                               pastes[slot].rfind("IMG:", 0) == 0
-                           ? C::green_bg
-                           : C::blue_bg) +
-           C::ink + label + C::reset + C::panel + C::text;
-}
-
-// Render literal "[image]" placeholders in green. Each match is consumed from
-// the source string and the scan advances past it, so the inserted escape
-// sequences are never rescanned (rescanning would loop forever).
-inline std::string green_image_tags(const std::string& in) {
-    std::string res;
-    res.reserve(in.size());
-    std::size_t pos = 0;
-    while (true) {
-        const std::size_t p = in.find("[image]", pos);
-        if (p == std::string::npos) break;
-        res += in.substr(pos, p - pos);
-        // foreground-only restore (C::text) — a full reset would also clear the
-        // row's panel background, leaving the following text on the terminal's
-        // darker default background
-        res += std::string(C::green) + "[image]" + C::text;
-        pos = p + 7;
-    }
-    res += in.substr(pos);
-    return res;
-}
-
-inline std::string chips_display(const std::string& s, const std::vector<std::string>& pastes) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        const unsigned char u = (unsigned char)c;
-        if (is_paste_marker(u)) out += paste_chip(paste_slot(u), pastes);
-        else out += c;
-    }
-    // literal "[image]" placeholders (e.g. after an editor round-trip or history
-    // recall) render green, same as in sent messages
-    return green_image_tags(out);
-}
-
-inline std::string expand_pastes(const std::string& s, const std::vector<std::string>& pastes) {
-    std::string out;
-    out.reserve(s.size());
-    for (char c : s) {
-        const unsigned char u = (unsigned char)c;
-        if (is_paste_marker(u)) {
-            const int slot = paste_slot(u);
-            if (slot >= 0 && slot < (int)pastes.size()) {
-                const std::string& p = pastes[slot];
-                // image payloads expand to a placeholder; the data rides along
-                // separately (see submit) as a multimodal content part
-                out += p.rfind("IMG:", 0) == 0 ? std::string("[image]") : p;
-            }
-        } else out += c;
-    }
-    return out;
-}
-
-// horizontal rule of n U+2500 box-drawing characters
-std::string hline(int n) {
-    std::string s;
-    if (n <= 0) return s;
-    s.reserve((size_t)n * 3);
-    for (int i = 0; i < n; ++i) s += "─";
-    return s;
-}
-
-std::string strip_md(const std::string& in) {
-    std::string out;
-    out.reserve(in.size());
-    std::size_t i = 0;
-    while (i < in.size()) {
-        if (in[i] == '*' && i + 1 < in.size() && in[i + 1] == '*') { i += 2; continue; }
-        if (in[i] == '`') { ++i; continue; }
-        if (out.empty() && in[i] == '#') {
-            while (i < in.size() && in[i] == '#') ++i;
-            while (i < in.size() && in[i] == ' ') ++i;
-            continue;
-        }
-        out += in[i++];
-    }
-    return out;
-}
-
-std::string color_line(const std::string& line) {
-    std::string s = line;
-    if (!s.empty() && s[0] == '#') return std::string(C::text) + s + C::reset;
-    std::string out;
-    std::size_t i = 0;
-    while (i < s.size()) {
-        if (s[i] == '`') {
-            const std::size_t j = s.find('`', i + 1);
-            if (j != std::string::npos) {
-                out += std::string(C::dim) + s.substr(i + 1, j - i - 1) + C::reset;
-                i = j + 1;
-                continue;
-            }
-        }
-        if (s[i] == '*' && i + 1 < s.size() && s[i + 1] == '*') {
-            const std::size_t j = s.find("**", i + 2);
-            if (j != std::string::npos) {
-                out += std::string(C::text) + s.substr(i + 2, j - i - 2) + C::reset;
-                i = j + 2;
-                continue;
-            }
-        }
-        out += s[i++];
-    }
-    if (!out.empty() && out[0] == '-') out = std::string(C::orange) + "-" + C::reset + out.substr(1);
-    return out.empty() ? s : out;
-}
-
-// Wrap a string that may contain ANSI escapes to `width` visible columns, breaking
-// at spaces. Escape sequences ride along with the text and are not counted.
-std::vector<std::string> wrap_ansi(const std::string& s, int width) {
-    std::vector<std::string> out;
-    if (width < 1) width = 1;
-    std::string line;
-    int col = 0;
-    std::size_t i = 0;
-    while (i < s.size()) {
-        if (s[i] == ' ') {
-            if (!line.empty() && line.back() != ' ') {
-                line += ' ';
-                ++col;
-            }
-            while (i < s.size() && s[i] == ' ') ++i;
-            continue;
-        }
-        std::size_t start = i;
-        int word_w = 0;
-        while (i < s.size() && s[i] != ' ') {
-            if (s[i] == '\033') {
-                std::size_t j = i;
-                if (j + 1 < s.size() && s[j + 1] == '[') {
-                    j += 2;
-                    while (j < s.size() && !(s[j] >= 0x40 && s[j] <= 0x7E)) ++j;
-                    if (j < s.size()) ++j;
-                } else {
-                    ++j;
-                }
-                i = j;
-            } else {
-                word_w += ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) ? 1 : 0;
-                ++i;
-            }
-        }
-        std::string word = s.substr(start, i - start);
-        if (col > 0 && col + word_w > width) {
-            while (!line.empty() && line.back() == ' ') {
-                line.pop_back();
-                --col;
-            }
-            out.push_back(line);
-            line.clear();
-            col = 0;
-        }
-        line += word;
-        col += word_w;
-    }
-    if (!line.empty()) out.push_back(line);
-    if (out.empty()) out.push_back(std::string());
-    return out;
-}
-
 // Markdown horizontal rule: 3+ of the same -, *, or _ character (spaces allowed).
 bool is_hrule(const std::string& s) {
     char c = 0;
@@ -1869,7 +701,7 @@ void render_table(const std::vector<std::vector<std::string>>& rows, int width,
         std::string line = std::string(C::dim) + "│" + C::reset;
         for (std::size_t c = 0; c < ncols; ++c) {
             line += " " + styled[r][c] + " ";
-            line += (c + 1 < ncols) ? (std::string(C::dim) + "│" + C::reset) : std::string();
+            line += std::string(C::dim) + "│" + C::reset;
         }
         out.push_back(line);
         if (r == 0) out.push_back(border_row("├", "┼", "┤"));
@@ -2173,10 +1005,14 @@ std::string style_md_links(const std::string& s, std::vector<MdLink>& out) {
             continue;
         }
         bool cand = false, is_path = false;
+        // A path must begin at an ASCII token boundary. A `/`/`~` right after a
+        // multi-byte UTF-8 char is part of an expression (unit N·m²/kg²), not a path.
+        const bool ascii_boundary = (prev == 0 || (unsigned char)prev < 0x80);
         if (prev == 0 || !alnum(prev)) {  // only at a token boundary
             if (is_scheme(i)) cand = true;
-            else if ((s[i] == '/' && prev != '<') ||  // a `/` right after '<' closes a tag (</tag>), not a path
-                     (s[i] == '~' && i + 1 < s.size() && s[i + 1] == '/')) {
+            else if (ascii_boundary &&
+                     ((s[i] == '/' && prev != '<') ||  // `/` after '<' closes a tag (</tag>)
+                      (s[i] == '~' && i + 1 < s.size() && s[i + 1] == '/'))) {
                 cand = true;
                 is_path = true;
             }
@@ -2230,114 +1066,6 @@ std::string style_md_links(const std::string& s, std::vector<MdLink>& out) {
 // dimmed line-number gutter, and lightweight syntax colouring (strings,
 // comments, numbers, keywords). The highlighter is deliberately conservative —
 // worst case is a slightly off colour, never mangled code.
-
-namespace codehl {
-
-inline bool lang_hashes_comments(const std::string& lang) {
-    static const char* const kHash[] = {"python", "python", "py",  "python3", "py3", "ruby",
-                                        "rb",     "sh",      "shell", "bash",  "zsh", "fish",
-                                        "yaml",   "yml",     "toml", "perl",   "R",   "r",
-                                        "makefile", "make", "dockerfile", "dockerfile", "elixir",
-                                        "ex",     "exs",     "julia", "nim",   "npm", "npm"};
-    for (const char* l : kHash)
-        if (lang == l) return true;
-    return false;
-}
-
-inline bool is_keyword(const std::string& w) {
-    static const char* const kKw[] = {
-        "if",   "else",   "elif",   "then",   "return", "for",    "while",  "do",
-        "break", "continue", "switch", "case", "default", "goto",  "class",  "struct",
-        "enum", "typedef", "union", "const",  "static", "void",   "bool",   "boolean",
-        "int",  "float",  "double", "char",   "long",   "short",  "unsigned", "signed",
-        "sizeof", "new",  "delete", "this",   "super",  "public", "private", "protected",
-        "virtual", "override", "final", "abstract", "template", "namespace", "using",
-        "import", "export", "def",  "lambda", "None",   "True",   "False",  "true",
-        "false", "nil",   "null",   "optional", "function", "fn",  "func",   "var",
-        "let",  "mut",    "ref",    "async",  "await",  "yield",  "try",    "catch",
-        "except", "throw", "throws", "finally", "raise", "match", "impl",   "trait",
-        "pub",  "crate",  "mod",    "defer",  "go",     "chan",   "interface", "package",
-        "require", "module", "typeof", "instanceof", "operator", "friend", "explicit",
-        "mutable", "auto", "inline", "extern", "register", "volatile", "sealed"};
-    for (const char* k : kKw)
-        if (w == k) return true;
-    return false;
-}
-
-}  // namespace codehl
-
-inline bool hl_id_start(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
-}
-inline bool hl_id_body(char c) { return hl_id_start(c) || (c >= '0' && c <= '9'); }
-
-struct CodeHlState { bool in_block = false; };  // carries /* */ state across lines
-
-// Colour one source line. `st` carries block-comment state across lines and is
-// updated in place. Conservative: strings, comments, numbers, keywords; everything
-// else passes through in the default foreground.
-std::string highlight_code_line(const std::string& ln, CodeHlState& st, const std::string& lang) {
-    if (!g_color) return ln;
-    const std::string DIM = "\033[38;2;110;114;118m";   // comments
-    const std::string STR = "\033[38;2;127;216;143m";  // strings
-    const std::string NUM = "\033[38;2;245;167;66m";  // numbers
-    const std::string KW  = "\033[38;2;157;124;216m";  // keywords
-    const std::string R   = "\033[0m";
-    std::string out;
-    out.reserve(ln.size() + 16);
-    auto seg = [&](const char* col, const std::string& s) { out += col; out += s; out += "\033[39m"; };
-    std::size_t i = 0, n = ln.size();
-    while (i < n) {
-        if (st.in_block) {
-            const std::size_t e = ln.find("*/", i);
-            if (e == std::string::npos) { seg(DIM.c_str(), ln.substr(i)); i = n; }
-            else { seg(DIM.c_str(), ln.substr(i, e + 2 - i)); i = e + 2; st.in_block = false; }
-            continue;
-        }
-        const char c = ln[i];
-        if (c == '/' && i + 1 < n && ln[i + 1] == '/') { seg(DIM.c_str(), ln.substr(i)); break; }
-        if (c == '/' && i + 1 < n && ln[i + 1] == '*') {
-            const std::size_t e = ln.find("*/", i + 2);
-            if (e == std::string::npos) { seg(DIM.c_str(), ln.substr(i)); st.in_block = true; break; }
-            seg(DIM.c_str(), ln.substr(i, e + 2 - i)); i = e + 2; continue;
-        }
-        if (c == '-' && i + 1 < n && ln[i + 1] == '-') { seg(DIM.c_str(), ln.substr(i)); break; }
-        if (c == '#' && codehl::lang_hashes_comments(lang)) { seg(DIM.c_str(), ln.substr(i)); break; }
-        if (c == '"' || c == '\'' || c == '`') {
-            const char q = c;
-            std::size_t j = i + 1;
-            while (j < n) {
-                if (ln[j] == '\\') { j += 2; continue; }
-                if (ln[j] == q) { ++j; break; }
-                ++j;
-            }
-            seg(STR.c_str(), ln.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        if (c >= '0' && c <= '9') {
-            std::size_t j = i;
-            while (j < n && ((ln[j] >= '0' && ln[j] <= '9') || ln[j] == '.' || ln[j] == '_' ||
-                   ln[j] == 'x' || ln[j] == 'X' || (ln[j] >= 'a' && ln[j] <= 'f') ||
-                   (ln[j] >= 'A' && ln[j] <= 'F'))) ++j;
-            seg(NUM.c_str(), ln.substr(i, j - i));
-            i = j;
-            continue;
-        }
-        if (hl_id_start(c)) {
-            std::size_t j = i;
-            while (j < n && hl_id_body(ln[j])) ++j;
-            const std::string w = ln.substr(i, j - i);
-            if (codehl::is_keyword(w)) seg(KW.c_str(), w);
-            else out += w;
-            i = j;
-            continue;
-        }
-        out += c;
-        ++i;
-    }
-    return out;
-}
 
 // Collapse state for code views: keys (content hashes) of blocks the user has
 // expanded. Long blocks start collapsed; this tracks the exceptions. Session-scoped.
@@ -2677,238 +1405,6 @@ std::vector<std::string> render_md(const std::string& text, int width) {
     return out;
 }
 
-std::vector<std::string> wrap(const std::string& s, int width) {
-    std::vector<std::string> lines;
-    std::istringstream is(s);
-    std::string word;
-    std::string cur;
-    auto flush = [&]() {
-        if (!cur.empty()) lines.push_back(cur);
-        cur.clear();
-    };
-    while (is >> word) {
-        if ((int)(cur.size() + (cur.empty() ? 0 : 1) + word.size()) > width && !cur.empty()) flush();
-        if (!cur.empty()) cur += " ";
-        cur += word;
-        while ((int)cur.size() > width) {
-            lines.push_back(cur.substr(0, width));
-            cur = cur.substr(width);
-        }
-    }
-    flush();
-    if (lines.empty()) lines.push_back("");
-    return lines;
-}
-
-struct Key {
-    enum Code { None, Up, Down, Left, Right, Home, End, PageUp, PageDown, ShiftTab,
-                Enter, NewLine, Backspace, Delete, Esc, Char, WheelUp, WheelDown, MouseDown,
-                MouseRightDown, Paste } code = None;
-    char ch = 0;
-    bool shift = false;  // Shift held with a Ctrl+letter (kitty protocol); distinguishes Ctrl+Shift+Z
-    int mx = 0;
-    int my = 0;
-    std::string paste;  // bracketed-paste payload; empty for keyboard-initiated paste
-};
-
-bool read_key(Key& k) {
-    // One-byte pushback: when an ESC turns out not to start a sequence (e.g. the
-    // user pressed Esc then an arrow quickly), the byte after the ESC is pushed
-    // back so the next read_key() decodes it instead of leaking "[B" into input.
-    static int g_kb_pushback = -1;
-    unsigned char c = 0;
-    if (g_kb_pushback >= 0) {
-        c = (unsigned char)g_kb_pushback;
-        g_kb_pushback = -1;
-    } else {
-        const ssize_t r = read(STDIN_FILENO, &c, 1);
-        if (r != 1) {
-            if (r == 0 || (r < 0 && errno == EINTR)) { k.code = Key::None; return true; }  // tick/resize: repaint
-            return false;  // EOF/error
-        }
-    }
-    if (c == 27) {
-        unsigned char c2 = 0, c3 = 0;
-        const ssize_t r2 = read(STDIN_FILENO, &c2, 1);
-        if (r2 != 1) {
-            // No second byte within the VTIME window: this was a standalone Esc.
-            k.code = Key::Esc;
-            return true;
-        }
-        if (c2 == '\r') { k.code = Key::NewLine; return true; }  // Alt+Enter
-        if (c2 != '[' && c2 != 'O') {
-            k.code = Key::Esc;
-            g_kb_pushback = c2;  // not a sequence: let the next read_key() see it
-            return true;
-        }
-        if (read(STDIN_FILENO, &c3, 1) != 1) { k.code = Key::None; return true; }
-        if (c2 == '[' && c3 == 'Z') { k.code = Key::ShiftTab; return true; }
-        if (c2 == '[' && c3 == 'M') {  // X10 mouse (legacy): ESC [ M <btn> <col> <row>
-            unsigned char mb[3] = {0, 0, 0};
-            if (read(STDIN_FILENO, mb, 3) != 3) { k.code = Key::None; return true; }
-            const int btn = mb[0] - 32;
-            k.mx = mb[1] - 32;
-            k.my = mb[2] - 32;
-            if (btn == 0) k.code = Key::MouseDown;
-            else if (btn == 64) k.code = Key::WheelUp;
-            else if (btn == 65) k.code = Key::WheelDown;
-            else k.code = Key::None;
-            return true;
-        }
-        if (c2 == '[' && c3 == '<') {  // SGR mouse report: ESC[<btn;col;row M|m
-            unsigned char seq[32];
-            int n = 1;
-            seq[0] = '<';
-            unsigned char b = 0;
-            while (n < 31 && read(STDIN_FILENO, &b, 1) == 1) {
-                seq[n] = b;
-                ++n;
-                if (b == 'M' || b == 'm') break;
-            }
-            int nums[3] = {0, 0, 0};
-            int ni = 0;
-            for (int i = 1; i < n && ni < 3; ++i) {
-                if (seq[i] >= '0' && seq[i] <= '9') nums[ni] = nums[ni] * 10 + (seq[i] - '0');
-                else if (seq[i] == ';' && ni < 2) ++ni;
-            }
-            k.mx = nums[1];
-            k.my = nums[2];
-            const bool pressed = (n >= 2 && seq[n - 1] == 'M');  // 'M' = press, 'm' = release
-            if (nums[0] == 64) k.code = Key::WheelUp;
-            else if (nums[0] == 65) k.code = Key::WheelDown;
-            else if (nums[0] == 0 && pressed) k.code = Key::MouseDown;
-            else if (nums[0] == 2 && pressed) k.code = Key::MouseRightDown;
-            else k.code = Key::None;  // release / other buttons: consume, ignore
-            return true;
-        }
-        if (c2 == '[' && c3 >= '0' && c3 <= '9') {
-            // Parameterized CSI: consume params until the final byte (0x40-0x7E).
-            unsigned char params[32];
-            int pn = 0;
-            params[pn++] = c3;
-            unsigned char b = 0, fin = 0;
-            while (pn < 30 && read(STDIN_FILENO, &b, 1) == 1) {
-                if (b >= 0x40 && b <= 0x7E) { fin = b; break; }
-                params[pn++] = b;
-            }
-            params[pn] = 0;
-            if (fin == 'u') {
-                // kitty keyboard protocol: CSI <code>;<mods> u
-                int field[2] = {0, 0};
-                int nfields = 0, cur = -1;
-                for (int i = 0; i < pn; ++i) {
-                    const unsigned char ch = params[i];
-                    if (ch >= '0' && ch <= '9') {
-                        if (cur < 0) cur = 0;
-                        cur = cur * 10 + (ch - '0');
-                    } else if (ch == ';') {
-                        if (cur >= 0 && nfields < 2) field[nfields++] = cur;
-                        cur = -1;
-                    }
-                }
-                if (cur >= 0 && nfields < 2) field[nfields++] = cur;
-                const int code = nfields > 0 ? field[0] : 0;
-                const int mods = nfields > 1 ? field[1] : 1;
-                const int mb = mods - 1;
-                const bool shift = (mb & 1) != 0, alt = (mb & 2) != 0, ctrl = (mb & 4) != 0;
-                if (code == 13) { k.code = (shift || alt) ? Key::NewLine : Key::Enter; return true; }
-                if (code == 127) { k.code = Key::Backspace; return true; }
-                if (code == 27) { k.code = Key::Esc; return true; }
-                if (code == 9) { k.code = Key::Char; k.ch = 9; return true; }  // Tab: slash-menu completion
-                if (ctrl && ((code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z'))) {
-                    const int lower = (code >= 'A' && code <= 'Z') ? code + 32 : code;
-                    const int ctl = lower - 96;
-                    k.shift = shift;  // lets the app tell Ctrl+Shift+X from Ctrl+X (redo, etc.)
-                    if (ctl == 10) k.code = Key::NewLine;  // Ctrl+J
-                    else if (ctl == 22) k.code = Key::Paste;  // Ctrl+V
-                    else { k.code = Key::Char; k.ch = (char)ctl; }
-                    return true;
-                }
-                // Shift+V pastes (kitty-protocol terminals report CSI 118;2u / 86;2u)
-                if (shift && !ctrl && !alt && (code == 'v' || code == 'V')) {
-                    k.code = Key::Paste;
-                    return true;
-                }
-                if (!ctrl && !alt) {
-                    int ch = code;
-                    if (shift && ch >= 'a' && ch <= 'z') ch -= 32;
-                    if ((ch >= 32 && ch < 127) || ch >= 160) {
-                        k.code = Key::Char;
-                        k.ch = (char)ch;
-                        return true;
-                    }
-                }
-                k.code = Key::None;
-                return true;
-            }
-            if (fin == '~') {
-                int code = 0;
-                for (int i = 0; i < pn && params[i] != ';'; ++i)
-                    if (params[i] >= '0' && params[i] <= '9') code = code * 10 + (params[i] - '0');
-                if (code == 200) {  // bracketed paste: consume until ESC [ 201 ~
-                    static const char k_term[] = "\033[201~";
-                    constexpr std::size_t k_term_len = sizeof(k_term) - 1;
-                    std::string payload;
-                    std::size_t matched = 0;
-                    unsigned char b = 0;
-                    while (read(STDIN_FILENO, &b, 1) == 1) {
-                        if (b == (unsigned char)k_term[matched]) {
-                            // full match: terminator consumed, nothing to append
-                            if (++matched == k_term_len) { matched = 0; break; }
-                        } else {
-                            if (matched) { payload.append(k_term, matched); matched = 0; }
-                            if (b == (unsigned char)k_term[0]) matched = 1;  // restart match
-                            else payload.push_back((char)b);
-                        }
-                    }
-                    if (matched) payload.append(k_term, matched);  // partial match at EOF only
-                    k.code = Key::Paste;
-                    k.paste = std::move(payload);
-                    return true;
-                }
-                switch (code) {
-                    case 1: case 7: k.code = Key::Home; break;
-                    case 3: k.code = Key::Delete; break;
-                    case 4: case 8: k.code = Key::End; break;
-                    case 5: k.code = Key::PageUp; break;
-                    case 6: k.code = Key::PageDown; break;
-                    default: k.code = Key::None; break;
-                }
-                return true;
-            }
-            switch (fin) {  // letter final byte, e.g. 1;2A = Shift+Up
-                case 'A': k.code = Key::Up; break;
-                case 'B': k.code = Key::Down; break;
-                case 'C': k.code = Key::Right; break;
-                case 'D': k.code = Key::Left; break;
-                case 'H': k.code = Key::Home; break;
-                case 'F': k.code = Key::End; break;
-                default: k.code = Key::None; break;
-            }
-            return true;
-        }
-        switch (c3) {
-            case 'A': k.code = Key::Up; return true;
-            case 'B': k.code = Key::Down; return true;
-            case 'C': k.code = Key::Right; return true;
-            case 'D': k.code = Key::Left; return true;
-            case 'H': case '1': k.code = Key::Home; return true;
-            case 'F': case '4': k.code = Key::End; return true;
-            case '5': k.code = Key::PageUp; return true;
-            case '6': k.code = Key::PageDown; return true;
-            case '3': k.code = Key::Delete; return true;
-            default: k.code = Key::None; return true;
-        }
-    }
-    if (c == '\r') { k.code = Key::Enter; return true; }
-    if (c == '\n') { k.code = Key::NewLine; return true; }  // Ctrl+J
-    if (c == 127 || c == 8) { k.code = Key::Backspace; return true; }
-    if (c == 22) { k.code = Key::Paste; return true; }  // Ctrl+V (legacy byte form)
-    k.code = Key::Char;
-    k.ch = (char)c;
-    return true;
-}
-
 std::atomic<bool> g_winch{false};
 void on_winch(int) { g_winch.store(true); }
 
@@ -2960,7 +1456,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     sa_winch.sa_handler = on_winch;
     sa_winch.sa_flags = 0;  // no SA_RESTART: a resize must interrupt read() so the loop repaints
     sigaction(SIGWINCH, &sa_winch, nullptr);
-    g_color = true;
+    sophon::style::set_color(true);
     Tty tty;
     if (!tty.ok) return repl(cfg, resume_path);  // fall back if raw mode fails
     State st;
@@ -3513,7 +2009,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         static const char* k_tab_spin[] = {"⠋", "⠙", "⠹", "⠸", "⠼",
                                            "⠴", "⠦", "⠧", "⠇", "⠏"};
         const char* tab_spin = k_tab_spin[(int)((now_ms / 100) % 10)];
-        const bool any_stream = g_stream_running.load() && !stream_tab_id.empty();
+        const bool any_stream = strm::running.load() && !stream_tab_id.empty();
         std::string o;
         // tab bar (row 1): one segment per session; active tab uses the live title, "+" opens a
         // new tab. Shared by the welcome and chat views so the bar is always reachable.
@@ -3792,7 +2288,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         const int body_h = composer_top - 4;    // row 2 is a margin below the tab bar; message rows shrink to fit, plus a gap row for "Jump to latest"
         // true when a stream is running AND the user is viewing the tab that owns it
         const auto stream_busy_here = [&]() {
-            return !stream_tab_id.empty() && g_stream_running.load() && active_tab >= 0 &&
+            return !stream_tab_id.empty() && strm::running.load() && active_tab >= 0 &&
                    active_tab < (int)tabs.size() && tabs[(size_t)active_tab].id == stream_tab_id;
         };
         std::vector<std::string> lines;
@@ -4514,7 +3010,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                 out = "session renamed: " + arg;
             }
         } else if (name == "undo" || name == "redo") {
-            if (g_stream_running.load()) {
+            if (strm::running.load()) {
                 out = "wait for the current response (esc interrupts)";
             } else if (name == "undo" && undo_stack.empty()) {
                 out = "nothing to undo";
@@ -4671,8 +3167,8 @@ int run(const Config& cfg, const std::string& resume_path) {
     // Interrupt the in-flight stream: set the cancel flag AND kill curl so the
     // blocking fgets inside stream_sse unblocks (the flag alone cannot wake it).
     auto cancel_stream = [&]() {
-        g_cancel.store(true);
-        const long pid = g_strm_pid.load();
+        strm::cancel.store(true);
+        const long pid = strm::pid.load();
         if (pid > 0) kill(pid, SIGTERM);
     };
 
@@ -4777,11 +3273,11 @@ int run(const Config& cfg, const std::string& resume_path) {
             for (const auto& t : tabs)
                 if (t.id == stream_tab_id) { owns = true; break; }
             if (!owns) {
-                g_cancel.store(true);
-                const long pid = g_strm_pid.load();
+                strm::cancel.store(true);
+                const long pid = strm::pid.load();
                 if (pid > 0) kill(pid, SIGTERM);
                 if (stream_worker.joinable()) stream_worker.join();
-                g_stream_running.store(false);
+                strm::running.store(false);
                 stream_tab_id.clear();
                 busy_status.clear();
                 return;
@@ -4792,10 +3288,10 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (stream_tab_id.empty() || active_tab < 0 || active_tab >= (int)tabs.size() ||
             tabs[(size_t)active_tab].id != stream_tab_id)
             return;
-        std::deque<StreamEv> local;
+        std::deque<strm::StreamEv> local;
         {
-            std::lock_guard<std::mutex> lk(g_strm_mtx);
-            local.swap(g_strm_q);
+            std::lock_guard<std::mutex> lk(strm::mtx);
+            local.swap(strm::queue);
         }
         bool done = false;
         bool ok = false;
@@ -4816,7 +3312,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     };
 
     auto submit = [&]() {
-        if (g_stream_running.load()) return;  // one stream at a time; Esc/Ctrl-C cancels it
+        if (strm::running.load()) return;  // one stream at a time; Esc/Ctrl-C cancels it
         std::string raw = expand_pastes(st.input, st.pastes);  // chips → full payload
         // collect attachments before the chips expand away: image data URIs,
         // clipboard payloads, on-disk copies of images, and @file mentions
@@ -4909,10 +3405,10 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (active_tab >= 0 && active_tab < (int)tabs.size()) stream_tab_id = tabs[(size_t)active_tab].id;
         if (stream_worker.joinable()) stream_worker.join();  // reap any prior worker before reassigning
         {
-            std::lock_guard<std::mutex> lk(g_strm_mtx);
-            g_strm_q.clear();  // drop undrained events from a previous stream
+            std::lock_guard<std::mutex> lk(strm::mtx);
+            strm::queue.clear();  // drop undrained events from a previous stream
         }
-        g_stream_running.store(true);
+        strm::running.store(true);
         redraw();
         // Run the blocking stream on a worker thread; it pushes normalized
         // events to the queue and the main loop drains them, so the UI keeps
@@ -4962,11 +3458,11 @@ int run(const Config& cfg, const std::string& resume_path) {
             stream_worker = std::thread(
                 [cfg = st.cfg, task, hist, ws, sess, sess_tag, ro = st.plan_mode, imgs]() {
                     const bool ok = agent_stream(cfg, task, ws,
-                        [](const std::string& ev, const json& obj) { push_stream_event(ev, obj); },
+                        [](const std::string& ev, const json& obj) { strm::push(ev, obj); },
                         hist, sess, sess_tag, ro, imgs);
-                    g_stream_running.store(false);
-                std::lock_guard<std::mutex> lk(g_strm_mtx);
-                g_strm_q.push_back(StreamEv{"__done__", json{{"ok", ok}}});
+                    strm::running.store(false);
+                std::lock_guard<std::mutex> lk(strm::mtx);
+                strm::queue.push_back(strm::StreamEv{"__done__", json{{"ok", ok}}});
             });
         }
     };
@@ -5242,7 +3738,7 @@ int run(const Config& cfg, const std::string& resume_path) {
             else quit = true;
             continue;
         }
-        if (k.code == Key::Esc && g_stream_running.load()) {  // esc interrupts generation, like opencode
+        if (k.code == Key::Esc && strm::running.load()) {  // esc interrupts generation, like opencode
             cancel_stream();
             continue;
         }
@@ -5553,7 +4049,7 @@ int run(const Config& cfg, const std::string& resume_path) {
 
 int main(int argc, char** argv) {
     std::signal(SIGINT, on_sigint);
-    g_color = isatty(STDOUT_FILENO) != 0;
+    sophon::style::set_color(isatty(STDOUT_FILENO) != 0);
     Config cfg = load_config();
     std::string prompt;
     std::string resume;
