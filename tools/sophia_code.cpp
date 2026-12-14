@@ -919,10 +919,10 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (st.log.empty()) {
             // opencode-style welcome: centered wordmark, composer box, footer
             static const char* art[4] = {
-                "▄▄▄▄ ▄▄▄▄ ▄▄▄ █  ▄ ▀ ▄▄▄▄ ▄▄▄▄ ▄▄▄ ▄▄▄▄",
-                " ▀▀▀█ █  █ █  █ █▀▀█ █ █▀▀█ █    █  █ █▀▀█",
-                " ▀▀▀▀ ▀▀▀▀ ▀▀▀ ▀  ▀ ▀  ▀ ▀▀▀▀ ▀▀▀  ▀▀▀  ▀▀▀",
-                "           ▀",
+                "▄▄▄▄▄▄▄▄▄▄▄▄█  ▄▀▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄",
+                "▀▀▀██  ██  ██▀▀███▀▀██    █  ██  ██▀▀█",
+                "▀▀▀▀▀▀▀▀█▀▀▀  ▀▀▀  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+                "        ▀",
             };
             int lw = 0;
             for (int i = 0; i < 4; ++i) lw = std::max(lw, (int)cells(art[i], std::strlen(art[i])));
