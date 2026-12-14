@@ -934,7 +934,7 @@ int run(const Config& cfg, const std::string& resume_path) {
             const int innerw = have ? (int)cells(st.input, st.input.size())
                                 : (int)cells(ph, ph.size());
             o += "\033[" + std::to_string(ctop) + ";1H" + std::string(cl, ' ') + C::panel +
-                 C::red + "▌" + C::reset + C::panel + " " +
+                 C::red + "┃" + C::reset + C::panel + " " +
                  (have ? (std::string(C::text) + st.input) : (std::string(C::dim) + ph)) +
                  std::string((size_t)(cw - 2 - innerw > 0 ? cw - 2 - innerw : 0), ' ') + C::reset;
             o += "\033[" + std::to_string(ctop + 1) + ";1H" + std::string(cl + 2, ' ') +
@@ -942,6 +942,9 @@ int run(const Config& cfg, const std::string& resume_path) {
                  C::reset + std::string(C::text) +
                  (st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)") +
                  C::reset;
+            // rail terminus + fade row into the background (opencode-style)
+            o += "\033[" + std::to_string(ctop + 2) + ";1H" + std::string(cl, ' ') + C::red + "╹" +
+                 std::string(C::dim) + std::string((size_t)(cw - 1 > 0 ? cw - 1 : 0), '▀') + C::reset;
             const std::string left = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
             const std::string right = "shift+tab agents   ctrl+p commands";
             o += "\033[" + std::to_string(H) + ";1H" + left;
