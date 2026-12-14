@@ -868,8 +868,8 @@ void on_winch(int) { g_winch.store(true); }
 // it); rows 1-3 = bodies. Words are joined by a single 1-column gap.
 // Shadow markers: '_' = shadowed space, '^' = block-over-shadow (recessed).
 static const char* k_logo_left[4] = {
-    "               █",
-    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█ ▀  ▀▀▄",
+    "               █    ▀",
+    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█ █  ▀▀▄",
     "▀▀▀▄ █__█ █__█ █  █ █ █^^█",
     "▀▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ▀ ▀▀▀▀",
 };
