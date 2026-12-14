@@ -116,7 +116,7 @@ PREFILL_CHUNK="${PREFILL_CHUNK:-}"
 # under concurrent load (single-stream tok/s unaffected).
 MAX_QUEUE="${MAX_QUEUE:-}"
 
-HOST="${HOST:-127.0.0.1}"
+HOST="${HOST:-127.0.0.1}"   # bind address for both serve and harness mode
 PORT="${PORT:-8003}"
 MODEL_ID="${MODEL_ID:-qwen4-dflash}"
 
@@ -167,7 +167,7 @@ if [ ! -f "$MODEL" ]; then
     if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
   done
   [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no seppia_harness binary" >&2; exit 1; }
-  exec "$HB" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}" --port "${PORT:-8003}"
+  exec "$HB" --host "$HOST" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}" --port "${PORT:-8003}"
 fi
 if [ ! -f "$(dirname "$MODEL")/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" ]; then
   echo "run.sh: ERROR: shard 2 (PLE table) must sit next to shard 1 in $(dirname "$MODEL")" >&2
