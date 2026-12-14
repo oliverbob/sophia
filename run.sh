@@ -216,6 +216,28 @@ if [ -n "$EXTRA_ARGS" ]; then
   ARGS+=("${EXTRA[@]}")
 fi
 
+# Binary resolution: local build first (dev machines), then an installed or
+# fetched release. A fresh box with no toolchain still ends up runnable:
+# install.sh pulls the prebuilt fatbin into ~/.local/bin.
+SEPPIA_BIN="./build/sm89/seppia"
+if [ ! -x "$SEPPIA_BIN" ]; then
+  if command -v seppia >/dev/null 2>&1; then
+    SEPPIA_BIN="$(command -v seppia)"
+  elif [ -x "$HOME/.local/bin/seppia" ]; then
+    SEPPIA_BIN="$HOME/.local/bin/seppia"
+  elif [ -x "./install.sh" ]; then
+    echo "[run] no seppia binary found — fetching prebuilt release via ./install.sh ..."
+    ./install.sh || {
+      echo "run.sh: ERROR: install.sh failed; build from source (cmake --preset sm89 && cmake --build --preset sm89 -j)" >&2
+      exit 1
+    }
+    SEPPIA_BIN="$HOME/.local/bin/seppia"
+  else
+    echo "run.sh: ERROR: no seppia binary; run ./install.sh or build from source" >&2
+    exit 1
+  fi
+fi
+
 echo "[run] seppia: ctx=$CTX  drafter=$DRAFTER  kv=$KV_QUANT  kv_host=$KV_HOST_BUDGET  kv_disk=$KV_DISK  pin_limit=${SEPPIA_HOST_PIN_LIMIT_MB}MiB  port=$PORT  id=$MODEL_ID"
 [ -n "$AGENT_WS" ] && echo "[run] agent: workspace=$AGENT_WS  bash=$AGENT_BASH  max_turns=${AGENT_MAX_TURNS:-32}"
-exec ./build/sm89/seppia "${ARGS[@]}"
+exec "$SEPPIA_BIN" "${ARGS[@]}"
