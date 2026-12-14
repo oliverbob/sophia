@@ -1680,7 +1680,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
     const v = $('models-provider').value;
     if (v === 'ollama') $('models-base').value = 'http://127.0.0.1:11434/v1';
     else if (v === 'ollama-host') $('models-base').value = 'http://10.88.0.1:11434/v1';
-    else if (v === 'sophia') $('models-base').value = 'http://10.88.0.78:8003/v1';
+    else if (v === 'sophia') {
+      $('models-base').value = '';
+      $('models-list').innerHTML = '';
+      $('models-status').textContent = 'enter the Sophia server URL, then Fetch';
+    }
     else if (v.startsWith('saved:')) {
       const p = providersCache.find((x) => 'saved:' + x.name === v);
       if (p) { $('models-base').value = p.base || ''; $('models-key').value = p.key || ''; }
