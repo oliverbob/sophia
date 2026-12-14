@@ -9,7 +9,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <array>
 #include <csignal>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -672,35 +674,48 @@ constexpr const char* orange = "\033[38;2;214;140;84m";
 constexpr const char* green = "\033[38;2;142;190;122m";
 constexpr const char* blue = "\033[38;2;122;160;220m";
 constexpr const char* panel = "\033[48;2;36;28;23m";
+constexpr const char* pix_light = "\033[38;2;208;208;204m";
+constexpr const char* pix_dark = "\033[38;2;104;106;102m";
 constexpr const char* reset = "\033[0m";
 }  // namespace C
 
-// per-letter 5-row block glyphs, uniform 6-wide columns: s o p h i a
-constexpr const char* k_glyph[6][5] = {
-    {"█████ ", "█     ", "█████ ", "    █ ", "█████ "},  // s
-    {"█████ ", "█   █ ", "█   █ ", "█   █ ", "█████ "},  // o
-    {"█████ ", "█   █ ", "█████ ", "█     ", "█     "},  // p
-    {"█   █ ", "█   █ ", "█████ ", "█   █ ", "█   █ "},  // h
-    {"  █   ", "      ", "  █   ", "  █   ", "  █   "},  // i
-    {"█████ ", "█   █ ", "█████ ", "█   █ ", "█   █ "},  // a
-};
-std::string logo_row(int r) {
-    std::string s;
-    for (const auto& g : k_glyph) s += g[r];
-    return s;
+// pixel-matrix font (5x5, +descender row) for the opencode-style dithered logo
+const std::array<std::string, 6>& pix_glyph(char c) {
+    static const std::map<char, std::array<std::string, 6>> m = {
+        {'s', {".####", "#....", ".###.", "....#", "####.", "     "}},
+        {'o', {".###.", "#...#", "#...#", "#...#", ".###.", "     "}},
+        {'p', {"####.", "#...#", "####.", "#....", "#....", "#...."}},
+        {'h', {"#...#", "#...#", "####.", "#...#", "#...#", "     "}},
+        {'i', {"..#..", ".....", "..#..", "..#..", "..#..", "     "}},
+        {'a', {".###.", "....#", ".####", "#...#", ".####", "     "}},
+        {'c', {".###.", "#....", "#....", "#....", ".###.", "     "}},
+        {'d', {"....#", ".####", "#...#", "#...#", ".####", "     "}},
+        {'e', {".###.", "#...#", "####.", "#....", ".###.", "     "}},
+    };
+    static const std::array<std::string, 6> blank = {"     ", "     ", "     ", "     ", "     ", "     "};
+    const auto it = m.find(c);
+    return it == m.end() ? blank : it->second;
 }
-// horizontal gradient (warm ember -> cool steel) across a string
-std::string grad(const std::string& s, int x0, int total) {
+
+std::vector<std::string> pixel_rows(const std::string& word) {
+    std::vector<std::string> rows(6, "");
+    for (std::size_t i = 0; i < word.size(); ++i) {
+        const auto& g = pix_glyph(word[i]);
+        for (int r = 0; r < 6; ++r) rows[r] += g[r] + (i + 1 < word.size() ? " " : "");
+    }
+    return rows;
+}
+
+// checkerboard two-tone so pixels read like the opencode dither
+std::string dither_row(const std::string& row, int r) {
     std::string out;
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        const double t = total > 1 ? (double)(x0 + (int)i) / (double)(total - 1) : 0.0;
-        const int r = (int)(232 + t * (120 - 232));
-        const int g = (int)(92 + t * (160 - 92));
-        const int b = (int)(56 + t * (224 - 56));
-        char buf[32];
-        snprintf(buf, sizeof(buf), "\033[38;2;%d;%d;bm", r, g, b);
-        out += buf;
-        out += s[i];
+    for (std::size_t x = 0; x < row.size(); ++x) {
+        if (row[x] != ' ') {
+            out += ((x + (std::size_t)r) % 2) ? C::pix_dark : C::pix_light;
+            out += "█";
+        } else {
+            out += ' ';
+        }
     }
     out += C::reset;
     return out;
@@ -955,12 +970,13 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const size_t li = start + (size_t)i;
                 if (li < lines.size()) o += lines[li];
                 else if (st.log.empty()) {
-                    const int lstart = 2 + (body_h - 6) / 2;
-                    if (r >= lstart && r < lstart + 5) {
-                        const std::string lr = logo_row(r - lstart);
-                        const int pad = (W - (int)lr.size()) / 2;
-                        o += std::string(pad > 0 ? pad : 0, ' ') + grad(lr, pad, W);
-                    } else if (r == lstart + 5) {
+                    static const std::vector<std::string> pix = pixel_rows("sophiacode");
+                    const int lstart = 2 + (body_h - 7) / 2;
+                    if (r >= lstart && r < lstart + 6) {
+                        const std::string plain = pix[r - lstart];
+                        const int pad = (W - (int)plain.size()) / 2;
+                        o += std::string(pad > 0 ? pad : 0, ' ') + dither_row(plain, r - lstart);
+                    } else if (r == lstart + 6) {
                         const std::string tag = "terminal agent for the seppia engine";
                         const int pad = (W - (int)tag.size()) / 2;
                         o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::dim) + tag + C::reset;
