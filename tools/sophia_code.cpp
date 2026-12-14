@@ -927,13 +927,9 @@ int run(const Config& cfg, const std::string& resume_path) {
             for (int i = 0; i < 3; ++i) lw = std::max(lw, (int)cells(art[i], std::strlen(art[i])));
             for (int i = 0; i < 3; ++i) {
                 const int pad = (W - lw) / 2;
-                const std::string a(art[i]);
-                std::string ln;
-                for (std::size_t p = 0; p < a.size(); p += 6)
-                    ln += (p / 6 < 3 ? std::string(C::dim) : std::string(C::pix_light)) +
-                          a.substr(p, 6) + C::reset;
                 o += "\033[" + std::to_string((H - 5) / 3 + i) + ";1H" +
-                     std::string(pad > 0 ? (size_t)pad : 0, ' ') + ln;
+                     std::string(pad > 0 ? (size_t)pad : 0, ' ') +
+                     std::string(C::pix_light) + art[i] + C::reset;
             }
             const int cw = std::min(W - 8, 72);
             const int cl = (W - cw) / 2;
