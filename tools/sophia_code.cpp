@@ -135,6 +135,41 @@ void request_ai_title(const Config& cfg, std::string first_msg, uint64_t epoch) 
     });
 }
 
+// Voice input (STT): the composer's mic toggle records to a temp WAV; a worker
+// transcribes it with whisper on the CPU (the GPU is normally held by the server,
+// so CUDA would OOM). The transcript is published under g_mic_mtx for the main
+// loop to insert at the caret.
+std::mutex g_mic_mtx;
+std::string g_mic_result;
+bool g_mic_ready = false;  // guarded by g_mic_mtx
+
+// Transcribe `wav` with the whisper CLI; returns the transcript, or "" on failure.
+// SOPHIA_WHISPER overrides the binary; SOPHIA_WHISPER_MODEL the model (default base).
+std::string whisper_transcribe(const std::string& wav) {
+    const char* bin_env = std::getenv("SOPHIA_WHISPER");
+    const char* model_env = std::getenv("SOPHIA_WHISPER_MODEL");
+    const std::string bin = (bin_env && *bin_env) ? bin_env : "whisper";
+    const std::string model = (model_env && *model_env) ? model_env : "base";
+    const std::string cmd = bin + " '" + wav + "' --model " + model +
+                            " --device cpu --fp16 False --output_format txt >/dev/null 2>&1";
+    if (std::system(cmd.c_str()) != 0) return {};
+    std::string txt = wav;
+    const auto dot = txt.rfind('.');
+    if (dot != std::string::npos) txt = txt.substr(0, dot);
+    txt += ".txt";
+    std::string result;
+    if (FILE* f = std::fopen(txt.c_str(), "rb")) {
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) result.append(buf, n);
+        std::fclose(f);
+    }
+    unlink(txt.c_str());
+    const auto b = result.find_first_not_of(" \t\r\n");
+    const auto e = result.find_last_not_of(" \t\r\n");
+    return (b == std::string::npos) ? std::string() : result.substr(b, e - b + 1);
+}
+
 void print_banner(const Config& cfg) {
     printf("sophia code (sophiacode) — %s\n", cfg.url.c_str());
     printf("type /help for commands, /exit to quit\n\n");
@@ -1553,6 +1588,65 @@ int run(const Config& cfg, const std::string& resume_path) {
         cundo.clear();
         credoo.clear();
     };
+    // --- voice input (STT): mic toggle records, whisper transcribes, result lands at the caret ---
+    enum class MicMode { Idle, Recording, Transcribing };
+    MicMode mic_mode = MicMode::Idle;
+    long mic_pid = 0;
+    std::string mic_wav;
+    std::chrono::steady_clock::time_point mic_start;
+    int mic_hit_row = -1, mic_col0 = -1, mic_hit_col1 = -1;  // clickable region (set by draw)
+
+    auto mic_stop_capture = [&]() {
+        if (mic_pid <= 0) return;
+        kill((pid_t)mic_pid, SIGINT);  // arecord finalizes the WAV on SIGINT
+        int status = 0;
+        for (int i = 0; i < 40; i++) {
+            if (waitpid((pid_t)mic_pid, &status, WNOHANG) == mic_pid) break;
+            usleep(25000);
+        }
+        kill((pid_t)mic_pid, SIGKILL);
+        waitpid((pid_t)mic_pid, &status, WNOHANG);
+        mic_pid = 0;
+    };
+    auto mic_toggle = [&]() {
+        if (mic_mode == MicMode::Idle) {
+            char tpl[] = "/tmp/sophia-mic-XXXXXX";
+            const int fd = mkstemp(tpl);
+            if (fd < 0) return;
+            close(fd);
+            mic_wav = std::string(tpl) + ".wav";
+            std::rename(tpl, mic_wav.c_str());
+            const pid_t pid = fork();
+            if (pid == 0) {
+                std::freopen("/dev/null", "w", stdout);
+                std::freopen("/dev/null", "w", stderr);
+                execlp("arecord", "arecord", "-q", "-f", "cd", "-t", "wav", mic_wav.c_str(),
+                        (char*)nullptr);
+                _exit(127);
+            }
+            if (pid < 0) {
+                unlink(mic_wav.c_str());
+                mic_wav.clear();
+                return;
+            }
+            mic_pid = pid;
+            mic_start = std::chrono::steady_clock::now();
+            mic_mode = MicMode::Recording;
+        } else if (mic_mode == MicMode::Recording) {
+            mic_stop_capture();
+            mic_mode = MicMode::Transcribing;
+            const std::string wav = mic_wav;
+            mic_wav.clear();
+            std::thread([wav]() {
+                const std::string text = whisper_transcribe(wav);
+                unlink(wav.c_str());
+                std::lock_guard<std::mutex> lk(g_mic_mtx);
+                g_mic_result = text;
+                g_mic_ready = true;
+            }).detach();
+        }
+        // Transcribing: ignore further clicks until the result lands
+    };
     {
         const Tab& t = tabs[active_tab];
         title = t.title;
@@ -1981,6 +2075,23 @@ int run(const Config& cfg, const std::string& resume_path) {
         const long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
                                 .count();
+        // Mic toggle glyph (recomputed each frame for the recording timer).
+        std::string mic_str;
+        int mic_w = 0;
+        if (mic_mode == MicMode::Recording) {
+            const long secs = (long)std::chrono::duration_cast<std::chrono::seconds>(
+                                  std::chrono::steady_clock::now() - mic_start).count();
+            char timer[16];
+            std::snprintf(timer, sizeof timer, "%ld:%02ld", secs / 60, secs % 60);
+            mic_str = std::string("\033[1;38;2;224;108;117m") + "\u25CF " + timer + "\033[0m";
+            mic_w = 2 + (int)std::strlen(timer);  // "● " + timer
+        } else if (mic_mode == MicMode::Transcribing) {
+            mic_str = std::string(C::muted) + "\u2026" + C::reset;
+            mic_w = 1;
+        } else {
+            mic_str = std::string(C::dim) + "\xF0\x9F\x8E\xA4" + C::reset;
+            mic_w = 2;  // emoji occupies two columns
+        }
         // Busy indicator: a row of 12 squares with a bright head sweeping back
         // and forth and a fading green trail behind it (opencode's "knight rider"
         // motion). The head ping-pongs across the row; cells just behind it fade
@@ -2181,11 +2292,19 @@ int run(const Config& cfg, const std::string& resume_path) {
             }
             o += "\033[" + std::to_string(ctop + w_vis +1) + ";1H" + std::string(cl, ' ') + C::blue + "┃" +
                  C::reset + C::panel + std::string((size_t)(cw - 1 > 0 ? cw - 1 : 0), ' ') + C::reset;
-            o += "\033[" + std::to_string(ctop + w_vis +2) + ";1H" + std::string(cl, ' ') + C::blue + "┃" +
-                 C::reset + C::panel + "  " + std::string(C::red) + mode +
-                 std::string(C::dim) + " · " + std::string(C::text) + model +
-                 std::string((size_t)(cw - 1 - meta_vis > 0 ? cw - 1 - meta_vis : 0), ' ') +
-                 C::reset;
+            {
+                const std::string meta = std::string(C::red) + mode + std::string(C::dim) + " · " +
+                                         std::string(C::text) + model;
+                const int meta_w = (int)disp_width(meta);
+                int gap = cw - 3 - meta_w - mic_w;
+                if (gap < 1) gap = 1;
+                o += "\033[" + std::to_string(ctop + w_vis + 2) + ";1H" + std::string(cl, ' ') +
+                     C::blue + "┃" + C::reset + C::panel + "  " + meta +
+                     std::string((size_t)gap, ' ') + mic_str + "  " + C::reset;
+                mic_hit_row = ctop + w_vis + 2;
+                mic_col0 = cl + 3 + meta_w + gap;
+                mic_hit_col1 = mic_col0 + mic_w + 2;
+            }
             o += "\033[" + std::to_string(ctop + w_vis +3) + ";1H" + std::string(cl, ' ') + C::blue + "┃" +
                  C::reset + C::panel + std::string((size_t)(cw - 1 > 0 ? cw - 1 : 0), ' ') + C::reset;
             // prompt footer under the box
@@ -2574,14 +2693,19 @@ int run(const Config& cfg, const std::string& resume_path) {
                 o += std::string(C::blue) + "┃" + C::reset + C::panel +
                      std::string((size_t)(main_w - 1), ' ') + C::reset;
             } else if (r == composer_top + vis + 2) {
-                // meta row inside the composer panel: mode · model
+                // meta row: mode · model on the left, mic toggle on the right
                 const std::string model =
                     st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)";
                 const std::string meta = std::string(C::primary) + (st.plan_mode ? "Plan" : "Build") +
                                          std::string(C::dim) + " · " + std::string(C::muted) + model;
-                const int mpad = main_w - 3 - (int)disp_width(meta);
+                const int meta_w = (int)disp_width(meta);
+                int gap = main_w - 5 - meta_w - mic_w;  // spaces between meta and mic
+                if (gap < 1) gap = 1;
                 o += std::string(C::blue) + "┃" + C::reset + C::panel + "  " + meta +
-                     (mpad > 0 ? std::string((size_t)mpad, ' ') : std::string()) + C::reset;
+                     std::string((size_t)gap, ' ') + mic_str + "  " + C::reset;
+                mic_hit_row = r;
+                mic_col0 = 3 + meta_w + gap;        // 1-based, one column of left padding
+                mic_hit_col1 = mic_col0 + mic_w + 2;  // one column of right padding (exclusive)
             } else if (r == composer_top + vis + 3) {
                 // composer panel: bottom padding row
                 o += std::string(C::blue) + "┃" + C::reset + C::panel +
@@ -3434,6 +3558,26 @@ int run(const Config& cfg, const std::string& resume_path) {
                     title = g_title_result;
             }
         }
+        bool mic_done = false;
+        std::string mic_text;
+        {
+            std::lock_guard<std::mutex> lk(g_mic_mtx);
+            if (g_mic_ready) {
+                g_mic_ready = false;
+                mic_done = true;
+                mic_text = std::move(g_mic_result);
+                g_mic_result.clear();
+            }
+        }
+        if (mic_done) {
+            mic_mode = MicMode::Idle;
+            if (!mic_text.empty()) {
+                composer_push_undo();
+                if (st.caret > st.input.size()) st.caret = st.input.size();
+                st.input.insert(st.caret, mic_text);
+                st.caret += mic_text.size();
+            }
+        }
         sync_slash();    // refresh the '/' menu from the current composer contents
         sync_mention();  // refresh the '@' file picker from the current composer contents
         drain_stream();  // apply queued stream events; finalize when the worker is done
@@ -3750,6 +3894,12 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (k.code == Key::WheelUp) { scroll = std::min(scroll + 3, 1000); continue; }
         if (k.code == Key::WheelDown) { scroll = std::max(scroll - 3, 0); continue; }
         if (k.code == Key::MouseDown) {
+            // mic toggle (composer meta row, right side)
+            if (mic_hit_row >= 0 && k.my == mic_hit_row && k.mx >= mic_col0 && k.mx < mic_hit_col1) {
+                mic_toggle();
+                redraw();
+                continue;
+            }
             if (msg_menu_open) {
                 // a click inside the menu picks an action; anywhere else closes it
                 if (k.mx >= msg_menu_x && k.mx < msg_menu_x + 38 && k.my >= msg_menu_y &&
@@ -3994,6 +4144,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     else if (keep_active < 0) keep_active = (int)keep.size() - 1;  // active was empty → last kept
     save_tabs_json(keep, keep_active, session_seq);
     persist_session();
+    mic_stop_capture();  // halt any in-flight recording before teardown
     if (g_title_thread.joinable()) g_title_thread.join();  // reap title worker (dtor would terminate)
     write(STDOUT_FILENO, "\033[2J\033[H", 7);
     return 0;
