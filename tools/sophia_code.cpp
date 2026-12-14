@@ -867,8 +867,8 @@ void on_winch(int) { g_winch.store(true); }
 // Row 0 = ascender row (only the 'd' in "code" is marked); rows 1-3 = bodies.
 // Shadow markers: '_' = shadowed space, '^' = block-over-shadow (recessed).
 static const char* k_logo_left[4] = {
-    "               █",
-    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█ ▀  ▀▀▄",
+    "               █    █",
+    "█▀▀▀ █▀▀█ █▀▀█ █▀▀█    ▀▀▄",
     "▀▀▀▄ █__█ █__█ █  █ █ █^^█",
     "▀▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ▀ █,,█",
 };
