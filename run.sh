@@ -162,11 +162,11 @@ fi
 [ -f "$MODEL" ] || MODEL="./Qwen4-35B-A3B/UD-IQ4_XS/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 if [ ! -f "$MODEL" ]; then
   echo "[run] no local weights found — starting harness mode (OpenAI-compatible proxy)"
-  HB="./build/sm89/seppia_harness"
-  for cand in "$(command -v seppia_harness 2>/dev/null)" "$HOME/.local/bin/seppia_harness" "$HB"; do
+  HB="./build/sm89/sophia_harness"
+  for cand in "$(command -v sophia_harness 2>/dev/null)" "$HOME/.local/bin/sophia_harness" "$HB"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then HB="$cand"; break; fi
   done
-  [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no seppia_harness binary" >&2; exit 1; }
+  [ -x "$HB" ] || { echo "run.sh: ERROR: no weights and no sophia_harness binary" >&2; exit 1; }
   exec "$HB" --host "$HOST" --upstream "${HARNESS_UPSTREAM:-http://127.0.0.1:11434/v1}" --port "${PORT:-8003}"
 fi
 if [ ! -f "$(dirname "$MODEL")/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" ]; then

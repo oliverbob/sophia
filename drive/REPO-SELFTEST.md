@@ -76,7 +76,7 @@
 - **Weights in box**: bind-mounted at `/opt/models` (DFlash2 + UD-IQ4_XS), no re-download.
 - **Clone in box**: `/root/sophia` via anonymous https (repo is publicly clonable).
 - **Install in box**: `install.sh` ran; `sophia` symlink → `/root/.local/bin/seppia`.
-- **Harness**: `tools/harness.cpp` → cmake target `seppia_harness`. Verified end-to-end
+- **Harness**: `tools/harness.cpp` → cmake target `sophia_harness`. Verified end-to-end
   against a stub OpenAI-compatible upstream: SSE passthrough, per-line streaming,
   `first_byte_ms` / `total_ms`, upstream `usage` capture, final `harness` event.
   `run.sh` now falls back to harness mode when weights are missing
@@ -84,7 +84,7 @@
 - **Blocked**: real-model streaming via ollama — the host's own seppia server (PID 6351,
   22.7 GiB VRAM) owns the 4090, leaving ~900 MiB free; ollama OOMs on every model.
   Needs the host seppia paused, a smaller model, or a second GPU.
-- **Open**: in-box build of `seppia_harness` (box lacks cmake/g++; install
+- **Open**: in-box build of `sophia_harness` (box lacks cmake/g++; install
   build-essential+cmake in the box, or ship a compatible prebuilt binary).
 - **Real-model streaming: VERIFIED** (2026-12-14). Harness proxied a CPU-only ollama
   (`CUDA_VISIBLE_DEVICES=` + `VK_DRIVER_FILES=/nonexistent-icd`, port 11435, model
@@ -99,7 +99,7 @@
   install path (nvidia-smi absent → cu128 default, doctor ok). Box 1 exercises the GPU path.
 - **Harness mode verified on both:** streaming `POST /v1/chat/completions` passes upstream SSE
   verbatim and appends the tail event `{"harness": {first_byte_ms, total_ms, usage}}`.
-- **Fixed + pushed:** `652dc5d` (CMake now installs `seppia_harness` into the release tarball;
+- **Fixed + pushed:** `652dc5d` (CMake now installs `sophia_harness` into the release tarball;
   `run.sh` locates it on PATH, `~/.local/bin`, or the build dir), `26acf5c` + ps1 parity commit
   (`install.sh`/`install.ps1` parse the `CUDA UMD Version:` header driver 620+ prints; before
   this, box 1 silently got cu128 on a 13.5 driver). Box 1 now installs cu134: doctor reports
@@ -109,14 +109,14 @@
   `git clone` fails with "Could not resolve host". Box 2 was fixed by replacing it with a real
   file (`nameserver 10.88.0.1`, `nameserver 1.1.1.1`). Provisioning must do this for every box.
 - **Deviation — harness binary for released tarballs:** v0.6.4 predates the harness, so boxes
-  get `seppia_harness` by copying the host-built binary until the next release tag cuts
+  get `sophia_harness` by copying the host-built binary until the next release tag cuts
   (CMake install rule guarantees inclusion afterwards).
 - **Deviation — harness mode is API-only:** routes are `/`, `/v1/models`,
   `/v1/chat/completions`; no web UI and no Anthropic `/v1/messages` in harness mode.
 - **Still blocked (unchanged):** with-model row in-box — the host's own seppia server holds
   ~23 GiB of the 4090; needs the host server paused, a smaller model, or a second GPU.
 - Box 2 kept running at 10.88.0.123 for inspection; delete with `incus delete sophia-test2`.
-- **Web UI in harness mode (2026-12-14):** `seppia_harness` now serves the built-in chat UI at
+- **Web UI in harness mode (2026-12-14):** `sophia_harness` now serves the built-in chat UI at
   `/` (looks for `web/index.html` under cwd, `SEPPIA_WEB_DIR`, or `index.html`; falls back to
   the JSON status line when absent), plus `/health` and a minimal `/v1/stats` so the UI's pollers
   stay quiet. Verified on `ubuntu-base` from the host: `http://10.88.0.78:8003/` renders the UI,

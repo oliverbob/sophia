@@ -1,4 +1,4 @@
-// seppia_harness — OpenAI-compatible harness proxy.
+// sophia_harness — OpenAI-compatible harness proxy.
 //
 // Serves /v1/chat/completions and /v1/models by forwarding to an upstream
 // OpenAI-compatible API (e.g. ollama) over plain HTTP, streaming the SSE back
@@ -129,7 +129,7 @@ void handle_chat(const httplib::Request& req, httplib::Response& res, const std:
         return;
     }
 
-    char tpl[] = "/tmp/seppia-harness-XXXXXX";
+    char tpl[] = "/tmp/sophia-harness-XXXXXX";
     int tfd = mkstemp(tpl);
     if (tfd < 0) {
         res.status = 500;
@@ -196,7 +196,7 @@ int main(int argc, char** argv) {
         std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "seppia_harness: %s needs a value\n", what);
+                std::fprintf(stderr, "sophia_harness: %s needs a value\n", what);
                 std::exit(2);
             }
             return argv[++i];
@@ -206,7 +206,7 @@ int main(int argc, char** argv) {
         else if (a == "--host") host = next("--host");
         else if (a == "--port") port = std::atoi(next("--port").c_str());
         else if (a == "-h" || a == "--help") {
-            std::printf("usage: seppia_harness [--upstream URL] [--model NAME] [--host H] [--port N]\n");
+            std::printf("usage: sophia_harness [--upstream URL] [--model NAME] [--host H] [--port N]\n");
             return 0;
         }
     }
