@@ -846,6 +846,7 @@ int main(int argc, char** argv) {
         res.set_content_provider(
             "text/event-stream",
             [messages, max_turns, ws](std::size_t, httplib::DataSink& sink) -> bool {
+              try {
                 auto emit = [&sink](const char* event, const json& data) {
                     std::string line =
                         std::string("event: ") + event + "\ndata: " + data.dump() + "\n\n";
@@ -906,7 +907,9 @@ int main(int argc, char** argv) {
                         return finish("error", turn - 1);
                     }
                     const json msg = choices[0].value("message", json::object());
-                    const std::string content = msg.value("content", std::string());
+                    std::string content;
+                    if (msg.contains("content") && msg["content"].is_string())
+                        content = msg["content"].get<std::string>();
                     if (!content.empty()) {
                         bytes += content.size();
                         emit("delta", {{"content", content}});
@@ -923,8 +926,11 @@ int main(int argc, char** argv) {
                     for (const json& call : calls) {
                         const std::string id = call.value("id", std::string());
                         const json fn = call.value("function", json::object());
-                        const std::string name = fn.value("name", std::string());
-                        const std::string arg_str = fn.value("arguments", std::string("{}"));
+                        std::string name;
+                        if (fn.contains("name") && fn["name"].is_string()) name = fn["name"].get<std::string>();
+                        std::string arg_str = "{}";
+                        if (fn.contains("arguments") && fn["arguments"].is_string())
+                            arg_str = fn["arguments"].get<std::string>();
                         json args = json::parse(arg_str, nullptr, false);
                         if (args.is_discarded()) args = json::object();
                         emit("tool_call", {{"name", name}, {"arguments", arg_str}});
@@ -946,6 +952,13 @@ int main(int argc, char** argv) {
                     }
                 }
                 return finish("max_turns", max_turns);
+              } catch (const std::exception& e) {
+                std::fprintf(stderr, "[harness] agent provider exception: %s\n", e.what());
+                std::string line = "event: error\ndata: {\"message\":\"internal agent error\"}\n\n"
+                                   "event: done\ndata: {\"status\":\"error\"}\n\n";
+                sink.write(line.data(), line.size());
+                return false;
+              }
             });
     });
 
