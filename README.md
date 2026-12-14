@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/seppia-banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/seppia-banner-light.png">
-    <img alt="sfumato seppia: bare-metal C++20 and CUDA LLM inference engine" src="docs/assets/seppia-banner-dark.png" width="100%">
-  </picture>
+  <img alt="sophia: bare-metal C++20 and CUDA LLM inference engine" src="docs/assets/sophia.png" width="100%">
 </p>
 
 <h3 align="center">
@@ -19,13 +15,13 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > [!WARNING]
 > **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
 
-<p align="center">
-  <b>Anthropic has banned us for developing this, so we are now using Gemini Neon.</b>
-</p>
+## Latest changes
 
-<p align="center">
-  <img alt="Anthropic account ban email" src="docs/assets/anthropic-ban.jpeg" width="320">
-</p>
+- **Harness mode (no weights required):** `./run.sh` without local GGUF weights starts `sophia_harness` — an OpenAI-compatible proxy plus the built-in chat UI. The agent loop (`/v1/agent`) runs tools locally with the configured upstream model as the brain.
+- **Models picker:** the top bar carries a **Models** button (before Connect). Pick a provider — Ollama (local), any OpenAI-compatible endpoint, or a saved custom provider — fetch its model list and apply; the selection persists in the harness config and survives restarts.
+- **Renamed to sophia:** installs expose and invoke the engine as `sophia`; UI, harness binary, and branding follow. The core engine target remains `seppia` for compatibility.
+- **Agent context hygiene:** stale tool results collapse to one-line stubs once history grows (last four stay verbatim), so long agent runs stay cheap.
+- **Install robustness:** `install.sh` / `install.ps1` parse the `CUDA UMD Version` header printed by NVIDIA driver 620+ (previously silently fell back to cu128); release tarballs now ship `sophia_harness`.
 
 ## About
 
