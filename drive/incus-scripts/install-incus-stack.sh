@@ -2,7 +2,7 @@
 set -eu
 export DEBIAN_FRONTEND=noninteractive
 export PATH=/usr/sbin:/usr/local/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
-getent hosts archive.ubuntu.com >/dev/null 2>&1 || printf "nameserver 1.1.1.1\nnameserver 10.88.0.1\n" > /etc/resolv.conf
+getent hosts archive.ubuntu.com >/dev/null 2>&1 || { rm -f /etc/resolv.conf; printf "nameserver 1.1.1.1\nnameserver 10.88.0.1\n" > /etc/resolv.conf; }
 mkdir -p /etc/apt/keyrings
 apt-get update -qq
 apt-get install -y -qq git curl gnupg ca-certificates

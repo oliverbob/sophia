@@ -46,6 +46,11 @@ nameserver 10.88.0.1
 nameserver 1.1.1.1
 ```
 
+The rootfs ships `/etc/resolv.conf` as a symlink to a nonexistent stub file, so redirecting
+into it fails silently with ENOENT. Every provisioning step therefore `rm -f`s the symlink
+before writing the static file (`finish-chain*.sh`, `install-incus-stack.sh`); an instance
+launched from an image baked before this fix needs the same two commands by hand.
+
 ## Related docs
 
 - `UFW-EGRESS.md` — why container egress was blackholed and the firewall fix
