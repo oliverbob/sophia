@@ -1687,14 +1687,14 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   }
   async function fetchModelsUI(quiet, preselect) {
     const base = $('models-base').value.trim();
+    const sel = $('models-list');
+    const cur = sel.value || preselect || '';
+    sel.innerHTML = '';
     if (!quiet) $('models-status').textContent = 'fetching…';
     try {
       const res = await apiFetch('/v1/upstream/models?base=' + encodeURIComponent(base), { cache: 'no-store' });
       const body = res.ok ? await res.json() : null;
       const list = Array.isArray(body?.data) ? body.data : [];
-      const sel = $('models-list');
-      const cur = sel.value || preselect || '';
-      sel.innerHTML = '';
       for (const m of list) sel.add(new Option(m.id || m.name, m.id));
       if (cur && list.some((m) => m.id === cur)) sel.value = cur;
       $('models-status').textContent = quiet ? '' : list.length + ' models';
@@ -1717,6 +1717,7 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
         : (cur.upstream.includes(':11434') ? 'ollama' : 'custom');
       await fetchModelsUI(true, cur.model);
     } else {
+      $('models-base').value = 'http://127.0.0.1:11434/v1';
       await fetchModelsUI(true);
     }
   }
@@ -1796,6 +1797,11 @@ input[type=range].sf-range::-moz-range-thumb{width:13px;height:13px;border-radiu
   on('connect-modal', 'click', (e) => { if (e.target === $('connect-modal')) setConnect(false); });
   on('models-modal', 'click', (e) => { if (e.target === $('models-modal')) setModels(false); });
   on('models-provider', 'change', onProviderChange);
+  on('models-base', 'input', () => {
+    $('models-list').innerHTML = '';
+    $('models-status').textContent = 'base changed — fetch models for it';
+  });
+  on('models-base', 'change', () => fetchModelsUI(false));
   on('logs-btn', 'click', (e) => { e.stopPropagation(); setLogs($('logs-drawer').classList.contains('hidden')); });
   on('params-btn', 'click', (e) => { e.stopPropagation(); setLogs(false); setParams($('params-drawer').classList.contains('hidden')); });
   on('param-temp', 'input', () => { cfg.temperature = Number($('param-temp').value); saveCfg(); });
