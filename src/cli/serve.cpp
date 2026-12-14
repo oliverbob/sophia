@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
+#include "seppia/skills.h"
 #include "image/image.h"
 #include "seppia/engine.h"
 #include "serve/http.h"
@@ -201,17 +202,13 @@ int serve(int argc, char** argv) {
                 }
             }
             if (roots.empty()) roots.push_back(std::filesystem::current_path());
-            std::vector<std::filesystem::path> skill_dirs;
+            std::vector<std::filesystem::path> skill_dirs =
+                skills::default_dirs(roots.front());
 #ifdef _WIN32
             if (const std::string appdata = env::str("APPDATA"); !appdata.empty()) {
                 skill_dirs.push_back(std::filesystem::path(appdata) / "seppia" / "skills");
             }
-#else
-            if (const std::string home = env::str("HOME"); !home.empty()) {
-                skill_dirs.push_back(std::filesystem::path(home) / ".config" / "seppia" / "skills");
-            }
 #endif
-            skill_dirs.push_back(roots.front() / ".seppia" / "skills");
             srv_opts.agent.enabled = true;
             srv_opts.agent.workspace = roots.front();
             srv_opts.agent.extra_roots.assign(roots.begin() + 1, roots.end());

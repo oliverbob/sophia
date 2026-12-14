@@ -10,6 +10,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "seppia/skills.h"
+
 #include <atomic>
 #include <atomic>
 #include <atomic>
@@ -48,6 +50,7 @@ std::mutex g_cfg_mtx;
 UpstreamConfig g_cfg;
 int g_port = 0;
 std::vector<std::string> g_own_ips{"127.0.0.1", "0.0.0.0", "localhost"};
+std::vector<std::filesystem::path> g_skill_roots;
 
 void collect_own_ips() {
     ifaddrs* ifa = nullptr;
@@ -388,7 +391,13 @@ ToolResult agent_run_tool(const std::string& name, const json& args, const std::
     if (name != "bash") {
         if (!joined.empty() && joined[0] != '/') joined = ws + "/" + joined;
         target = agent_canon(agent_expand(joined));
-        if (target.empty() || !(target == ws || target.rfind(ws + "/", 0) == 0))
+        const bool in_ws = !target.empty() && (target == ws || target.rfind(ws + "/", 0) == 0);
+        bool in_skill = false;
+        for (const auto& root : g_skill_roots) {
+            if (!target.empty() && target.rfind(root.string() + "/", 0) == 0) in_skill = true;
+        }
+        const bool read_only_tool = (name == "read_file" || name == "list_dir");
+        if (target.empty() || !(in_ws || (in_skill && read_only_tool)))
             return {false, "outside workspace: " + args.value("path", std::string("."))};
     }
     if (name == "list_dir") {
@@ -842,12 +851,20 @@ int main(int argc, char** argv) {
         int max_turns = body.value("max_turns", k_agent_max_turns_default);
         if (max_turns < 1) max_turns = 1;
         if (max_turns > 64) max_turns = 64;
+        const auto skills = seppia::skills::load_skills(seppia::skills::default_dirs(ws));
+        g_skill_roots.clear();
+        std::string sys = std::string("You are a local coding agent. Tools run on the machine "
+                                      "hosting you; the workspace is ") +
+                          ws + ". Prefer tools over guessing; answer concisely.";
+        if (!skills.empty()) {
+            sys += "\n\nSkills — read the listed file before applying the skill:";
+            for (const auto& s : skills) {
+                g_skill_roots.push_back(s.file.parent_path());
+                sys += "\n- " + s.name + ": " + s.description + " (" + s.file.string() + ")";
+            }
+        }
         auto messages = std::make_shared<json>(json::array());
-        messages->push_back(
-            {{"role", "system"},
-             {"content", std::string("You are a local coding agent. Tools run on the machine "
-                                     "hosting you; the workspace is ") +
-                             ws + ". Prefer tools over guessing; answer concisely."}});
+        messages->push_back({{"role", "system"}, {"content", sys}});
         messages->push_back({{"role", "user"}, {"content", task}});
         res.set_header("Cache-Control", "no-cache");
         res.set_content_provider(

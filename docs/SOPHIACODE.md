@@ -86,10 +86,28 @@ abstraction) is the path to bigger consumer rigs later. First supported GPU: **4
 - **Phase 1 (done):** REPL, headless `-p`, agent mode, slash commands, sessions save.
 - **Phase 2 (done):** `@file` mentions (files inline, dirs list), `/add <path>` persistent
   context (recursive, capped), `--resume [FILE]` (latest session when FILE omitted).
-- **Phase 3:** skills — `SKILL.md` loaded from `~/.config/sophia-code/skills` and
-  `.sophia/skills`, shared with the web UI.
+- **Phase 3 (done):** skills — `SKILL.md` loading server-side and in the harness agent;
+  `/skills` lists them in the client.
 - **Phase 4:** `/compact` hooked to server compaction, markdown rendering, shell
   completions, man page.
+
+## Skills
+
+A skill is a directory containing `SKILL.md`:
+
+```md
+---
+name: demo-skill
+description: one line the agent sees in its prompt
+---
+Free-form instructions the agent reads on demand.
+```
+
+Search order (all are scanned, first name wins): `~/.config/sophia-code/skills`,
+`~/.config/seppia/skills`, `<workspace>/.sophia/skills`, `<workspace>/.seppia/skills`.
+The name + description are listed in the agent's system prompt; the agent reads the
+`SKILL.md` body itself when the task calls for it (skill roots are readable by the
+file tools even outside the workspace). `sophia /skills` lists what is loaded.
 
 ## Naming
 

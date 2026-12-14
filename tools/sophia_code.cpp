@@ -5,6 +5,8 @@
 // via /v1/agent when /agent on is set.
 #include <nlohmann/json.hpp>
 
+#include "seppia/skills.h"
+
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -313,6 +315,7 @@ void print_help() {
     puts("/models            list models from the server");
     puts("/status            server stats (model, ctx, queue)");
     puts("/agent [on|off]    tool-using agent mode (server-side loop)");
+    puts("/skills            list skills loaded from skill dirs");
     puts("/save [path]       write session JSON (default: sessions dir)");
 }
 
@@ -387,6 +390,15 @@ int repl(const Config& cfg, const std::string& resume_path) {
                     printf("added context from %s (%zu bytes)\n", arg.c_str(), total);
                 } else {
                     printf("nothing added for %s\n", arg.c_str());
+                }
+            } else if (name == "skills") {
+                const auto found = seppia::skills::load_skills(
+                    seppia::skills::default_dirs(std::filesystem::current_path()));
+                if (found.empty()) {
+                    puts("no skills found");
+                } else {
+                    for (const auto& s : found)
+                        printf("  %-28s %s\n", s.name.c_str(), s.description.c_str());
                 }
             } else {
                 printf("unknown command: /%s (try /help)\n", name.c_str());
