@@ -1055,15 +1055,15 @@ struct Tty {
         ok = (tcsetattr(STDIN_FILENO, TCSANOW, &t) == 0);
         if (ok) {
             // alt screen + mouse + kitty keyboard protocol (so Shift+Enter is
-            // distinguishable from Enter; decoded in read_key)
-            const char on[] = "\033[?1049h\033[?1000h\033[?1006h\033[>4u";
+            // distinguishable from Enter; decoded in read_key) + bracketed paste
+            const char on[] = "\033[?1049h\033[?1000h\033[?1006h\033[?2004h\033[>4u";
             if (write(STDOUT_FILENO, on, sizeof(on) - 1) < 0) {
             }
         }
     }
     ~Tty() {
         if (ok) {
-            const char off[] = "\033[?1000l\033[?1006l\033[?1049l\033[<u";
+            const char off[] = "\033[?2004l\033[?1000l\033[?1006l\033[?1049l\033[<u";
             if (write(STDOUT_FILENO, off, sizeof(off) - 1) < 0) {
             }
             tcsetattr(STDIN_FILENO, TCSANOW, &old);
@@ -1146,6 +1146,7 @@ struct State {
     std::vector<std::string> contexts;
     std::string input;
     std::size_t caret = 0;
+    std::vector<std::string> pastes;  // paste chips: input holds one marker byte per chip
     int scroll = 0;
     bool plan_mode = false;  // Shift+Tab: Build (tools via /v1/agent) <-> Plan (plain chat)
     bool streaming = false;
@@ -1166,8 +1167,15 @@ inline std::string gen_id() {
     return s;
 }
 
-// Copy text to the system clipboard via OSC 52 (terminal-native, no external tools).
+// Copy text to the system clipboard. Prefer wl-copy (Wayland-native; works in
+// foot and other terminals that don't accept OSC 52), falling back to OSC 52.
 inline void copy_to_clipboard(const std::string& text) {
+    if (FILE* p = popen("wl-copy", "w")) {
+        if (!text.empty()) fwrite(text.data(), 1, text.size(), p);
+        fflush(p);
+        if (pclose(p) == 0) return;  // wl-copy handled it; else fall through to OSC 52
+    }
+    // OSC 52 fallback (terminal-native, no external tools)
     static const char* b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string enc;
     for (std::size_t i = 0; i < text.size(); i += 3) {
@@ -1183,6 +1191,23 @@ inline void copy_to_clipboard(const std::string& text) {
     write(STDOUT_FILENO, seq.data(), seq.size());
 }
 
+// Paste from the system clipboard: Wayland first, then X11/other fallbacks.
+// Returns the first tool that exits 0; empty string when nothing is available.
+inline std::string clipboard_paste() {
+    for (const char* tool : {"wl-paste", "xclip -selection clipboard -o",
+                             "xsel --clipboard --output", "pbpaste"}) {
+        FILE* p = popen(tool, "r");
+        if (!p) continue;
+        std::string out;
+        char buf[4096];
+        std::size_t n = 0;
+        while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
+        const int rc = pclose(p);
+        if (rc == 0) return out;
+    }
+    return std::string();
+}
+
 // One tab = one independent conversation. Tabs are switched from the tab bar and
 // persisted to tabs.json so they survive restarts.
 struct Tab {
@@ -1193,6 +1218,7 @@ struct Tab {
     std::vector<std::string> contexts;
     std::string input;
     std::size_t caret = 0;
+    std::vector<std::string> pastes;  // payload of each paste chip marker in `input`
     int scroll = 0;
     bool plan_mode = false;
     long ctx_tokens = 0;
@@ -1230,6 +1256,7 @@ inline json tab_to_json(const Tab& t) {
     for (const auto& m : t.log) log.push_back(msg_to_json(m));
     return json{{"id", t.id}, {"title", t.title}, {"history", t.history}, {"log", log},
                 {"contexts", t.contexts}, {"input", t.input}, {"caret", t.caret},
+                {"pastes", t.pastes},
                 {"scroll", t.scroll}, {"plan_mode", t.plan_mode}, {"ctx_tokens", t.ctx_tokens}};
 }
 inline Tab tab_from_json(const json& j) {
@@ -1245,6 +1272,8 @@ inline Tab tab_from_json(const json& j) {
         t.contexts = j["contexts"].get<std::vector<std::string>>();
     t.input = j.value("input", std::string());
     t.caret = j.value("caret", (std::size_t)0);
+    if (j.contains("pastes") && j["pastes"].is_array())
+        t.pastes = j["pastes"].get<std::vector<std::string>>();
     t.scroll = j.value("scroll", 0);
     t.plan_mode = j.value("plan_mode", false);
     t.ctx_tokens = j.value("ctx_tokens", (long)0);
@@ -1334,16 +1363,71 @@ std::size_t disp_width(const std::string& s) {
     return n;
 }
 
-// truncate plain text to w display columns (1 col per UTF-8 lead byte, matching disp_width)
+// truncate plain text to w display columns (1 col per UTF-8 lead byte, matching disp_width);
+// ANSI escape sequences are copied through at zero column cost
 std::string clip_cols(const std::string& s, std::size_t w) {
     std::string out;
     std::size_t cols = 0;
     for (std::size_t i = 0; i < s.size();) {
+        if (s[i] == '\033' && i + 1 < s.size() && s[i + 1] == '[') {
+            std::size_t j = i + 2;
+            while (j < s.size() && !(s[j] >= 0x40 && s[j] <= 0x7E)) ++j;
+            if (j < s.size()) ++j;
+            out.append(s, i, j - i);
+            i = j;
+            continue;
+        }
         const bool lead = ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80);
         if (lead && cols >= w) break;
         out += s[i];
         if (lead) ++cols;
         ++i;
+    }
+    return out;
+}
+
+// Composer paste chips: a pasted payload never lands in the input as raw text.
+// Instead one control byte (1..31, skipping '\n'/'\r' — bytes the composer can
+// never receive from the keyboard or a UTF-8 string) indexes the tab's paste
+// store. The chip renders as a reverse-video label ([Text] / [~Pasted N lines])
+// and expands to the full payload when the prompt is submitted.
+inline bool is_paste_marker(unsigned char u) { return u >= 1 && u <= 31 && u != 10 && u != 13; }
+inline int paste_slot(unsigned char u) { return (int)u - (u > 9 ? 2 : 1); }
+inline unsigned char paste_marker(int slot) { return (unsigned char)(slot < 9 ? slot + 1 : slot + 2); }
+
+inline std::string paste_label(const std::string& text) {
+    std::size_t lines = 1;
+    for (char c : text) if (c == '\n') ++lines;
+    if (lines <= 1) return "[Text]";
+    return "[~Pasted " + std::to_string(lines) + " lines]";
+}
+
+inline std::string paste_chip(int slot, const std::vector<std::string>& pastes) {
+    const std::string label =
+        slot >= 0 && slot < (int)pastes.size() ? paste_label(pastes[slot]) : std::string("[Text]");
+    return "\033[7m" + label + "\033[0m";
+}
+
+inline std::string chips_display(const std::string& s, const std::vector<std::string>& pastes) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        const unsigned char u = (unsigned char)c;
+        if (is_paste_marker(u)) out += paste_chip(paste_slot(u), pastes);
+        else out += c;
+    }
+    return out;
+}
+
+inline std::string expand_pastes(const std::string& s, const std::vector<std::string>& pastes) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        const unsigned char u = (unsigned char)c;
+        if (is_paste_marker(u)) {
+            const int slot = paste_slot(u);
+            if (slot >= 0 && slot < (int)pastes.size()) out += pastes[slot];
+        } else out += c;
     }
     return out;
 }
@@ -1762,10 +1846,11 @@ std::vector<std::string> wrap(const std::string& s, int width) {
 struct Key {
     enum Code { None, Up, Down, Left, Right, Home, End, PageUp, PageDown, ShiftTab,
                 Enter, NewLine, Backspace, Delete, Esc, Char, WheelUp, WheelDown, MouseDown,
-                MouseRightDown } code = None;
+                MouseRightDown, Paste } code = None;
     char ch = 0;
     int mx = 0;
     int my = 0;
+    std::string paste;  // bracketed-paste payload; empty for keyboard-initiated paste
 };
 
 bool read_key(Key& k) {
@@ -1857,7 +1942,13 @@ bool read_key(Key& k) {
                 if (ctrl && code >= 'a' && code <= 'z') {
                     const int ctl = code - 96;
                     if (ctl == 10) k.code = Key::NewLine;  // Ctrl+J
+                    else if (ctl == 22) k.code = Key::Paste;  // Ctrl+V
                     else { k.code = Key::Char; k.ch = (char)ctl; }
+                    return true;
+                }
+                // Shift+V pastes (kitty-protocol terminals report CSI 118;2u / 86;2u)
+                if (shift && !ctrl && !alt && (code == 'v' || code == 'V')) {
+                    k.code = Key::Paste;
                     return true;
                 }
                 if (!ctrl && !alt) {
@@ -1876,6 +1967,27 @@ bool read_key(Key& k) {
                 int code = 0;
                 for (int i = 0; i < pn && params[i] != ';'; ++i)
                     if (params[i] >= '0' && params[i] <= '9') code = code * 10 + (params[i] - '0');
+                if (code == 200) {  // bracketed paste: consume until ESC [ 201 ~
+                    static const char k_term[] = "\033[201~";
+                    constexpr std::size_t k_term_len = sizeof(k_term) - 1;
+                    std::string payload;
+                    std::size_t matched = 0;
+                    unsigned char b = 0;
+                    while (read(STDIN_FILENO, &b, 1) == 1) {
+                        if (b == (unsigned char)k_term[matched]) {
+                            // full match: terminator consumed, nothing to append
+                            if (++matched == k_term_len) { matched = 0; break; }
+                        } else {
+                            if (matched) { payload.append(k_term, matched); matched = 0; }
+                            if (b == (unsigned char)k_term[0]) matched = 1;  // restart match
+                            else payload.push_back((char)b);
+                        }
+                    }
+                    if (matched) payload.append(k_term, matched);  // partial match at EOF only
+                    k.code = Key::Paste;
+                    k.paste = std::move(payload);
+                    return true;
+                }
                 switch (code) {
                     case 1: case 7: k.code = Key::Home; break;
                     case 3: k.code = Key::Delete; break;
@@ -1913,6 +2025,7 @@ bool read_key(Key& k) {
     if (c == '\r') { k.code = Key::Enter; return true; }
     if (c == '\n') { k.code = Key::NewLine; return true; }  // Ctrl+J
     if (c == 127 || c == 8) { k.code = Key::Backspace; return true; }
+    if (c == 22) { k.code = Key::Paste; return true; }  // Ctrl+V (legacy byte form)
     k.code = Key::Char;
     k.ch = (char)c;
     return true;
@@ -2020,6 +2133,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         st.contexts = t.contexts;
         st.input = t.input;
         st.caret = t.caret;
+        st.pastes = t.pastes;
         scroll = t.scroll;
         st.plan_mode = t.plan_mode;
         st.ctx_tokens = t.ctx_tokens;
@@ -2032,6 +2146,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         t.contexts = st.contexts;
         t.input = st.input;
         t.caret = st.caret;
+        t.pastes = st.pastes;
         t.scroll = scroll;
         t.plan_mode = st.plan_mode;
         t.ctx_tokens = st.ctx_tokens;
@@ -2044,6 +2159,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         st.contexts = t.contexts;
         st.input = t.input;
         st.caret = t.caret;
+        st.pastes = t.pastes;
         scroll = t.scroll;
         st.plan_mode = t.plan_mode;
         st.ctx_tokens = t.ctx_tokens;
@@ -2105,6 +2221,8 @@ int run(const Config& cfg, const std::string& resume_path) {
     };
     std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
     std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
+    // copy-button hit regions: {screen row, col start, col end, msg idx} of the "[ copy ]" pill
+    std::vector<std::array<int, 4>> copy_rows;
     int jump_row = -1;                             // row of the "Jump to latest" button (-1 = hidden)
     bool palette = false;
     int pal_sel = 0;
@@ -2257,16 +2375,22 @@ int run(const Config& cfg, const std::string& resume_path) {
             {
                 std::string cur;
                 for (char ch : st.input) {
-                    if (ch == '\n') { ilines.push_back(cur); cur.clear(); }
+                    if (ch == '\n') { ilines.push_back(chips_display(cur, st.pastes)); cur.clear(); }
                     else cur += ch;
                 }
-                ilines.push_back(cur);
+                ilines.push_back(chips_display(cur, st.pastes));
             }
             const int nl = (int)ilines.size();
             // opencode caps the composer at max(6, height/3) rows; scroll past that
-            int w_caret_line = 0, w_caret_col = 0;
-            for (int i = 0; i < (int)st.caret && i < (int)st.input.size(); ++i)
-                if (st.input[i] == '\n') { ++w_caret_line; w_caret_col = i + 1; }
+            int w_caret_line = 0, w_caret_col = 0;  // display col within the caret's line
+            {
+                for (std::size_t i = 0; i < st.caret && i < st.input.size(); ++i) {
+                    if (st.input[i] == '\n') { ++w_caret_line; w_caret_col = 0; continue; }
+                    const unsigned char u = (unsigned char)st.input[i];
+                    if (is_paste_marker(u)) w_caret_col += (int)disp_width(paste_chip(paste_slot(u), st.pastes));
+                    else if ((u & 0xC0) != 0x80) ++w_caret_col;
+                }
+            }
             const int w_max = std::max(6, H / 3);
             const int w_vis = nl < w_max ? nl : w_max;
             int w_first = 0;
@@ -2282,13 +2406,13 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const std::string& raw = phl ? ph : ilines[w_first + li];
                 const int avail = cw - 3 > 0 ? cw - 3 : 0;
                 std::string content;
-                const int raw_w = (int)cells(raw, raw.size());
+                const int raw_w = (int)disp_width(raw);
                 if (raw_w <= avail) {
                     content = raw;
                 } else if (avail >= 1) {
                     content = clip_cols(raw, (std::size_t)(avail - 1)) + "…";
                 }
-                const int lw = (int)cells(content, content.size());
+                const int lw = (int)disp_width(content);
                 const int pad = avail - lw > 0 ? avail - lw : 0;
                 o += "\033[" + std::to_string(ctop + 1 + li) + ";1H" + std::string(cl, ' ') + C::blue + "┃" +
                      C::reset + C::panel + "  " +
@@ -2324,7 +2448,7 @@ int run(const Config& cfg, const std::string& resume_path) {
             if (wcl < 0) wcl = 0;
             if (wcl >= w_vis) wcl = w_vis - 1;
             o += "\033[" + std::to_string(ctop + 1 + wcl) + ";" +
-                 std::to_string(cl + 4 + ((int)st.caret - w_caret_col)) + "H";
+                 std::to_string(cl + 4 + w_caret_col) + "H";
             write(STDOUT_FILENO, o.data(), o.size());
             return;
         }
@@ -2332,16 +2456,21 @@ int run(const Config& cfg, const std::string& resume_path) {
         {
             std::string cur;
             for (char ch : st.input) {
-                if (ch == '\n') { ilines.push_back(cur); cur.clear(); }
+                if (ch == '\n') { ilines.push_back(chips_display(cur, st.pastes)); cur.clear(); }
                 else cur += ch;
             }
-            ilines.push_back(cur);
+            ilines.push_back(chips_display(cur, st.pastes));
         }
         const int nl = (int)ilines.size();
         // caret line/col within the input (computed once; reused for scroll window + cursor)
-        int caret_line = 0, caret_col_start = 0;
-        for (int i = 0; i < (int)st.caret && i < (int)st.input.size(); ++i) {
-            if (st.input[i] == '\n') { ++caret_line; caret_col_start = i + 1; }
+        int caret_line = 0, caret_col = 0;  // caret_col = display col within the caret's line
+        {
+            for (std::size_t i = 0; i < st.caret && i < st.input.size(); ++i) {
+                if (st.input[i] == '\n') { ++caret_line; caret_col = 0; continue; }
+                const unsigned char u = (unsigned char)st.input[i];
+                if (is_paste_marker(u)) caret_col += (int)disp_width(paste_chip(paste_slot(u), st.pastes));
+                else if ((u & 0xC0) != 0x80) ++caret_col;
+            }
         }
         // opencode caps the composer at max(6, height/3) rows; scroll past that, caret stays visible
         const int max_lines = std::max(6, H / 3);
@@ -2365,6 +2494,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         std::vector<std::string> lines;
         std::vector<std::pair<int, int>> thought_hdrs;   // (line index, msg index) of "Thought" headers
         std::vector<std::pair<int, int>> activity_hdrs;  // (line index, msg idx) of activity summaries
+        std::vector<std::pair<int, int>> copy_hdrs;     // (line index, msg idx) of "[ copy ]" pills
         for (size_t mi = 0; mi < st.log.size(); ++mi) {
             const Msg& m = st.log[mi];
             if (m.role == "user") {
@@ -2434,6 +2564,13 @@ int run(const Config& cfg, const std::string& resume_path) {
                     lines.push_back("");  // keep the meta block clear of the response
                 for (auto& l : render_md(m.text, main_w - 2))
                     lines.push_back(l);
+                if (!m.text.empty()) {
+                    lines.push_back("");  // breathe between the response and its actions
+                    // per-response action row: "[ copy ]" pill; click to copy the response
+                    copy_hdrs.push_back({(int)lines.size(), (int)mi});
+                    lines.push_back(std::string(C::panel) + std::string(C::secondary) + " copy " +
+                                    C::reset);
+                }
                 if (!m.meta.empty()) {
                     lines.push_back("");  // gap between the response and the inference details
                     lines.push_back(m.meta);
@@ -2460,6 +2597,12 @@ int run(const Config& cfg, const std::string& resume_path) {
         for (const auto& ah : activity_hdrs) {
             const int sr = ah.first - (int)start + 3;
             if (sr >= 3 && sr <= 2 + body_h) activity_rows.push_back({sr, ah.second});
+        }
+        // map "[ copy ]" pills to screen rows + column span so a click copies that response
+        copy_rows.clear();
+        for (const auto& ch : copy_hdrs) {
+            const int sr = ch.first - (int)start + 3;
+            if (sr >= 3 && sr <= 2 + body_h) copy_rows.push_back({sr, 1, 7, ch.second});
         }
         std::vector<std::string> side;
         if (side_w > 0) {
@@ -2595,7 +2738,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (cl < 0) cl = 0;
         if (cl >= vis) cl = vis - 1;
         o += "\033[" + std::to_string(composer_top + 1 + cl) + ";" +
-             std::to_string(4 + ((int)st.caret - caret_col_start)) + "H";
+             std::to_string(4 + caret_col) + "H";
         write(STDOUT_FILENO, o.data(), o.size());
     };
 
@@ -2819,8 +2962,9 @@ int run(const Config& cfg, const std::string& resume_path) {
 
     auto submit = [&]() {
         if (g_stream_running.load()) return;  // one stream at a time; Esc/Ctrl-C cancels it
-        std::string raw = st.input;
+        std::string raw = expand_pastes(st.input, st.pastes);  // chips → full payload
         st.input.clear();
+        st.pastes.clear();
         st.caret = 0;
         scroll = 0;
         if (raw.empty()) return;
@@ -3035,6 +3179,14 @@ int run(const Config& cfg, const std::string& resume_path) {
                     break;
                 }
             }
+            // click the "[ copy ]" pill to copy that response to the clipboard
+            for (const auto& row : copy_rows) {
+                if (row[0] == k.my && k.mx >= row[1] && k.mx < row[2] &&
+                    row[3] >= 0 && row[3] < (int)st.log.size()) {
+                    copy_to_clipboard(st.log[(size_t)row[3]].text);
+                    break;
+                }
+            }
             // click the "Jump to latest" row to scroll to the newest message
             if (jump_row >= 0 && k.my == jump_row) scroll = 0;
             // tab bar (row 1): × closes, label switches, "+" opens a new session
@@ -3075,6 +3227,25 @@ int run(const Config& cfg, const std::string& resume_path) {
         }
         if (k.code == Key::PageUp) { scroll = std::min(scroll + 20, 1000); continue; }
         if (k.code == Key::PageDown) { scroll = std::max(scroll - 20, 0); continue; }
+        if (k.code == Key::Paste) {
+            // Bracketed paste carries the payload; Ctrl+V / Shift+V fetch the clipboard.
+            // The payload becomes a composer chip ([Text] / [~Pasted N lines]) and
+            // expands to the full text only when the prompt is submitted.
+            std::string text = k.paste.empty() ? clipboard_paste() : k.paste;
+            for (char& chr : text) if (chr == '\r') chr = '\n';
+            if (!text.empty() && text.back() == '\n') text.pop_back();
+            if (!text.empty()) {
+                if (st.pastes.size() < 30) {
+                    st.pastes.push_back(text);
+                    st.input.insert(st.caret, 1, (char)paste_marker((int)st.pastes.size() - 1));
+                    ++st.caret;
+                } else {  // chip store full: fall back to inline text
+                    st.input.insert(st.caret, text);
+                    st.caret += text.size();
+                }
+            }
+            continue;
+        }
         if (k.code == Key::NewLine) {
             st.input.insert(st.caret, 1, '\n');
             ++st.caret;
