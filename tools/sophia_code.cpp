@@ -666,16 +666,19 @@ Size term_size() {
     return {80, 24};
 }
 
+// opencode brand palette (sst/opencode internal/tui/theme/opencode.go, dark mode)
 namespace C {
-constexpr const char* text = "\033[38;2;214;222;208m";
-constexpr const char* dim = "\033[38;2;124;114;104m";
-constexpr const char* red = "\033[38;2;226;88;64m";
-constexpr const char* orange = "\033[38;2;214;140;84m";
-constexpr const char* green = "\033[38;2;142;190;122m";
-constexpr const char* blue = "\033[38;2;122;160;220m";
-constexpr const char* panel = "\033[48;2;36;28;23m";
-constexpr const char* pix_light = "\033[38;2;208;208;204m";
-constexpr const char* pix_dark = "\033[38;2;104;106;102m";
+constexpr const char* text = "\033[38;2;224;224;224m";    // #e0e0e0 foreground
+constexpr const char* dim = "\033[38;2;106;106;106m";     // #6a6a6a comment/muted
+constexpr const char* primary = "\033[38;2;250;178;131m"; // #fab283 primary orange
+constexpr const char* secondary = "\033[38;2;92;156;245m"; // #5c9cf5 secondary blue
+constexpr const char* accent = "\033[38;2;157;124;216m";  // #9d7cd8 accent purple
+constexpr const char* red = "\033[38;2;224;108;117m";     // #e06c75 error red
+constexpr const char* orange = "\033[38;2;250;178;131m";  // meta = primary
+constexpr const char* green = "\033[38;2;127;216;143m";   // #7fd88f success
+constexpr const char* blue = "\033[38;2;92;156;245m";     // link/info
+constexpr const char* panel = "\033[48;2;37;37;37m";      // #252525 secondary bg
+constexpr const char* darker = "\033[48;2;18;18;18m";     // #121212 darker bg
 constexpr const char* reset = "\033[0m";
 }  // namespace C
 
@@ -939,8 +942,9 @@ int run(const Config& cfg, const std::string& resume_path) {
         std::vector<std::string> lines;
         for (const Msg& m : st.log) {
             if (m.role == "user") {
-                for (auto& l : wrap(strip_md(m.text), main_w - 2))
-                    lines.push_back(std::string(C::text) + l + C::reset);
+                for (auto& l : wrap(strip_md(m.text), main_w - 3))
+                    lines.push_back(std::string(C::secondary) + "▎ " + C::reset +
+                                    std::string(C::text) + l + C::reset);
                 lines.push_back("");
             } else {
                 for (auto& l : wrap(strip_md(m.text), main_w - 2))
@@ -989,13 +993,13 @@ int run(const Config& cfg, const std::string& resume_path) {
                          side[i] + std::string((size_t)pad, ' ') + C::reset;
                 }
             } else if (r == H - 2) {
-                o += std::string(C::panel) + C::red + "▌" + C::reset + C::panel + " ";
+                o += std::string(C::panel) + C::primary + "▌" + C::reset + C::panel + " ";
                 if (st.input.empty())
                     o += std::string(C::dim) + "Ask anything…  \"Fix a TODO in the codebase\"" + C::reset;
                 else
                     o += st.input;
             } else if (r == H - 1) {
-                o += " " + std::string(C::red) + (st.agent_mode ? "Agent" : "Build") + C::reset +
+                o += " " + std::string(C::primary) + (st.agent_mode ? "Agent" : "Build") + C::reset +
                      std::string(C::dim) + "  ·  " + C::reset +
                      (st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)");
             } else if (r == H) {
