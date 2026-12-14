@@ -930,10 +930,13 @@ int run(const Config& cfg, const std::string& resume_path) {
             const int cl = (W - cw) / 2;
             const int ctop = (H - 5) / 3 + 8;
             const std::string ph = "Ask anything…  \"What is the tech stack of this project?\"";
-            const int phw = (int)cells(ph, ph.size());
+            const bool have = !st.input.empty();
+            const int innerw = have ? (int)cells(st.input, st.input.size())
+                                : (int)cells(ph, ph.size());
             o += "\033[" + std::to_string(ctop) + ";1H" + std::string(cl, ' ') + C::panel +
-                 C::red + "▌" + C::reset + C::panel + " " + std::string(C::dim) + ph +
-                 std::string(cw - 2 - phw > 0 ? cw - 2 - phw : 0, ' ') + C::reset;
+                 C::red + "▌" + C::reset + C::panel + " " +
+                 (have ? (std::string(C::text) + st.input) : (std::string(C::dim) + ph)) +
+                 std::string((size_t)(cw - 2 - innerw > 0 ? cw - 2 - innerw : 0), ' ') + C::reset;
             o += "\033[" + std::to_string(ctop + 1) + ";1H" + std::string(cl + 2, ' ') +
                  std::string(C::red) + "Build" + C::reset + std::string(C::dim) + "  ·  " +
                  C::reset + std::string(C::text) +
@@ -945,6 +948,9 @@ int run(const Config& cfg, const std::string& resume_path) {
             const int mid = (W - (int)left.size() - (int)right.size()) / 2;
             if (mid > 0) o += std::string((size_t)mid, ' ');
             o += right;
+            // place the cursor in the composer so it's a real place to type
+            o += "\033[" + std::to_string(ctop) + ";" +
+                 std::to_string(cl + 2 + (have ? (int)cells(st.input, st.input.size()) : 0)) + "H";
             write(STDOUT_FILENO, o.data(), o.size());
             return;
         }
