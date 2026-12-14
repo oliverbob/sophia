@@ -920,8 +920,8 @@ int run(const Config& cfg, const std::string& resume_path) {
             // opencode-style welcome: centered wordmark, composer box, footer
             static const char* art[3] = {
                 "█▀▀▀ █▀▀█ █▀▀█ █  █ ▀ █▀▀█ █▀▀ █▀▀█ █▀▄ █▀▀ ",
-                " ▀▀▀█ █  █ █  █ █▀▀█ █ █▄▄█ █   █  █ █  █ █▀▀ ",
-                " ▀▀▀ ▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ▀ ▀  ▀ ▀▀▀  ▀▀▀  ▀▀▀  ▀▀▀ ",
+                "▀▀▀█ █  █ █  █ █▀▀█ █ █▄▄█ █   █  █ █  █ █▀▀",
+                "▀▀▀ ▀▀▀ ▀▀▀▀ █▀▀▀ ▀  ▀ ▀ ▀  ▀ ▀▀▀  ▀▀▀  ▀▀▀  ▀▀▀ ",
             };
             int lwidth = 0;
             for (int i = 0; i < 3; ++i)
