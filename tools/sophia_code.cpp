@@ -915,6 +915,39 @@ int run(const Config& cfg, const std::string& resume_path) {
         const int W = sz.w, H = sz.h;
         std::string o;
         o += "\033[2J\033[H";
+        if (st.log.empty()) {
+            // opencode-style welcome: centered wordmark, composer box, footer
+            const std::string l0 = logo_row(0);
+            const int lwidth = (int)cells(l0, l0.size());
+            const int ltop = (H - 5) / 3;
+            for (int i = 0; i < 5; ++i) {
+                const int pad = (W - lwidth) / 2;
+                o += "\033[" + std::to_string((H - 5) / 3 + i) + ";1H" +
+                     std::string(pad > 0 ? pad : 0, ' ') + std::string(C::pix_light) +
+                     logo_row(i) + C::reset;
+            }
+            const int cw = std::min(W - 8, 72);
+            const int cl = (W - cw) / 2;
+            const int ctop = (H - 5) / 3 + 8;
+            const std::string ph = "Ask anything…  \"What is the tech stack of this project?\"";
+            const int phw = (int)cells(ph, ph.size());
+            o += "\033[" + std::to_string(ctop) + ";1H" + std::string(cl, ' ') + C::panel +
+                 C::red + "▌" + C::reset + C::panel + " " + std::string(C::dim) + ph +
+                 std::string(cw - 2 - phw > 0 ? cw - 2 - phw : 0, ' ') + C::reset;
+            o += "\033[" + std::to_string(ctop + 1) + ";1H" + std::string(cl + 2, ' ') +
+                 std::string(C::red) + "Build" + C::reset + std::string(C::dim) + "  ·  " +
+                 C::reset + std::string(C::text) +
+                 (st.cfg.model.empty() ? "qwen4-dflash (seppia)" : st.cfg.model + " (seppia)") +
+                 C::reset;
+            const std::string left = st.cwd + (st.branch.empty() ? "" : ":" + st.branch);
+            const std::string right = "shift+tab agents   ctrl+p commands";
+            o += "\033[" + std::to_string(H) + ";1H" + left;
+            const int mid = (W - (int)left.size() - (int)right.size()) / 2;
+            if (mid > 0) o += std::string((size_t)mid, ' ');
+            o += right;
+            write(STDOUT_FILENO, o.data(), o.size());
+            return;
+        }
         const int body_h = H - 4;
         const int side_w = st.log.empty() ? 0 : 30;
         const int main_w = W - side_w - 1;
