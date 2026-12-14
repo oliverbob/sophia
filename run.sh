@@ -36,6 +36,7 @@ stop_seppia() {
 CMD="${1:-start}"
 case "$CMD" in
   start)
+    stop_seppia || true  # Ensure clean start even if already running
     ;;
   stop)
     stop_seppia
@@ -269,14 +270,17 @@ if [ -n "$MODEL" ] && [ -f "$MODEL" ]; then
     ARGS+=("${EXTRA[@]}")
   fi
 
-  echo "[run] starting seppia serve (this may take a moment for CUDA init)..."
-  if "$SEPPIA_BIN" "${ARGS[@]}" &>/tmp/seppia_serve.log; then
-    echo "[run] seppia serve started successfully"
+  # seppia draws its load HUD on stdout only when stdout is a TTY, and logs to
+  # stderr (spdlog). Keep stdout on the terminal so the HUD renders, and tee
+  # stderr to a log so the CUDA fallback check below can inspect it. Piping
+  # stdout through tee would hide the HUD (non-TTY stdout disables it).
+  echo "[run] starting seppia serve..."
+  if "$SEPPIA_BIN" "${ARGS[@]}" 2> >(tee /tmp/seppia_serve.log >&2); then
+    echo "[run] seppia serve exited cleanly"
   else
     RC=$?
     echo "[run] seppia serve exited with RC=$RC — checking log"
-    head -20 /tmp/seppia_serve.log
-    if grep -q "cudaErrorDevicesUnavailable" /tmp/seppia_serve.log 2>/dev/null; then
+    if grep -q "cudaError" /tmp/seppia_serve.log 2>/dev/null; then
       echo "[run] CUDA device unavailable — switching to harness mode"
       HB="./build/sm89/sophia_harness"
       for cand in "$(command -v sophia_harness 2>/dev/null)" "$HOME/.local/bin/sophia_harness" "$HOME/.local/bin/seppia_harness" "$HB"; do
@@ -287,9 +291,8 @@ if [ -n "$MODEL" ] && [ -f "$MODEL" ]; then
                --port "${PORT:-8003}")
       [ -n "${HARNESS_MODEL:-}" ] && HB_ARGS+=(--model "$HARNESS_MODEL")
       exec "$HB" "${HB_ARGS[@]}"
-    else
-      echo "[run] seppia serve failed with unknown error (RC=$RC); continuing anyway"
     fi
+    exit "$RC"
   fi
 else
   echo "[run] no model found — starting harness mode (OpenAI-compatible proxy)"
@@ -302,9 +305,4 @@ else
            --port "${PORT:-8003}")
   [ -n "${HARNESS_MODEL:-}" ] && HB_ARGS+=(--model "$HARNESS_MODEL")
   exec "$HB" "${HB_ARGS[@]}"
-fi
-
-if [ ! -f "$(dirname "$MODEL")/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf" ]; then
-  echo "run.sh: ERROR: shard 2 (PLE table) must sit next to shard 1 in $(dirname "$MODEL")" >&2
-  exit 1
 fi
