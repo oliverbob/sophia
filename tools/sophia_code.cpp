@@ -689,6 +689,22 @@ std::string logo_row(int r) {
     for (const auto& g : k_glyph) s += g[r];
     return s;
 }
+// horizontal gradient (warm ember -> cool steel) across a string
+std::string grad(const std::string& s, int x0, int total) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        const double t = total > 1 ? (double)(x0 + (int)i) / (double)(total - 1) : 0.0;
+        const int r = (int)(232 + t * (120 - 232));
+        const int g = (int)(92 + t * (160 - 92));
+        const int b = (int)(56 + t * (224 - 56));
+        char buf[32];
+        snprintf(buf, sizeof(buf), "\033[38;2;%d;%d;bm", r, g, b);
+        out += buf;
+        out += s[i];
+    }
+    out += C::reset;
+    return out;
+}
 
 struct Msg {
     std::string role;  // user | assistant | system | error
@@ -939,11 +955,15 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const size_t li = start + (size_t)i;
                 if (li < lines.size()) o += lines[li];
                 else if (st.log.empty()) {
-                    const int lstart = 2 + (body_h - 5) / 2;
+                    const int lstart = 2 + (body_h - 6) / 2;
                     if (r >= lstart && r < lstart + 5) {
                         const std::string lr = logo_row(r - lstart);
                         const int pad = (W - (int)lr.size()) / 2;
-                        o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::dim) + lr + C::reset;
+                        o += std::string(pad > 0 ? pad : 0, ' ') + grad(lr, pad, W);
+                    } else if (r == lstart + 5) {
+                        const std::string tag = "terminal agent for the seppia engine";
+                        const int pad = (W - (int)tag.size()) / 2;
+                        o += std::string(pad > 0 ? pad : 0, ' ') + std::string(C::dim) + tag + C::reset;
                     }
                 }
                 if (side_w > 0 && i < (int)side.size()) {
