@@ -15,9 +15,16 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 > [!WARNING]
 > **Super early beta.** `seppia` is under active development. Expect rough edges and breaking CLI changes.
 
+## A fork of seppia: 1M tokens, ~1k tok/s, on consumer hardware
+
+This project is a **fork of seppia** with one direction of travel: push a **1,000,000-token context** and **up to ~1,000 tok/s decode** on hardware people actually own, and wrap the engine in **harness + vibe-coding technology** — the `sophia` terminal client (sophia code / sophiacode), the no-weights harness proxy, and the in-server agent loop — so the machine can start working on improving itself. The stated goal is **recursive self-improvement on consumer GPUs**: an agent that codes, runs, measures, and iterates against its own engine and tools, on a single desktop card.
+
+**First supported GPU: NVIDIA RTX 4090 (24 GiB).** Other consumer cards follow as presets land; the 4090 path (SealKV, host-pinned n-gram table, DFlash2/MTP drafting) is what today's numbers are measured on.
+
 ## Latest changes
 
 - **Harness mode (no weights required):** `./run.sh` without local GGUF weights starts `sophia_harness` — an OpenAI-compatible proxy plus the built-in chat UI. The agent loop (`/v1/agent`) runs tools locally with the configured upstream model as the brain.
+- **Sophia code (sophiacode):** the `sophia` terminal client — streaming REPL, headless `-p` mode, server-side agent mode, slash commands. See [docs/SOPHIACODE.md](docs/SOPHIACODE.md).
 - **Models picker:** the top bar carries a **Models** button (before Connect). Pick a provider — Ollama (local), any OpenAI-compatible endpoint, or a saved custom provider — fetch its model list and apply; the selection persists in the harness config and survives restarts.
 - **Renamed to sophia:** installs expose and invoke the engine as `sophia`; UI, harness binary, and branding follow. The core engine target remains `seppia` for compatibility.
 - **Agent context hygiene:** stale tool results collapse to one-line stubs once history grows (last four stay verbatim), so long agent runs stay cheap.
