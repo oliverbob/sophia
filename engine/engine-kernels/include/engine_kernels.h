@@ -31,6 +31,13 @@ void ek_mem_free(unsigned long long p);
  * ek_copy_* move raw bytes across the host/device boundary. */
 int ek_gemv(int type_id, const void *w, const float *x, float *y, int out_dim,
             int in_dim);
+/* Fused-dequant GEMV in the GGUF projection layout: y[o] = sum_i
+ * dequant(W)[i, o] * x[i], W quantized [in_dim, out_dim] row-major (blocks
+ * along the contiguous out dim). type_id is the ggml type (8=Q8_0, 13=Q5_K,
+ * 14=Q6_K). isplit splits the input dim across CTAs (atomic accumulate; zero
+ * y first). Bit-identical to dequant-then-GEMV. */
+int ek_gemv_inout_q(int type_id, const void *w, const float *x, float *y,
+                    int in_dim, int out_dim, int isplit);
 int ek_dequant(int type_id, const void *w, float *out, long long numel);
 int ek_copy_h_to_d(void *dst, const void *h, size_t bytes);
 int ek_copy_d_to_h(void *dst, const void *src, size_t bytes);

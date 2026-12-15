@@ -475,19 +475,10 @@ impl GpuRunner {
         let qk_scale = 1.0 / (k_head_dim as f32).sqrt();
         let p = format!("blk.{idx}.");
 
-        // Projections: raw GGUF layout is [in, out], matching the kernels.
-        let qkv_w = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}attn_qkv_gate.weight"),
-            hidden * (conv_dim + value_dim),
-        )?)?;
-        let ba_w = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}ssm_beta_alpha.weight"),
-            hidden * 2 * num_v_heads,
-        )?)?;
-        let out_w = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}ssm_out.weight"),
-            value_dim * hidden,
-        )?)?;
+        // Projections: native-quantized [in, out], dequantized in-kernel.
+        let qkv_w = self.load_quantized(&format!("{p}attn_qkv_gate.weight"))?;
+        let ba_w = self.load_quantized(&format!("{p}ssm_beta_alpha.weight"))?;
+        let out_w = self.load_quantized(&format!("{p}ssm_out.weight"))?;
 
         // Conv weights: GGUF [kernel, conv_dim] -> [conv_dim, kernel].
         let conv_raw =
@@ -579,8 +570,9 @@ impl GpuRunner {
         // Fused qkv|z projection (input-split: zero y first).
         gpu::memset_f32(&g.qkv_y, (g.conv_dim + g.value_dim) as i64)
             .map_err(GpuError::Cuda)?;
-        gpu::gemv_inout(
-            &g.qkv_w,
+        gpu::gemv_inout_q(
+            g.qkv_w.type_id,
+            &g.qkv_w.buf,
             &g.dev_x,
             &g.qkv_y,
             g.hidden as i32,
@@ -589,8 +581,9 @@ impl GpuRunner {
         )
         .map_err(GpuError::Cuda)?;
         // beta|alpha projection.
-        gpu::gemv_inout(
-            &g.ba_w,
+        gpu::gemv_inout_q(
+            g.ba_w.type_id,
+            &g.ba_w.buf,
             &g.dev_x,
             &g.ba_y,
             g.hidden as i32,
@@ -635,8 +628,9 @@ impl GpuRunner {
         .map_err(GpuError::Cuda)?;
         // Output projection (input-split: zero y first).
         gpu::memset_f32(&g.out_y, g.hidden as i64).map_err(GpuError::Cuda)?;
-        gpu::gemv_inout(
-            &g.out_w,
+        gpu::gemv_inout_q(
+            g.out_w.type_id,
+            &g.out_w.buf,
             &g.core,
             &g.out_y,
             g.value_dim as i32,
@@ -782,22 +776,10 @@ impl GpuRunner {
             .collect();
         let inv_freq = self.upload_f32(&inv_freq)?;
 
-        let wq = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}attn_q.weight"),
-            hidden * q_dim * 2,
-        )?)?;
-        let wk = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}attn_k.weight"),
-            hidden * kv_dim,
-        )?)?;
-        let wv = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}attn_v.weight"),
-            hidden * kv_dim,
-        )?)?;
-        let wo = self.upload_f32(&self.dequant_tensor(
-            &format!("{p}attn_output.weight"),
-            q_dim * hidden,
-        )?)?;
+        let wq = self.load_quantized(&format!("{p}attn_q.weight"))?;
+        let wk = self.load_quantized(&format!("{p}attn_k.weight"))?;
+        let wv = self.load_quantized(&format!("{p}attn_v.weight"))?;
+        let wo = self.load_quantized(&format!("{p}attn_output.weight"))?;
         let wiq = self.upload_f32(&self.dequant_tensor(
             &format!("{p}indexer.q_proj.weight"),
             hidden * idx_q_dim,
@@ -927,18 +909,21 @@ impl GpuRunner {
         }
         gpu::copy_h_to_d(&q.dev_x, &xbytes).map_err(GpuError::Cuda)?;
 
-        // Projections (all [in, out] f32).
+        // Projections: q/k/v/o native-quantized [in, out]; indexer f32.
         gpu::memset_f32(&q.qg, (q.q_dim * 2) as i64).map_err(GpuError::Cuda)?;
-        gpu::gemv_inout(
-            &q.wq, &q.dev_x, &q.qg, q.hidden as i32, (q.q_dim * 2) as i32, 4,
+        gpu::gemv_inout_q(
+            q.wq.type_id, &q.wq.buf, &q.dev_x, &q.qg, q.hidden as i32,
+            (q.q_dim * 2) as i32, 4,
         )
         .map_err(GpuError::Cuda)?;
-        gpu::gemv_inout(
-            &q.wk, &q.dev_x, &q.k_buf, q.hidden as i32, q.kv_dim as i32, 1,
+        gpu::gemv_inout_q(
+            q.wk.type_id, &q.wk.buf, &q.dev_x, &q.k_buf, q.hidden as i32,
+            q.kv_dim as i32, 1,
         )
         .map_err(GpuError::Cuda)?;
-        gpu::gemv_inout(
-            &q.wv, &q.dev_x, &q.v_buf, q.hidden as i32, q.kv_dim as i32, 1,
+        gpu::gemv_inout_q(
+            q.wv.type_id, &q.wv.buf, &q.dev_x, &q.v_buf, q.hidden as i32,
+            q.kv_dim as i32, 1,
         )
         .map_err(GpuError::Cuda)?;
         gpu::gemv_inout(
@@ -995,8 +980,9 @@ impl GpuRunner {
 
         // Output projection.
         gpu::memset_f32(&q.out_y, q.hidden as i64).map_err(GpuError::Cuda)?;
-        gpu::gemv_inout(
-            &q.wo, &q.gated, &q.out_y, q.q_dim as i32, q.hidden as i32, 4,
+        gpu::gemv_inout_q(
+            q.wo.type_id, &q.wo.buf, &q.gated, &q.out_y, q.q_dim as i32,
+            q.hidden as i32, 4,
         )
         .map_err(GpuError::Cuda)?;
 
@@ -1064,6 +1050,26 @@ impl GpuRunner {
         let dev = DeviceBuf::new(bytes.len()).ok_or(GpuError::Oom)?;
         gpu::copy_h_to_d(&dev, &bytes).map_err(GpuError::Cuda)?;
         Ok(dev)
+    }
+
+    /// Upload a tensor's raw quantized bytes verbatim (no dequantization) and
+    /// report its ggml type id, for kernels that dequantize in-register. This
+    /// keeps projection weights at their native quantized footprint.
+    fn load_quantized(&self, name: &str) -> Result<QuantWeight, GpuError> {
+        let t = self
+            .model
+            .find(name)
+            .ok_or_else(|| GpuError::Unknown(name.to_string()))?;
+        let data = self
+            .model
+            .tensor_data(name)
+            .map_err(|e| GpuError::Gguf(e.to_string()))?;
+        let dev = DeviceBuf::new(data.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev, data).map_err(GpuError::Cuda)?;
+        Ok(QuantWeight {
+            buf: dev,
+            type_id: t.dtype.id() as i32,
+        })
     }
 
     /// Repack interleaved IQ4_XS experts into expert-contiguous codes +
@@ -1371,18 +1377,26 @@ pub enum GdnBuf {
     OutY,
 }
 
+/// A projection weight resident in its native GGUF quantized format, plus the
+/// ggml type id needed to decode it in-kernel (fused-dequant GEMV). Avoids
+/// materializing f32: the bytes stay at their quantized footprint.
+pub struct QuantWeight {
+    pub buf: DeviceBuf,
+    pub type_id: i32,
+}
+
 /// One Gated DeltaNet layer: weights, persistent recurrent state, and
 /// per-step workspaces (all VRAM-resident). Fields are public for
 /// validation debugging; orchestration should go through `gdn_step`.
 pub struct GdnLayer {
-    // Weights (f32, `[in, out]` projection layout except conv).
-    pub qkv_w: DeviceBuf,
-    pub ba_w: DeviceBuf,
+    // Weights. Projections are native-quantized [in, out]; conv/norm/gates f32.
+    pub qkv_w: QuantWeight,
+    pub ba_w: QuantWeight,
     pub conv_w: DeviceBuf,
     pub a_log: DeviceBuf,
     pub dt_bias: DeviceBuf,
     pub norm_w: DeviceBuf,
-    pub out_w: DeviceBuf,
+    pub out_w: QuantWeight,
     // Persistent state.
     pub conv_hist: DeviceBuf,
     pub recurrent: DeviceBuf,
@@ -1413,11 +1427,12 @@ pub struct GdnLayer {
 /// per-step workspaces (all VRAM-resident). `pos` tracks the decode
 /// position (host-side mirror of the cache length).
 pub struct QsaLayer {
-    // Weights (f32, `[in, out]` projection layout).
-    wq: DeviceBuf,
-    wk: DeviceBuf,
-    wv: DeviceBuf,
-    wo: DeviceBuf,
+    // Weights. q/k/v/o projections are native-quantized [in, out]; the indexer
+    // projections (BF16) and norms stay f32.
+    wq: QuantWeight,
+    wk: QuantWeight,
+    wv: QuantWeight,
+    wo: QuantWeight,
     wiq: DeviceBuf,
     wik: DeviceBuf,
     q_norm: DeviceBuf,

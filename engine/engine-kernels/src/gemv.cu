@@ -297,6 +297,110 @@ int launch_dequant(const uint8_t* w, float* out, long long numel) {
     return cudaGetLastError() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
 }
 
+/* ---- [in, out] fused-dequant GEMV (GGUF projection layout) ----
+ *
+ * y[o] = sum_i dequant(W)[i, o] * x[i], with W stored row-major [in, out] and
+ * quantized along the contiguous (out) dim — the native GGUF projection layout.
+ * One thread per output; the input dim is reduced in-register. Weights are read
+ * exactly once (each W[i, o] feeds one output), so this is memory-bound at the
+ * quantized byte count with no f32 materialization. The per-element decoders
+ * mirror dequant.cuh's window decoders (same arithmetic order as the validated
+ * engine-quant Rust decoders), so results are bit-identical to dequant-then-GEMV. */
+
+__device__ __forceinline__ float dequant_elem_q8_0(const uint8_t* b, int off) {
+    const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
+    return static_cast<float>(static_cast<int8_t>(b[2 + off])) * d;
+}
+
+__device__ __forceinline__ float dequant_elem_q5_k(const uint8_t* b, int off) {
+    const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
+    const float dmin = f16_to_f32(unsigned(b[2]) | (unsigned(b[3]) << 8));
+    const int sk = off & ~7;
+    const int i = off & 7;
+    const int chunk64 = sk >> 6;
+    const int half32 = (sk >> 5) & 1;
+    const int off32 = sk & 31;
+    int sc, mn;
+    k4_scale_min(chunk64 * 2 + half32, b + 4, sc, mn);
+    const float ds = d * static_cast<float>(sc);
+    const float ms = dmin * static_cast<float>(mn);
+    const unsigned ubit = 1u << (chunk64 * 2 + half32);
+    const int ql_base = 48 + chunk64 * 32 + off32;
+    const int qh_base = 16 + off32;
+    const int lo = half32 ? (b[ql_base + i] >> 4) : (b[ql_base + i] & 0x0F);
+    const int hi = (b[qh_base + i] & ubit) ? 16 : 0;
+    return ds * static_cast<float>(lo + hi) - ms;
+}
+
+__device__ __forceinline__ float dequant_elem_q6_k(const uint8_t* b, int off) {
+    const float d = f16_to_f32(unsigned(b[208]) | (unsigned(b[209]) << 8));
+    const int sk = off & ~7;
+    const int i = off & 7;
+    const int half128 = sk >> 7;
+    const int quad32 = (sk >> 5) & 3;
+    const int l0 = sk & 31;
+    const int ql_off = half128 * 64 + ((quad32 & 1) ? 32 : 0) + l0;
+    const int qh_off = 128 + half128 * 32 + l0;
+    const int sc_idx = half128 * 8 + (l0 >> 4) + 2 * quad32;
+    const float ds = d * static_cast<float>(static_cast<int8_t>(b[192 + sc_idx]));
+    const int qh_shift = 2 * quad32;
+    const int lb = b[ql_off + i];
+    const int low4 = (quad32 >= 2) ? (lb >> 4) : (lb & 0x0F);
+    const int hi2 = (b[qh_off + i] >> qh_shift) & 3;
+    const int q = (low4 | (hi2 << 4)) - 32;
+    return ds * static_cast<float>(q);
+}
+
+template <int FMT>
+__device__ __forceinline__ float dequant_elem(const uint8_t* b, int off) {
+    if constexpr (FMT == 8) {
+        return dequant_elem_q8_0(b, off);
+    } else if constexpr (FMT == 13) {
+        return dequant_elem_q5_k(b, off);
+    } else {
+        return dequant_elem_q6_k(b, off);
+    }
+}
+
+template <int FMT>
+__global__ void gemv_inout_q_kernel(const uint8_t* __restrict__ w,
+                                    const float* __restrict__ x,
+                                    float* __restrict__ y, int in_dim,
+                                    int out_dim, int isplit) {
+    constexpr int BW = dequant_block_weights(FMT);
+    constexpr int BB = dequant_block_bytes(FMT);
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= out_dim) return;
+    const int chunk = (in_dim + isplit - 1) / isplit;
+    const int i0 = blockIdx.y * chunk;
+    const int i_end = min(i0 + chunk, in_dim);
+    float acc = 0.0f;
+    for (int i = i0; i < i_end; ++i) {
+        const long long flat = static_cast<long long>(i) * out_dim + o;
+        const int blk = static_cast<int>(flat / BW);
+        const int off = static_cast<int>(flat % BW);
+        const uint8_t* b = w + static_cast<long long>(blk) * BB;
+        acc += dequant_elem<FMT>(b, off) * x[i];
+    }
+    if (isplit == 1) {
+        y[o] = acc;
+    } else {
+        atomicAdd(&y[o], acc);
+    }
+}
+
+template <int FMT>
+int launch_gemv_inout_q(const uint8_t* w, const float* x, float* y, int in_dim,
+                        int out_dim, int isplit) {
+    if (out_dim % dequant_block_weights(FMT) != 0) return ENGINE_BAD_ARG;
+    const int threads = 256;
+    dim3 grid((out_dim + threads - 1) / threads, isplit);
+    gemv_inout_q_kernel<FMT><<<grid, threads>>>(w, x, y, in_dim, out_dim,
+                                                isplit);
+    return cudaGetLastError() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+
 }  // namespace
 
 /* ---- C entry points (see engine_kernels.h) ---- */
@@ -316,6 +420,27 @@ int ek_gemv(int type_id, const void* w, const float* x, float* y, int out_dim,
         case 23: rc = launch_gemv<23>(wp, x, y, out_dim, in_dim); break;
         case 39: rc = launch_gemv<39>(wp, x, y, out_dim, in_dim); break;
         default: return ENGINE_UNSUPPORTED;
+    }
+    if (rc != ENGINE_OK) return rc;
+    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+int ek_gemv_inout_q(int type_id, const void* w, const float* x, float* y,
+                    int in_dim, int out_dim, int isplit) {
+    const uint8_t* wp = static_cast<const uint8_t*>(w);
+    int rc;
+    switch (type_id) {
+        case 8:
+            rc = launch_gemv_inout_q<8>(wp, x, y, in_dim, out_dim, isplit);
+            break;
+        case 13:
+            rc = launch_gemv_inout_q<13>(wp, x, y, in_dim, out_dim, isplit);
+            break;
+        case 14:
+            rc = launch_gemv_inout_q<14>(wp, x, y, in_dim, out_dim, isplit);
+            break;
+        default:
+            return ENGINE_UNSUPPORTED;
     }
     if (rc != ENGINE_OK) return rc;
     return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;

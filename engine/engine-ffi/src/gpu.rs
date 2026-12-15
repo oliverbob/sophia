@@ -119,6 +119,39 @@ pub fn gemv(
     }
 }
 
+/// Fused-dequant GEMV in the GGUF projection layout: y[o] = sum_i
+/// dequant(W)[i, o] * x[i], W quantized [in_dim, out_dim] (blocks along the
+/// contiguous out dim). `type_id` is the ggml type (8/13/14). Bit-identical to
+/// dequantizing W then running `gemv_inout`.
+pub fn gemv_inout_q(
+    type_id: i32,
+    w: &DeviceBuf,
+    x: &DeviceBuf,
+    y: &DeviceBuf,
+    in_dim: i32,
+    out_dim: i32,
+    isplit: i32,
+) -> Result<(), i32> {
+    // SAFETY: w spans in_dim*out_dim quantized bytes, x spans in_dim f32,
+    // y spans out_dim f32.
+    let rc = unsafe {
+        ek_gemv_inout_q(
+            type_id,
+            w.ptr(),
+            x.ptr() as *const f32,
+            y.ptr() as *mut f32,
+            in_dim,
+            out_dim,
+            isplit,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 /// Per-expert GEMM task: route rows [row_start, row_start+row_count) to
 /// `expert`'s contiguous weight matrix.
 #[repr(C)]
@@ -792,6 +825,15 @@ extern "C" {
         y: *mut f32,
         out_dim: i32,
         in_dim: i32,
+    ) -> i32;
+    fn ek_gemv_inout_q(
+        type_id: i32,
+        w: *const c_void,
+        x: *const f32,
+        y: *mut f32,
+        in_dim: i32,
+        out_dim: i32,
+        isplit: i32,
     ) -> i32;
     fn ek_moe_transpose(
         type_id: i32,
