@@ -1,0 +1,10 @@
+[package]
+name = "engine-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-ffi = { path = "../engine-ffi" }
+engine-gguf = { path = "../engine-gguf" }
+engine-forward = { path = "../engine-forward" }
+engine-quant = { path = "../engine-quant" }
