@@ -978,7 +978,10 @@ std::string agent_system_prompt(const AgentOptions& options, std::string_view mo
     if (options.bash && !options.read_only) {
         prompt += "- Use bash for builds, tests, and other shell work; it runs inside the workspace.\n";
     }
-    prompt += "- Keep changes consistent with the existing code style.\n"
+    prompt += "- As you work, narrate meaningful progress in your visible text: state assumptions, "
+              "surface discoveries, tradeoffs, or blockers as they happen, in one or two "
+              "sentences. Do not narrate routine reads, searches, or edits.\n"
+              "- Keep changes consistent with the existing code style.\n"
               "- When the task is done, reply with a short summary of what you did. "
               "Do not call tools in the final reply.\n";
     if (!skills.empty()) {

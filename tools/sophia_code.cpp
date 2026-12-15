@@ -2214,13 +2214,18 @@ void draw_screen(TuiRef& r) {
                             ++n_edit;
                         else ++n_tool;
                     }
+                    // opencode counts the step's reasoning alongside its tools in the
+                    // activity tally ("1 thought, 1 read"), not just the tools.
+                    const int n_thought = m.reasoning.empty() ? 0 : 1;
                     auto plural = [](int n, const char* s) {
                         return std::to_string(n) + " " + s + (n == 1 ? "" : "s");
                     };
                     std::vector<std::string> parts;
-                    if (n_read) parts.push_back(plural(n_read, "read"));
+                    // noun order matches opencode: command, edit, thought, read, tool
                     if (n_cmd) parts.push_back(plural(n_cmd, "command"));
                     if (n_edit) parts.push_back(plural(n_edit, "edit"));
+                    if (n_thought) parts.push_back(plural(n_thought, "thought"));
+                    if (n_read) parts.push_back(plural(n_read, "read"));
                     if (n_tool) parts.push_back(plural(n_tool, "tool"));
                     std::string label;
                     for (size_t i = 0; i < parts.size(); ++i) {
@@ -2678,7 +2683,14 @@ void stream_cancel() {
 void stream_apply_event(TuiRef& r, const std::string& ev, const json& obj) {
     auto& st = r.st;
     if (st.log.empty()) st.log.push_back(Msg{"assistant", "", ""});  // log cleared mid-stream
-    if (ev == "delta") {
+    if (ev == "turn") {
+        // One agent step = one model call. Start a fresh assistant message so each
+        // step renders as its own block (opencode-style); the very first turn reuses
+        // the empty placeholder created when the prompt was sent.
+        Msg& back = st.log.back();
+        if (!back.reasoning.empty() || !back.text.empty() || !back.tools.empty())
+            st.log.push_back(Msg{"assistant", "", ""});
+    } else if (ev == "delta") {
         const std::string rc = obj.value("reasoning", std::string());
         if (!rc.empty()) {
             st.log.back().reasoning += rc;
@@ -2731,7 +2743,17 @@ void stream_finalize(TuiRef& r, bool ok) {
     auto& st = r.st;
     if (st.log.empty()) { r.redraw(); return; }  // nothing to finalize (log cleared mid-stream)
     const std::chrono::duration<double> el = std::chrono::steady_clock::now() - r.stream_t0;
-    const long gen = (long)st.log.back().text.size() / 4;
+    // Aggregate the trailing run of assistant step messages (one per agent turn) so
+    // tokens/history reflect the whole response, not just the final step.
+    std::size_t first_step = st.log.size();
+    while (first_step > 0 && st.log[first_step - 1].role == "assistant") --first_step;
+    std::string full;
+    for (std::size_t i = first_step; i < st.log.size(); ++i)
+        if (!st.log[i].text.empty()) {
+            if (!full.empty()) full += "\n";
+            full += st.log[i].text;
+        }
+    const long gen = (long)full.size() / 4;
     const std::string model_disp =
         "Sophia " + (st.cfg.model.empty() ? "qwen4-dflash" : st.cfg.model);
     char tail[96];
@@ -2741,12 +2763,11 @@ void stream_finalize(TuiRef& r, bool ok) {
     if (r.stream_agent) {
         st.log.back().meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
                                  C::reset + std::string(C::muted) + tail + C::reset;
-        if (!st.log.back().text.empty()) {
-            st.ctx_tokens +=
-                (long)(r.stream_expanded.size() / 4) + (long)st.log.back().text.size() / 4;
-            st.history.push_back({{"role", "assistant"}, {"content", st.log.back().text}});
+        if (!full.empty()) {
+            st.ctx_tokens += (long)(r.stream_expanded.size() / 4) + gen;
+            st.history.push_back({{"role", "assistant"}, {"content", full}});
         }
-        if (st.log.back().text.empty())
+        if (full.empty())
             st.log.back().text =
                 ok ? "(no response - is the server running with --agent ?)" : "(interrupted)";
     } else {
