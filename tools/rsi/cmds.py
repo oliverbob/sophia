@@ -17,7 +17,7 @@ DEFAULTS = {
     "runs": "3",
     "temperature": "0.0",
     "sigma_k": "2.0",
-    "sigma_floor_rel": "0.01",
+    "sigma_floor_rel": "0.02",
     "guard_ppl_rel": "0.005",
 }
 
@@ -236,13 +236,14 @@ def cmd_experiment(args) -> int:
         b_val = before_metrics[target]["value"]
         a_val = after_metrics[target]["value"]
         history = ledger.metric_history(ctx.conn, target)
-        sigma = verdict_mod.resolve_sigma(
+        sigma, sigma_src = verdict_mod.resolve_sigma(
             before_metrics[target]["std"], history, b_val, float(ctx.get("sigma_floor_rel")))
         before_all = {m: d["value"] for m, d in before_metrics.items()}
         after_all = {m: d["value"] for m, d in after_metrics.items()}
         verdict, reasons = verdict_mod.compute_verdict(
             b_val, a_val, sigma, float(ctx.get("sigma_k")), args.direction,
             _parse_guards(ctx, args.guard), before_all, after_all, gates_ok, gate_reasons)
+        reasons.insert(0, f"sigma source: {sigma_src} (σ={sigma:.4g})")
 
     promoted = verdict == "win" and args.promote_on_win
     ledger.insert_experiment(ctx.conn, {

@@ -27,13 +27,15 @@ def sample_std(values: list[float]) -> float | None:
 
 
 def resolve_sigma(stored_std: float | None, history: list[float], baseline_value: float,
-                  floor_rel: float) -> float:
+                  floor_rel: float) -> tuple[float, str]:
+    """(sigma, source). Source names which tier produced sigma so a thin-history
+    verdict is auditable: stored-std > history-std > floor."""
     if stored_std and stored_std > 0:
-        return stored_std
+        return stored_std, "stored-std"
     hist_std = sample_std(history)
     if hist_std and hist_std > 0:
-        return hist_std
-    return floor_rel * abs(baseline_value)
+        return hist_std, "history-std"
+    return floor_rel * abs(baseline_value), "floor"
 
 
 def compute_verdict(before: float, after: float, sigma: float, sigma_k: float, direction: str,
