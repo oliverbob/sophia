@@ -1,4 +1,8 @@
 <p align="center">
+  <img alt="sophia code — the vibe-coding terminal client" src="docs/assets/sophiacode.png" width="100%">
+</p>
+
+<p align="center">
   <img alt="sophia: bare-metal C++20 and CUDA LLM inference engine" src="docs/assets/sophia.png" width="100%">
 </p>
 
