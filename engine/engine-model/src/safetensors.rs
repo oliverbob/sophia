@@ -160,20 +160,26 @@ impl SafeTensors {
         let mut out = Vec::with_capacity(t.numel() as usize);
         match t.dtype {
             DType::F32 => {
-                for chunk in bytes.chunks_exact(4) {
-                    out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                for chunk in bytes.chunks(4) {
+                    if chunk.len() == 4 {
+                        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                    }
                 }
             }
             DType::BF16 => {
-                for chunk in bytes.chunks_exact(2) {
-                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                    out.push(bf16_to_f32(bits));
+                for chunk in bytes.chunks(2) {
+                    if chunk.len() == 2 {
+                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        out.push(bf16_to_f32(bits));
+                    }
                 }
             }
             DType::F16 => {
-                for chunk in bytes.chunks_exact(2) {
-                    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-                    out.push(f16_to_f32(bits));
+                for chunk in bytes.chunks(2) {
+                    if chunk.len() == 2 {
+                        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                        out.push(f16_to_f32(bits));
+                    }
                 }
             }
             DType::Other(_) => return None,
