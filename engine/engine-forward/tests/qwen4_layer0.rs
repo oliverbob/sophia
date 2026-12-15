@@ -1,0 +1,168 @@
+//! Real-weight test: loads Qwen4 layer 0 (Gated DeltaNet + MoE +
+//! hyper-connections) from the actual GGUF shard and runs forward passes.
+//! Skipped (not failed) when the model files are absent.
+
+use std::path::Path;
+use std::time::Instant;
+
+use engine_forward::qwen4::config::{LayerType, Qwen4Config};
+use engine_forward::qwen4::layer::Qwen4LayerState;
+use engine_forward::qwen4::weights;
+use engine_gguf::GgufModel;
+
+fn shard1() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+}
+
+/// Deterministic LCG producing f32 in [-1, 1).
+struct Rng(u64);
+
+impl Rng {
+    fn next_f32(&mut self) -> f32 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as f32 / (1u64 << 31) as f32) - 1.0
+    }
+}
+
+fn init_stream(cfg: &Qwen4Config, seed: u64) -> Vec<f32> {
+    let mut rng = Rng(seed);
+    let mut stream = vec![0.0f32; cfg.hc_width()];
+    for v in stream.iter_mut() {
+        *v = rng.next_f32() * 0.1;
+    }
+    stream
+}
+
+#[test]
+fn layer0_real_weights_forward() {
+    let path = shard1();
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+    let model = GgufModel::open(&[path.as_path()]).expect("open shard 1");
+    let embd = model.find("token_embd.weight").expect("token_embd");
+    let vocab = *embd.dims.last().expect("dims") as usize;
+    let cfg = Qwen4Config::from_metadata(model.metadata(), vocab).expect("config");
+
+    let t0 = Instant::now();
+    let layer = weights::load_layer(&model, &cfg, 0).expect("load layer 0");
+    eprintln!("layer 0 loaded in {:?}", t0.elapsed());
+    assert_eq!(layer.layer_type, LayerType::Linear);
+    assert!(layer.deltanet.is_some(), "layer 0 is a DeltaNet layer");
+
+    let mut state = Qwen4LayerState::new(&cfg, layer.layer_type);
+    let mut stream = init_stream(&cfg, 0x5EED);
+
+    // Eight tokens: finite, evolving, and state-carrying.
+    for t in 0..8 {
+        let before = stream.clone();
+        layer.forward(&cfg, &mut state, &mut stream);
+        assert!(
+            stream.iter().all(|v| v.is_finite()),
+            "token {t}: non-finite stream value"
+        );
+        let changed = stream
+            .iter()
+            .zip(&before)
+            .any(|(a, b)| (a - b).abs() > 1e-9);
+        assert!(changed, "token {t}: stream unchanged after forward");
+    }
+
+    // Bit-for-bit determinism: identical inputs -> identical outputs.
+    let mut stream2 = init_stream(&cfg, 0x5EED);
+    let mut state2 = Qwen4LayerState::new(&cfg, layer.layer_type);
+    for _ in 0..8 {
+        layer.forward(&cfg, &mut state2, &mut stream2);
+    }
+    assert_eq!(stream, stream2, "forward must be deterministic");
+}
+
+/// Dump layer-0 weights (HF orientation) + input/output streams for
+/// cross-validation against the public HF reference implementation.
+/// Writes to `target/qwen4-xval/` (manifest.json + one .bin per tensor).
+#[test]
+fn dump_layer0_for_crossval() {
+    let path = shard1();
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+    let model = GgufModel::open(&[path.as_path()]).expect("open shard 1");
+    let embd = model.find("token_embd.weight").expect("token_embd");
+    let vocab = *embd.dims.last().expect("dims") as usize;
+    let cfg = Qwen4Config::from_metadata(model.metadata(), vocab).expect("config");
+    let layer = weights::load_layer(&model, &cfg, 0).expect("load layer 0");
+
+    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/qwen4-xval");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let mut manifest = serde_json::Map::new();
+    let mut dump = |name: &str, shape: Vec<usize>, data: &[f32]| {
+        let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(out_dir.join(format!("{name}.bin")), &bytes).unwrap();
+        let mut entry = serde_json::Map::new();
+        entry.insert("file".into(), serde_json::json!(format!("{name}.bin")));
+        entry.insert("shape".into(), serde_json::json!(shape));
+        manifest.insert(name.into(), serde_json::Value::Object(entry));
+    };
+
+    let dn = layer.deltanet.as_ref().unwrap();
+    let h = cfg.hidden_size;
+    dump("deltanet.in_proj_qkv.weight", vec![8192, h], &dn.in_proj_qkv);
+    dump("deltanet.in_proj_z.weight", vec![4096, h], &dn.in_proj_z);
+    dump("deltanet.in_proj_b.weight", vec![32, h], &dn.in_proj_ba[..32 * h]);
+    dump("deltanet.in_proj_a.weight", vec![32, h], &dn.in_proj_ba[32 * h..]);
+    dump("deltanet.conv1d.weight", vec![8192, 1, 4], &dn.conv);
+    dump("deltanet.A_log", vec![32], &dn.a_log);
+    dump("deltanet.dt_bias", vec![32], &dn.dt_bias);
+    dump("deltanet.norm.weight", vec![128], &dn.norm);
+    dump("deltanet.out_proj.weight", vec![h, 4096], &dn.out_proj);
+
+    let m = &layer.moe;
+    dump("moe.gate_up_proj", vec![256, 1024, h], &m.gate_up);
+    dump("moe.down_proj", vec![256, h, 512], &m.down);
+    dump("moe.router.weight", vec![256, h], &m.router);
+    dump("moe.shared_gate.weight", vec![512, h], &m.shared_gate);
+    dump("moe.shared_up.weight", vec![512, h], &m.shared_up);
+    dump("moe.shared_down.weight", vec![h, 512], &m.shared_down);
+    dump("moe.shared_scalar.weight", vec![1, h], &m.shared_scalar);
+
+    for (tag, hc) in [("attn", &layer.hc_attn), ("ffn", &layer.hc_ffn)] {
+        dump(&format!("hc_{tag}.norm.weight"), vec![8192], &hc.norm);
+        dump(
+            &format!("hc_{tag}.down.weight"),
+            vec![256, 8192],
+            &hc.down,
+        );
+        dump(&format!("hc_{tag}.up.weight"), vec![8192, 256], &hc.up);
+        dump(
+            &format!("hc_{tag}.inject.weight"),
+            vec![4, 8192],
+            &hc.inject,
+        );
+    }
+
+    // Input stream + our forward outputs (same seed as the main test).
+    let input = init_stream(&cfg, 0x5EED);
+    dump("input_stream", vec![8192], &input);
+    let mut state = Qwen4LayerState::new(&cfg, layer.layer_type);
+    let mut stream = input.clone();
+    let mut outputs = Vec::with_capacity(8 * 8192);
+    for _ in 0..8 {
+        layer.forward(&cfg, &mut state, &mut stream);
+        outputs.extend_from_slice(&stream);
+    }
+    dump("expected_outputs", vec![8, 8192], &outputs);
+
+    std::fs::write(
+        out_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&serde_json::Value::Object(manifest)).unwrap(),
+    )
+    .unwrap();
+    eprintln!("dumped cross-val artifacts to {}", out_dir.display());
+}

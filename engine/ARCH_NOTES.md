@@ -72,29 +72,44 @@ implementation wave; open questions are listed at the end.
 - `hc_*_down_inject` [8192, 260] Q8_0 — down-projection + inject
   (260 = 256 + 4? — 256 low-rank + 4 stream scalars, hypothesis).
 
-## Open questions for the forward wave
+## Status of the open questions (updated)
 
-1. **Gated Q**: is `attn_q` [2048, 8192] two interleaved 4096-halves
-   (gate + value), or 32 heads × 256? Decide from output-dim evidence
-   (o_proj consumes 4096) — likely gate/value split with the gate applied
-   post-norm or post-rope.
-2. **Recurrent layer math**: the exact delta-rule/SSM recurrence from
-   `ssm_a`, `ssm_dt.bias`, `ssm_beta_alpha`, `ssm_conv1d`, state size
-   128, group 16, time_step_rank 32, inner 4096. Public Gated DeltaNet
-   literature (Qwen3-Next tech report) is the reference; `attn_qkv_gate`
-   12288 = 2048×(q 2048? + k/v + beta/alpha/gate ...) needs a shape-
-   driven decomposition.
-3. **Hyper-connection composition**: how `hc_*_up`/`down_inject` and the
-   4 streams combine into the residual (residual width 8192 vs model
-   width 2048).
-4. **PLE flow**: where per-layer embeddings inject (input side per
-   layer? `embedding_length_per_layer_input = 128`).
-5. **Indexer use**: sparse attention selection at prefill vs decode;
-   top_k 2048 gating of full attention.
-6. **MTP head**: `nextn_predict_layers = 1` — where its weights live
-   (not in the blk.N list above; search `nextn`/`mtp` prefixes).
-7. **RoPE sections**: 4-section rope over dim 64 — per-section base or
-   interleaved? (metadata: `rope.dimension_sections` ARRAY[4].)
+1. **Gated Q** — resolved by the public config/code: `attn_q` holds, per
+   head, 256 query values then 256 gate values (interleaved per head);
+   output × sigmoid(gate) before o_proj. Lands with the QSA wave.
+2. **Recurrent layer math** — RESOLVED: implemented in
+   `engine-forward/src/qwen4/deltanet.rs` and cross-validated against
+   the public HF `qwen4_moe` reference (see below).
+3. **Hyper-connection composition** — RESOLVED: implemented in
+   `gated_residual.rs` (grouped RMSNorm with 1+w, low-rank sigmoid gate,
+   2·sigmoid inject) and cross-validated.
+4. **PLE flow** — open (layer 1; not needed for layer 0). Public spec:
+   16 hashed n-gram lookups (8 bigram + 8 trigram heads × 128 dim) from
+   the 160M-row table, gated projection + dilated depthwise conv.
+5. **Indexer use** — open (QSA wave). Public spec: 4 query heads × 1
+   shared key head (dim 128), block-4 key averaging, top-512 blocks
+   (2048 tokens) + unfinished tail.
+6. **MTP head** — open (MTP wave). Lives in `blk.40.*` (block_count 41 =
+   40 decoder + 1 MTP).
+7. **RoPE sections** — open (QSA wave). Metadata: sections [11, 11, 10,
+   0] over 32 pairs, theta 1e7, partial rotary 64/256 dims.
+
+## Cross-validation harness (the correctness gate for this wave)
+
+`engine/tools/xval_qwen4_layer0.py` compares the Rust layer-0 forward
+against the public HF transformers `qwen4_moe` implementation using the
+real dequantized weights:
+
+```
+cargo test -p engine-forward --test qwen4_layer0 dump_layer0 --release
+python3 engine/tools/xval_qwen4_layer0.py
+```
+
+Result: **max abs diff 7.9e-5** over 8 tokens × 8192 stream elements
+(fp32 accumulation-order noise) — PASS. This validates every ordering
+assumption: `ssm_beta_alpha` = b|a, `attn_qkv_gate` = q|k|v|z, conv
+orientation, the delta-rule recurrence, gated norm, HC mixing, MoE
+routing, and the layer composition.
 
 ## Weight access status
 
@@ -103,3 +118,11 @@ implementation wave; open questions are listed at the end.
   decode + budgeted LRU cache. Full-model f32 (≈140 GB) does not fit
   RAM; the forward implementation must stage per layer (decode → compute
   → drop) or decode per matmul.
+- `engine-forward/src/qwen4/weights.rs::load_layer` loads one decoder
+  layer (DeltaNet + MoE + both hyper-connections) from a `GgufModel`,
+  dequantizing and splitting/transposing fused tensors
+  (`attn_qkv_gate` → q|k|v|z, `ssm_beta_alpha` → b|a,
+  `hc_*_down_inject` → mix-down|inject, expert gate/up fusion).
+- Layer-0 forward: `Qwen4Layer::forward` (HC → mixer → inject → HC →
+  MoE → inject), proven deterministic/finite on real weights and
+  numerically equivalent to the HF reference (xval above).

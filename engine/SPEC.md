@@ -157,16 +157,17 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
 - **Wave 1b — DONE:** `engine-tokenizer` crate: byte-level BPE (gpt2/qwen4
   pre-tokenization), vocab from GGUF metadata, minimal chat renderer;
   encode/decode round-trips verified against the real 248k vocab.
-- **Wave 1c — PARTIAL:** forward-compute core (`engine-forward`) proven by
+- **Wave 1c — DONE:** forward-compute core (`engine-forward`) proven by
   property tests; DFlash2 BF16 real-weight layer-0 forward passing
-  determinism/finiteness/causality gates. **DONE since:** Qwen4 weight
-  dequant — all five quant types plus floats implemented in `engine-quant`
-  (see `QUANT_NOTES.md` — RESOLVED, incl. type-8 = Q8_0), validated by
-  hand-built block tests, sampled real-tensor decodes, and a full
-  shard-1 sweep (911 tensors / 35.9B elements, all finite + sane);
-  `engine-model::gguf::GgufWeights` provides directory/raw/f32-decode
-  access with a budgeted LRU cache. Remaining: single-layer Qwen4 forward
-  (architecture inventory in `ARCH_NOTES.md`).
+  determinism/finiteness/causality gates. Qwen4 weight dequant — all
+  formats implemented in `engine-quant` (see `QUANT_NOTES.md` — RESOLVED,
+  incl. type-8 = Q8_0), validated by hand-built block tests, sampled
+  real-tensor decodes, and a full shard-1 sweep (911 tensors / 35.9B
+  elements, all finite + sane). Qwen4 layer-0 forward (Gated DeltaNet +
+  MoE + hyper-connections) implemented in `engine-forward/src/qwen4/`,
+  proven on real weights and numerically equivalent to the public HF
+  reference (max abs diff 7.9e-5; see `ARCH_NOTES.md`). QSA/PLE/MTP
+  layers land with the full-model wave.
 - **Wave 2 — PARTIAL:** sampling pipeline (`engine-sampling`) and the
   OpenAI-compatible API surface (`engine-api`: types, SSE framing, decode
   loop) are done and tested; `engine-host` now serves `/healthz`,
@@ -174,9 +175,9 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
   clearly-labeled demo backend. Remaining: real Qwen4 backend (blocked on
   dequant, see `QUANT_NOTES.md`) and continuous batching.
 - **Wave 3:** paged KV + block tables, SSE streaming, continuous batching.
-- **Wave 3:** CUDA Graph capture/replay, L2 hints, pinned staging.
-- **Wave 4:** DFlash2 drafter + speculative decoding.
-- **Wave 5:** metrics surface, gate evaluator, adaptive controller (RSI
+- **Wave 4:** CUDA Graph capture/replay, L2 hints, pinned staging.
+- **Wave 5:** DFlash2 drafter + speculative decoding.
+- **Wave 6:** metrics surface, gate evaluator, adaptive controller (RSI
   inner loop), parity run vs. legacy engine recorded in `tools/rsi`.
 
 No wave ships ahead of its correctness test. Legacy C++ engine stays the

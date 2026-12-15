@@ -18,6 +18,11 @@ version = "0.1.0"
 [[package]]
 name = "engine-forward"
 version = "0.1.0"
+dependencies = [
+ "engine-gguf",
+ "engine-quant",
+ "serde_json",
+]
 
 [[package]]
 name = "engine-gguf"

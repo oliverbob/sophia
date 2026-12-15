@@ -4,6 +4,7 @@
 
 pub mod attention;
 pub mod dflash2;
+pub mod qwen4;
 
 /// Row-major matrix: `rows × cols`, data length rows*cols.
 #[derive(Debug, Clone)]

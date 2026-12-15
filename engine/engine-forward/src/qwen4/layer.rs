@@ -1,0 +1,106 @@
+//! One Qwen4 decoder layer: Gated Residual wraps the token mixer and the
+//! MoE block.
+//!
+//! Per-layer flow (public Qwen4 spec):
+//!
+//! ```text
+//! (mixed, inject_a) = hc_attn.mix(stream)
+//! attn_out          = mixer(mixed)                    // DeltaNet (QSA later)
+//! stream            = stream + inject_a ⊗ attn_out
+//! (mixed, inject_f) = hc_ffn.mix(stream)
+//! ffn_out           = moe(mixed)
+//! stream            = stream + inject_f ⊗ ffn_out
+//! ```
+//!
+//! `stream` is the `[hc_count × hidden]` residual, updated in place.
+
+use crate::qwen4::config::{LayerType, Qwen4Config};
+use crate::qwen4::{deltanet, gated_residual, moe};
+
+/// Weights for one decoder layer.
+pub struct Qwen4Layer {
+    pub layer_type: LayerType,
+    pub hc_attn: gated_residual::GatedResidualWeights,
+    pub hc_ffn: gated_residual::GatedResidualWeights,
+    /// Present for Gated DeltaNet layers; full-attention (QSA) mixers land
+    /// with the attention wave.
+    pub deltanet: Option<deltanet::DeltaNetWeights>,
+    pub moe: moe::MoeWeights,
+}
+
+/// Recurrent state for one decoder layer.
+pub struct Qwen4LayerState {
+    pub deltanet: Option<deltanet::DeltaNetState>,
+}
+
+impl Qwen4LayerState {
+    pub fn new(cfg: &Qwen4Config, layer_type: LayerType) -> Self {
+        Self {
+            deltanet: (layer_type == LayerType::Linear)
+                .then(|| deltanet::DeltaNetState::new(cfg)),
+        }
+    }
+}
+
+impl Qwen4Layer {
+    /// Forward one token through the layer, updating the residual `stream`
+    /// (`[hc_width]`) and the recurrent state in place.
+    pub fn forward(
+        &self,
+        cfg: &Qwen4Config,
+        state: &mut Qwen4LayerState,
+        stream: &mut [f32],
+    ) {
+        let hidden = cfg.hidden_size;
+        debug_assert_eq!(stream.len(), cfg.hc_width());
+        debug_assert_eq!(
+            self.layer_type,
+            LayerType::Linear,
+            "QSA layer forward lands with the attention wave"
+        );
+
+        let mut mixed = vec![0.0f32; hidden];
+        let mut inject = vec![0.0f32; cfg.hc_count];
+        let mut mixer_out = vec![0.0f32; hidden];
+        let mut ffn_out = vec![0.0f32; hidden];
+
+        // --- Token mixer sublayer.
+        gated_residual::mix(
+            &self.hc_attn,
+            stream,
+            hidden,
+            cfg.rms_norm_eps,
+            &mut mixed,
+            &mut inject,
+        );
+        let dn = self.deltanet.as_ref().expect("linear layer has weights");
+        let dn_state = state
+            .deltanet
+            .as_mut()
+            .expect("linear layer has state");
+        deltanet::step(dn, dn_state, &mixed, cfg, &mut mixer_out);
+        inject_streams(stream, &mixer_out, &inject, hidden, cfg.hc_count);
+
+        // --- FFN sublayer.
+        gated_residual::mix(
+            &self.hc_ffn,
+            stream,
+            hidden,
+            cfg.rms_norm_eps,
+            &mut mixed,
+            &mut inject,
+        );
+        let routed = moe::route(&self.moe, &mixed, cfg.num_experts_per_tok);
+        moe::apply(&self.moe, &mixed, &routed, &mut ffn_out);
+        inject_streams(stream, &ffn_out, &inject, hidden, cfg.hc_count);
+    }
+}
+
+/// `stream[g][h] += out[h] * inject[g]` for every stream `g`.
+fn inject_streams(stream: &mut [f32], out: &[f32], inject: &[f32], hidden: usize, hc_count: usize) {
+    for g in 0..hc_count {
+        for h in 0..hidden {
+            stream[g * hidden + h] += out[h] * inject[g];
+        }
+    }
+}
