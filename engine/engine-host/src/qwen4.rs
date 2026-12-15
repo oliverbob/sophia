@@ -16,12 +16,18 @@ impl Qwen4Backend {
             return Err(ModelError(format!("model path does not exist: {}", model_path.display())));
         }
         
-        // Collect all .gguf files in the directory, sorted by name.
+        // Collect model shard files (*.gguf, excluding mmproj and other non-shard files).
         let mut gguf_paths: Vec<PathBuf> = std::fs::read_dir(&model_path)
             .map_err(|e| ModelError(format!("failed to read model directory: {}", e)))?
             .filter_map(|entry| entry.ok())
             .map(|entry| entry.path())
-            .filter(|path| path.extension().and_then(|s| s.to_str()) == Some("gguf"))
+            .filter(|path| {
+                path.extension().and_then(|s| s.to_str()) == Some("gguf")
+                    && !path.file_name()
+                        .and_then(|s| s.to_str())
+                        .map(|n| n.starts_with("mmproj"))
+                        .unwrap_or(false)
+            })
             .collect();
         
         gguf_paths.sort();

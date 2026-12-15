@@ -22,6 +22,23 @@ const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Serve until the listener errors.
 pub fn serve(cfg: &EngineConfig) {
+    // Load the model once at startup if a model path is provided.
+    let mut backend: Box<dyn engine_api::generate::ModelRunner> = if let Some(ref model_path) = cfg.model {
+        match Qwen4Backend::open(model_path) {
+            Ok(q) => {
+                eprintln!("[server] loaded model from {model_path}");
+                Box::new(q)
+            }
+            Err(e) => {
+                eprintln!("[server] failed to load model: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        eprintln!("[server] no model path provided, using demo backend");
+        Box::new(DemoBackend::new())
+    };
+
     let addr = format!("{}:{}", cfg.host, cfg.port);
     let listener = std::net::TcpListener::bind(&addr).expect("bind server socket");
     eprintln!("[server] listening on {addr}");
@@ -30,17 +47,21 @@ pub fn serve(cfg: &EngineConfig) {
             Ok(s) => s,
             Err(_) => continue,
         };
-        if let Err(e) = handle_connection(stream, cfg) {
+        if let Err(e) = handle_connection(stream, cfg, &mut *backend) {
             eprintln!("[server] connection error: {e}");
         }
     }
 }
 
-fn handle_connection(mut stream: TcpStream, cfg: &EngineConfig) -> std::io::Result<()> {
+fn handle_connection(
+    mut stream: TcpStream,
+    cfg: &EngineConfig,
+    backend: &mut dyn engine_api::generate::ModelRunner,
+) -> std::io::Result<()> {
     let Some(req) = read_request(&mut stream)? else {
         return Ok(());
     };
-    let (status, content_type, body) = route(&req.method, &req.path, &req.body, cfg);
+    let (status, content_type, body) = route(&req.method, &req.path, &req.body, cfg, backend);
     write_response(&mut stream, &status, &content_type, &body)
 }
 
@@ -114,7 +135,13 @@ fn write_response(
     stream.flush()
 }
 
-fn route(method: &str, path: &str, body: &[u8], cfg: &EngineConfig) -> (String, String, Vec<u8>) {
+fn route(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    cfg: &EngineConfig,
+    backend: &mut dyn engine_api::generate::ModelRunner,
+) -> (String, String, Vec<u8>) {
     match (method, path) {
         ("GET", "/healthz") => (
             "200 OK".into(),
@@ -128,7 +155,7 @@ fn route(method: &str, path: &str, body: &[u8], cfg: &EngineConfig) -> (String, 
             );
             ("200 OK".into(), "application/json".into(), json.into_bytes())
         }
-        ("POST", "/v1/chat/completions") => chat_completions(body, cfg),
+        ("POST", "/v1/chat/completions") => chat_completions(body, cfg, backend),
         _ => (
             "404 Not Found".into(),
             "application/json".into(),
@@ -137,7 +164,11 @@ fn route(method: &str, path: &str, body: &[u8], cfg: &EngineConfig) -> (String, 
     }
 }
 
-fn chat_completions(body: &[u8], cfg: &EngineConfig) -> (String, String, Vec<u8>) {
+fn chat_completions(
+    body: &[u8],
+    cfg: &EngineConfig,
+    backend: &mut dyn engine_api::generate::ModelRunner,
+) -> (String, String, Vec<u8>) {
     let req: ChatCompletionRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
@@ -186,24 +217,13 @@ fn chat_completions(body: &[u8], cfg: &EngineConfig) -> (String, String, Vec<u8>
 
     if req.stream {
         // SSE: stream chunks as tokens arrive.
-        let mut backend: Box<dyn engine_api::generate::ModelRunner> = if let Some(ref model_path) = cfg.model {
-            match Qwen4Backend::open(model_path) {
-                Ok(q) => Box::new(q),
-                Err(e) => {
-                    let msg = format!(r#"{{"error":{{"message":"failed to load model: {e}"}}}}"#);
-                    return ("500 Internal Server Error".into(), "application/json".into(), msg.into_bytes());
-                }
-            }
-        } else {
-            Box::new(DemoBackend::new())
-        };
         // We buffer the SSE events in memory then return them; true
         // incremental flush over this hand-rolled transport happens by
         // writing the whole event stream at once (Connection: close).
         let mut chunk_index = 0u32;
         let mut sse_body = String::new();
         let result = generate_with_prompt(
-            &mut *backend,
+            backend,
             &prompt_tokens,
             &sampler_cfg,
             &stop,
@@ -242,19 +262,8 @@ fn chat_completions(body: &[u8], cfg: &EngineConfig) -> (String, String, Vec<u8>
             }
         }
     } else {
-        let mut backend: Box<dyn engine_api::generate::ModelRunner> = if let Some(ref model_path) = cfg.model {
-            match Qwen4Backend::open(model_path) {
-                Ok(q) => Box::new(q),
-                Err(e) => {
-                    let msg = format!(r#"{{"error":{{"message":"failed to load model: {e}"}}}}"#);
-                    return ("500 Internal Server Error".into(), "application/json".into(), msg.into_bytes());
-                }
-            }
-        } else {
-            Box::new(DemoBackend::new())
-        };
         match generate_with_prompt(
-            &mut *backend,
+            backend,
             &prompt_tokens,
             &sampler_cfg,
             &stop,
