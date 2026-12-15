@@ -201,16 +201,27 @@ ensure_sophia_cli() {
 ensure_sophia_cli
 
 echo "[run] strata stopping disabled — proceeding directly to server start"
-echo "[run] waiting for VRAM to free..."
-used=99999
-for _ in $(seq 1 60); do
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
-  [ "${used:-99999}" -lt 2000 ] && break
-  sleep 1
-done
-echo "[run] VRAM now ${used:-?} MiB used"
-if [ "${used:-99999}" -ge 2000 ]; then
-  echo "[run] WARNING: other processes still hold VRAM (idle conda jobs?):"
+# VRAM readiness: only block if something LARGE is still holding VRAM (a
+# transient job that may exit soon). Persistent small holders (desktop apps,
+# studio/wan services) must NOT stall startup — seppia handles contention via
+# --vram-budget / --kv-disk. Baseline-relative so we never burn the full
+# timeout on services that will never exit.
+VRAM_WAIT_CEILING_MB="${VRAM_WAIT_CEILING_MB:-8000}"
+VRAM_WAIT_SECS="${VRAM_WAIT_SECS:-30}"
+used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+used=${used:-99999}
+if [ "$used" -ge "$VRAM_WAIT_CEILING_MB" ]; then
+  echo "[run] VRAM busy (${used} MiB) — waiting up to ${VRAM_WAIT_SECS:-30}s for it to free..."
+  for _ in $(seq 1 "${VRAM_WAIT_SECS:-30}"); do
+    used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
+    used=${used:-99999}
+    [ "$used" -lt "$VRAM_WAIT_CEILING_MB" ] && break
+    sleep 1
+  done
+fi
+echo "[run] VRAM now ${used} MiB used"
+if [ "$used" -ge "${VRAM_WAIT_CEILING_MB}" ]; then
+  echo "[run] WARNING: other processes still hold VRAM:"
   nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader
 fi
 
@@ -247,17 +258,6 @@ fi
 # where the GPU is present but CUDA device assignment is contested (e.g. multi-user
 # host, container restarts, or driver/process conflicts).
 echo "[run] proceeding directly to server start"
-used=99999
-for _ in $(seq 1 60); do
-  used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | head -1)
-  [ "${used:-99999}" -lt 2000 ] && break
-  sleep 1
-done
-echo "[run] VRAM now ${used:-?} MiB used"
-if [ "${used:-99999}" -ge 2000 ]; then
-  echo "[run] WARNING: other processes still hold VRAM (idle conda jobs?):"
-  nvidia-smi --query-compute-apps=pid,used_memory --format=csv,noheader
-fi
 
 # Try to start seppia serve; on CUDA fallback, switch to harness mode
 if [ -n "$MODEL" ] && [ -f "$MODEL" ]; then
