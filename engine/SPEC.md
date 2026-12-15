@@ -157,8 +157,12 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
 - **Wave 1b — DONE:** `engine-tokenizer` crate: byte-level BPE (gpt2/qwen4
   pre-tokenization), vocab from GGUF metadata, minimal chat renderer;
   encode/decode round-trips verified against the real 248k vocab.
-- **Wave 1c — next:** weight loading into the model graph + single-layer
-  forward correctness test (needs IQ4_XS dequant).
+- **Wave 1c — PARTIAL:** forward-compute core (`engine-forward`) proven by
+  property tests; DFlash2 BF16 real-weight layer-0 forward passing
+  determinism/finiteness/causality gates. Remaining: Qwen4 weight
+  dequant (see `QUANT_NOTES.md` — type-8 layout unresolved, five quant
+  types to implement from public format docs) + single-layer Qwen4
+  forward.
 - **Wave 2:** full transformer forward, sampling pipeline, non-streaming
   `/v1/chat/completions`.
 - **Wave 3:** paged KV + block tables, SSE streaming, continuous batching.
