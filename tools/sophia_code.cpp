@@ -2935,7 +2935,16 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
         st.log.push_back(Msg{"system", recap, ""});
         return "compacted";
     }
-    return "compaction failed";
+    // Recap LLM unavailable: still compact by keeping only the most recent
+    // history so the context actually shrinks (compaction really happens).
+    const std::size_t keep = std::min<std::size_t>(st.history.size(), 6);
+    st.history.erase(st.history.begin(), st.history.end() - keep);
+    st.ctx_tokens = 0;
+    st.log.push_back(Msg{"system",
+                         "compacted history locally (recap unavailable); kept the last " +
+                             std::to_string(keep) + " messages",
+                             ""});
+    return "compacted";
 }
 
 // Execute a context-menu item for ctx_tab.
