@@ -47,7 +47,7 @@ case "$CMD" in
     ;;
   -h|--help|help)
     echo "usage: ./run.sh [start|stop|restart]   (tunables live in the settings block below)"
-    echo "clients: sophia = C++ TUI (default) · sophia-rs = Rust headless client (rust/)"
+    echo "clients: sophia = Rust TUI (default) · sophia-cpp = legacy C++ TUI · rust/ = client sources"
     exit 0
     ;;
   *)
