@@ -33,6 +33,8 @@ This project is a **fork of seppia** with one direction of travel: push a **1,00
 
 ## Latest changes
 
+- **RSI milestone M0 — performance ledger:** `tools/rsi/` is live. Each workspace keeps its own SQLite ledger (`.sophia/rsi/<workspace-key>.sqlite`, git-ignored) of measurements and experiments: `rsi init`, `rsi measure`, `rsi experiment --hypothesis … --metric …`, `rsi frontier`, `rsi history`, `rsi show`. Verdicts are Pareto-gated (bench v3.3 + PPL quality gate + `perf_lint --strict` + `[seppia:perf:warn]`), with per-workspace intelligence that compounds as the ledger grows. Design, web verification, and roadmap: [docs/RSI_PROPOSAL.md](docs/RSI_PROPOSAL.md).
+- **Clickable tool activity rows:** tool calls in the transcript now expand on click to reveal full details — complete arguments (pretty-printed JSON) and captured tool output — instead of a 60-char truncated note. State persists across restarts with the session.
 - **Harness mode (no weights required):** `./run.sh` without local GGUF weights starts `sophia_harness` — an OpenAI-compatible proxy plus the built-in chat UI. The agent loop (`/v1/agent`) runs tools locally with the configured upstream model as the brain.
 - **Sophia code (sophiacode):** the `sophia` terminal client — streaming REPL, headless `-p` mode, server-side agent mode, slash commands. See [docs/SOPHIACODE.md](docs/SOPHIACODE.md).
 - **Models picker:** the top bar carries a **Models** button (before Connect). Pick a provider — Ollama (local), any OpenAI-compatible endpoint, or a saved custom provider — fetch its model list and apply; the selection persists in the harness config and survives restarts.

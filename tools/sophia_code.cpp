@@ -261,7 +261,7 @@ int repl(const Config& cfg, const std::string& resume_path) {
                 }
             } else if (name == "skills") {
                 const auto found = seppia::skills::load_skills(
-                    seppia::skills::default_dirs(std::filesystem::current_path()));
+                    seppia::skills::default_dirs(std::filesystem::current_path(), home_dir()));
                 if (found.empty()) {
                     puts("no skills found");
                 } else {
@@ -425,10 +425,14 @@ std::string logo_row(int r) {
 
 struct ToolUse {
     std::string name;
-    std::string note;   // short detail (command/path/etc.) shown when the group is expanded
+    std::string note;   // full detail (command/path/etc.); the summary row truncates for display
     std::string stats;  // "+A -D" line-change summary for file-modifying tools
+    std::string args;   // full tool arguments (raw JSON); shown when the row is clicked open
+    std::string result; // tool output (capped); shown when the row is clicked open
     bool ok = false;
     bool done = false;
+    bool expanded = false;    // click the row to reveal full args/result detail
+    bool has_result = false;  // a tool_result arrived (vs. never captured / restored session)
 };
 struct Msg {
     std::string role;  // user | assistant | system | error
@@ -436,6 +440,8 @@ struct Msg {
     std::string meta;
     std::string reasoning;      // model thinking/reasoning trail (rendered collapsibly)
     bool think_open = false;    // collapsed by default; expanded by clicking the "Thought" header
+    double think_t0 = 0;        // steady-clock s when reasoning began (0 = no reasoning yet)
+    double think_secs = 0;      // reasoning elapsed time; live while streaming, persisted on save
     std::vector<ToolUse> tools;   // tool calls this turn (rendered as an activity summary)
     bool tools_open = true;       // activity list open by default so the commands are visible
     // user-message attachments: "file:<path>", "clip:<payload>", "imagefile:<path>"
@@ -503,9 +509,13 @@ inline json msg_to_json(const Msg& m) {
     json tools = json::array();
     for (const auto& t : m.tools)
         tools.push_back(json{{"name", t.name}, {"note", t.note}, {"stats", t.stats},
-                             {"ok", t.ok},     {"done", t.done}});
+                             {"args", t.args}, {"result", t.result},
+                             {"ok", t.ok},     {"done", t.done},
+                             {"expanded", t.expanded},
+                             {"has_result", t.has_result}});
     return json{{"role", m.role},   {"text", m.text},        {"meta", m.meta},
                 {"reasoning", m.reasoning}, {"think_open", m.think_open},
+                {"think_secs", m.think_secs},
                 {"tools", tools}, {"tools_open", m.tools_open}, {"attachments", m.attachments}};
 }
 inline Msg msg_from_json(const json& j) {
@@ -515,6 +525,7 @@ inline Msg msg_from_json(const json& j) {
     m.meta = j.value("meta", std::string());
     m.reasoning = j.value("reasoning", std::string());
     m.think_open = j.value("think_open", false);
+    m.think_secs = j.value("think_secs", 0.0);
     if (j.contains("tools") && j["tools"].is_array())
         for (const auto& tj : j["tools"]) {
             ToolUse t;
@@ -523,6 +534,10 @@ inline Msg msg_from_json(const json& j) {
             t.stats = tj.value("stats", std::string());
             t.ok = tj.value("ok", false);
             t.done = tj.value("done", false);
+            t.args = tj.value("args", std::string());
+            t.result = tj.value("result", std::string());
+            t.expanded = tj.value("expanded", false);
+            t.has_result = tj.value("has_result", false);
             m.tools.push_back(t);
         }
     m.tools_open = j.value("tools_open", true);
@@ -842,21 +857,16 @@ std::string format_edit_diff(const std::string& path, const std::string& old_str
     return out;
 }
 
-// Short human-readable detail for a tool call (shown when an activity group is expanded).
+// Full human-readable detail for a tool call. The summary row truncates it for
+// display; the expanded detail and the persisted session keep the whole string.
 inline std::string tool_note(const json& parsed, const std::string& raw_args) {
     if (parsed.is_object()) {
         for (const char* key : {"command", "path", "file", "pattern", "query", "url"}) {
             const auto it = parsed.find(key);
-            if (it != parsed.end() && it->is_string()) {
-                std::string s = it->get<std::string>();
-                if (s.size() > 60) s = s.substr(0, 60) + "…";
-                return s;
-            }
+            if (it != parsed.end() && it->is_string()) return it->get<std::string>();
         }
     }
-    std::string s = raw_args;
-    if (s.size() > 60) s = s.substr(0, 60) + "…";
-    return s;
+    return raw_args;
 }
 
 // Map server tool names to short opencode-style labels shown in the activity feed.
@@ -1543,6 +1553,7 @@ struct TuiRef {
     std::vector<std::pair<int, int>>& thought_rows;
     std::vector<std::pair<int, int>>& slash_rows;  // (screen row, slash-match idx) clickable '/' menu rows
     std::vector<std::pair<int, int>>& activity_rows;
+    std::vector<std::array<int, 3>>& tool_rows;  // (screen row, msg idx, tool idx) clickable tool rows
     std::vector<std::pair<int, int>>& user_rows;
     std::vector<std::pair<int, std::string>>& code_rows;
     std::vector<std::array<int, 4>>& copy_rows;
@@ -1596,6 +1607,7 @@ struct TuiRef {
     Size& sz;
     const std::string& launch_cwd;  // fallback workspace for tabs with no saved cwd
     std::function<void()>& redraw;  // repaint hook for the extracted stream/command helpers
+    long rendered_lines = -1;  // lines rendered in the previous draw; -1 = invalid (tab switch)
 };
 
     const std::vector<std::pair<std::string, std::string>> pal_cmds = {
@@ -1640,6 +1652,7 @@ void draw_screen(TuiRef& r) {
     auto& thought_rows = r.thought_rows;
     auto& slash_rows = r.slash_rows;
     auto& activity_rows = r.activity_rows;
+    auto& tool_rows = r.tool_rows;
     auto& user_rows = r.user_rows;
     auto& code_rows = r.code_rows;
     auto& copy_rows = r.copy_rows;
@@ -2064,6 +2077,7 @@ void draw_screen(TuiRef& r) {
         std::vector<std::string> lines;
         std::vector<std::pair<int, int>> thought_hdrs;   // (line index, msg index) of "Thought" headers
         std::vector<std::pair<int, int>> activity_hdrs;  // (line index, msg idx) of activity summaries
+        std::vector<std::array<int, 3>> tool_hdrs;       // (line index, msg idx, tool idx) of tool rows
         std::vector<std::pair<int, int>> copy_hdrs;     // (line index, msg idx) of "[ copy ]" pills
         std::vector<std::pair<int, int>> user_hdrs;    // (line index, msg idx) of sent user messages
         std::vector<std::pair<int, std::string>> code_hdrs;  // (line index, block key) of code-view toggles
@@ -2180,8 +2194,15 @@ void draw_screen(TuiRef& r) {
             } else {
                 if (!m.reasoning.empty()) {
                     thought_hdrs.push_back({(int)lines.size(), (int)mi});
+                    std::string dur;
+                    if (m.think_secs >= 0.05) {
+                        char buf[24];
+                        if (m.think_secs < 10.0) std::snprintf(buf, sizeof buf, " · %.1fs", m.think_secs);
+                        else std::snprintf(buf, sizeof buf, " · %.0fs", m.think_secs);
+                        dur = std::string(C::muted) + buf + C::reset;
+                    }
                     lines.push_back(std::string(C::label) + (m.think_open ? "▾" : "▸") +
-                                    " Thought" + C::reset);
+                                    " Thought" + C::reset + dur);
                     if (m.think_open) {
                         // preserve the reasoning's line/paragraph structure: wrap each
                         // source line on its own and keep blank lines as breaks — wrap()
@@ -2201,8 +2222,9 @@ void draw_screen(TuiRef& r) {
                 }
                 if (!m.tools.empty()) {
                     // keep a blank line above the activity cards so they don't butt
-                    // against the prose that precedes them
-                    if (!lines.empty()) lines.push_back("");
+                    // against the prose that precedes them — but never stack blanks
+                    // when the previous message already ended on one
+                    if (!lines.empty() && !lines.back().empty()) lines.push_back("");
                     activity_hdrs.push_back({(int)lines.size(), (int)mi});
                     int n_read = 0, n_cmd = 0, n_edit = 0, n_tool = 0;
                     for (const auto& t : m.tools) {
@@ -2235,20 +2257,74 @@ void draw_screen(TuiRef& r) {
                     lines.push_back(std::string(C::label) + (m.tools_open ? "−" : "+") + " " +
                                     label + C::reset);
                     if (m.tools_open) {
+                        const std::string pad = std::string(C::dim) + "        " + C::reset;
                         for (std::size_t ti = 0; ti < m.tools.size(); ++ti) {
                             const auto& t = m.tools[ti];
                             const char* mark = t.done ? (t.ok ? "✓" : "✗") : "…";
                             std::string row = std::string(C::dim) + "  " + mark + "  " + C::reset +
                                               std::string(C::secondary) + tool_display(t.name) +
                                               C::reset;
-                            if (!t.note.empty())
-                                row += "  " + std::string(C::text) + t.note + C::reset;
+                            if (!t.note.empty()) {
+                                std::string note = t.note;
+                                if (note.size() > 60) note = note.substr(0, 60) + "…";
+                                row += "  " + std::string(C::text) + note + C::reset;
+                            }
                             if (!t.stats.empty()) row += "  " + color_stats(t.stats);
+                            tool_hdrs.push_back({(int)lines.size(), (int)mi, (int)ti});
                             lines.push_back(row);
+                            if (!t.expanded) continue;
+                            auto push_detail = [&](const char* label, const std::string& body) {
+                                if (body.empty()) return;
+                                bool first = true;
+                                std::size_t pos = 0;
+                                while (true) {
+                                    const std::size_t nl = body.find('\n', pos);
+                                    const std::string seg = body.substr(
+                                        pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                                    pos = nl == std::string::npos ? body.size() : nl + 1;
+                                    for (const auto& w : wrap(seg, main_w - 10)) {
+                                        std::string lbl(label);
+                                        lbl += ':';
+                                        while (lbl.size() < 8) lbl += ' ';
+                                        lines.push_back(pad + (first ? lbl : std::string(8, ' ')) +
+                                                        " " + std::string(C::muted) + w + C::reset);
+                                        first = false;
+                                    }
+                                    if (nl == std::string::npos) break;
+                                }
+                            };
+                            // always lead with the full command/detail string, then the
+                            // complete argument JSON (skipped when it adds nothing beyond
+                            // the cmd line, e.g. a bash call whose only arg is the command)
+                            push_detail("cmd", t.note);
+                            if (!t.args.empty()) {
+                                std::string args_body = t.args;
+                                bool redundant = false;
+                                if (const json ap = json::parse(t.args, nullptr, false);
+                                    ap.is_object() && ap.size() == 1 &&
+                                    ap.begin().value().is_string() &&
+                                    ap.begin().value().get<std::string>() == t.note)
+                                    redundant = true;
+                                if (!redundant) {
+                                    if (const json ap = json::parse(t.args, nullptr, false);
+                                        ap.is_object())
+                                        args_body = ap.dump(2);
+                                    push_detail("args", args_body);
+                                }
+                            }
+                            if (!t.done)
+                                push_detail("result", "(pending)");
+                            else if (!t.has_result)
+                                push_detail("result", "(result not captured)");
+                            else
+                                push_detail("result", t.result.empty()
+                                                        ? std::string("(no output)")
+                                                        : t.result);
                         }
                     }
                 }
-                if (!m.reasoning.empty() || !m.tools.empty())
+                if ((!m.reasoning.empty() || !m.tools.empty()) &&
+                    (lines.empty() || !lines.back().empty()))
                     lines.push_back("");  // keep the meta block clear of the response
                 {
                     // render markdown, then underline + click-enable any links in it.
@@ -2295,7 +2371,9 @@ void draw_screen(TuiRef& r) {
                     lines.push_back("");  // gap between the response and the inference details
                     lines.push_back(m.meta);
                 }
-                lines.push_back("");
+                // trailing gap, but never stacked: consecutive tool-only steps
+                // otherwise drift apart by several blank rows each
+                if (lines.empty() || !lines.back().empty()) lines.push_back("");
             }
         }
         // opencode-style "Thinking…" indicator at the bottom of the conversation:
@@ -2311,6 +2389,19 @@ void draw_screen(TuiRef& r) {
             lines.push_back("");
             lines.push_back("  " + std::string(C::green) + dot + C::reset + "  " +
                             std::string(C::muted) + think_label + C::reset);
+        }
+        // Keep the viewport stable while the user reads higher up: content added
+        // below (streaming tokens, expanded details) would otherwise drag the
+        // bottom-relative scroll along with it and the user's position "skips"
+        // past. Shift the scroll by the growth so their view stays put; scroll == 0
+        // (bottom) keeps following the stream — that's what "Jump to latest" re-engages.
+        {
+            const long nlines = (long)lines.size();
+            if (r.rendered_lines >= 0) {
+                const long delta = nlines - r.rendered_lines;
+                if (delta > 0 && scroll > 0) scroll += (int)delta;
+            }
+            r.rendered_lines = nlines;
         }
         // clamp scroll to the actual scrollable range so "Jump to latest" never
         // appears when all content already fits (wheel/page keys can set scroll
@@ -2331,6 +2422,11 @@ void draw_screen(TuiRef& r) {
         for (const auto& ah : activity_hdrs) {
             const int sr = ah.first - (int)start + 3;
             if (sr >= 3 && sr <= 2 + body_h) activity_rows.push_back({sr, ah.second});
+        }
+        tool_rows.clear();
+        for (const auto& th : tool_hdrs) {
+            const int sr = th[0] - (int)start + 3;
+            if (sr >= 3 && sr <= 2 + body_h) tool_rows.push_back({sr, th[1], th[2]});
         }
         user_rows.clear();
         for (const auto& uh : user_hdrs) {
@@ -2693,7 +2789,12 @@ void stream_apply_event(TuiRef& r, const std::string& ev, const json& obj) {
     } else if (ev == "delta") {
         const std::string rc = obj.value("reasoning", std::string());
         if (!rc.empty()) {
-            st.log.back().reasoning += rc;
+            Msg& m = st.log.back();
+            const double now = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (m.think_t0 <= 0) m.think_t0 = now;
+            m.think_secs = now - m.think_t0;
+            m.reasoning += rc;
             r.busy_status = "Thinking…";
         }
         const std::string content = obj.value("content", std::string());
@@ -2716,11 +2817,17 @@ void stream_apply_event(TuiRef& r, const std::string& ev, const json& obj) {
                                         start_line);
         }
         st.log.back().tools.push_back(ToolUse{tname, tool_note(parsed, targs),
-                                              tool_stats(tname, parsed), false, false});
+                                              tool_stats(tname, parsed), targs, std::string(),
+                                              false, false, false});
     } else if (ev == "tool_result") {
         if (!st.log.back().tools.empty()) {
-            st.log.back().tools.back().ok = obj.value("ok", false);
-            st.log.back().tools.back().done = true;
+            auto& t = st.log.back().tools.back();
+            t.ok = obj.value("ok", false);
+            t.done = true;
+            t.has_result = true;
+            std::string out = obj.value("output", std::string());
+            if (out.size() > 8192) out = out.substr(0, 8192) + "\n…(truncated)";
+            t.result = std::move(out);
         }
     } else if (ev == "error") {
         st.log.back().text += "\nerror: " + obj.value("message", std::string("?")) + "\n";
@@ -2867,6 +2974,7 @@ void tab_load(TuiRef& r) {
     st.caret = t.caret;
     st.pastes = t.pastes;
     r.scroll = t.scroll;
+    r.rendered_lines = -1;  // re-baseline the draw delta for the newly-loaded tab
     st.plan_mode = t.plan_mode;
     st.ctx_tokens = t.ctx_tokens;
     st.cwd = t.cwd.empty() ? r.launch_cwd : t.cwd;
@@ -3223,7 +3331,7 @@ bool run_command(TuiRef& r, const std::string& name, const std::string& arg) {
         out = std::string("mode: ") + (st.plan_mode ? "plan" : "build");
     } else if (name == "skills") {
         const auto found = seppia::skills::load_skills(
-            seppia::skills::default_dirs(std::filesystem::current_path()));
+            seppia::skills::default_dirs(std::filesystem::current_path(), home_dir()));
         if (found.empty()) out = "no skills found";
         else for (const auto& s : found) out += "  " + s.name + "  " + s.description + "\n";
     } else if (name == "save") {
@@ -3466,6 +3574,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
     std::vector<std::pair<int, int>> slash_rows;    // (screen row, slash-match idx) clickable '/' menu rows
     std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
+    std::vector<std::array<int, 3>> tool_rows;      // (screen row, msg idx, tool idx) of visible tool rows
     std::vector<std::pair<int, int>> user_rows;     // (screen row, msg idx) of sent user messages
     std::vector<std::pair<int, std::string>> code_rows;  // (screen row, block key) of code-view toggles
     // copy-button hit regions: {screen row, col start, col end, msg idx} of the "[ copy ]" pill
@@ -3520,7 +3629,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     auto last_draw = std::chrono::steady_clock::now();
     Size sz = term_size();
     std::function<void()> redraw_fn;  // repaint hook; assigned just after ref so it can capture it
-    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .slash_rows = slash_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .launch_cwd = launch_cwd, .redraw = redraw_fn};
+    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .slash_rows = slash_rows, .activity_rows = activity_rows, .tool_rows = tool_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .launch_cwd = launch_cwd, .redraw = redraw_fn};
     redraw_fn = [&last_draw, &ref]() {
         last_draw = std::chrono::steady_clock::now();
         draw_screen(ref);
@@ -4290,6 +4399,15 @@ int run(const Config& cfg, const std::string& resume_path) {
                     auto it = g_code_expanded.find(row.second);
                     if (it != g_code_expanded.end()) g_code_expanded.erase(it);
                     else g_code_expanded.insert(row.second);
+                    break;
+                }
+            }
+            // click an individual tool row to expand/collapse its full args/result detail
+            for (const auto& tr : tool_rows) {
+                if (tr[0] == k.my && tr[1] >= 0 && tr[1] < (int)st.log.size() &&
+                    tr[2] >= 0 && tr[2] < (int)st.log[(size_t)tr[1]].tools.size()) {
+                    auto& t = st.log[(size_t)tr[1]].tools[(size_t)tr[2]];
+                    t.expanded = !t.expanded;
                     break;
                 }
             }
