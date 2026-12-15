@@ -502,3 +502,53 @@ fn probe_expert_dtypes() {
         }
     }
 }
+
+/// Probe QSA attention tensors for layer 3 (a QSA layer).
+#[test]
+fn probe_qsa_tensors() {
+    let path = shard1();
+    if !path.exists() { eprintln!("SKIP"); return; }
+    let model = GgufModel::open(&[path.as_path()]).unwrap();
+    let mut found = 0usize;
+    for prefix in ["blk.3.attn_q", "blk.3.attn_k", "blk.3.attn_v", "blk.3.attn_o",
+                   "blk.3.attn_q_norm", "blk.3.attn_k_norm", "blk.3.qsa_",
+                   "blk.3.attn_sparse_", "blk.3.index_", "blk.3.score_",
+                   "blk.3.attn_q_norm", "blk.3.attn_k_norm"] {
+        for suffix in [".weight", ".weight_bf16", ".bias", "", ".weight_norm"] {
+            let name = format!("{prefix}{suffix}");
+            if let Some(t) = model.find(&name) {
+                eprintln!("{name}: dims={:?} type={:?}", t.dims, t.dtype);
+                found += 1;
+            }
+        }
+    }
+    eprintln!("found {found} tensors");
+}
+
+/// Time CPU QSA attention forward for layer 3 (to assess if GPU MoE + CPU attention is viable).
+#[test]
+fn time_cpu_qsa_attention() {
+    use std::time::Instant;
+    let path = shard1();
+    if !path.exists() { eprintln!("SKIP"); return; }
+    let model = GgufModel::open(&[path.as_path()]).unwrap();
+    
+    // Build config from GGUF metadata.
+    let cfg = Qwen4Config::from_metadata(model.metadata()).unwrap();
+    
+    // Load layer 3 weights.
+    let weights = crate::qwen4::weights::load_layer(&model, 3).unwrap();
+    
+    // Create random input (batch=1, seq_len=1 for decode).
+    let hidden = cfg.hidden_dim;
+    let mut x = vec![0.0f32; hidden];
+    for v in &mut x { *v = (rand::random::<f32>() - 0.5) * 2.0; }
+    
+    // Time forward.
+    let t0 = Instant::now();
+    let _y = weights.forward(&cfg, &x, None); // None = no KV cache (prefill-style)
+    let elapsed = t0.elapsed();
+    
+    eprintln!("CPU QSA layer 3 forward (prefill-style, seq_len=1): {elapsed:?}");
+    eprintln!("Throughput: {:.1} tok/s", 1.0 / elapsed.as_secs_f64());
+}

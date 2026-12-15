@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 engine-ffi = { path = "../engine-ffi" }
 engine-api = { path = "../engine-api" }
+engine-forward = { path = "../engine-forward" }
 engine-sampling = { path = "../engine-sampling" }
 engine-tokenizer = { path = "../engine-tokenizer" }
 serde_json = "1"

@@ -1,5 +1,6 @@
 mod config;
 mod demo;
+mod qwen4;
 mod scheduler;
 mod server;
 

@@ -16,6 +16,7 @@ use engine_sampling::{SamplerConfig, StopChecker};
 
 use super::config::EngineConfig;
 use crate::demo::{demo_detokenize, DemoBackend};
+use crate::qwen4::Qwen4Backend;
 
 const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -136,7 +137,7 @@ fn route(method: &str, path: &str, body: &[u8], cfg: &EngineConfig) -> (String, 
     }
 }
 
-fn chat_completions(body: &[u8], _cfg: &EngineConfig) -> (String, String, Vec<u8>) {
+fn chat_completions(body: &[u8], cfg: &EngineConfig) -> (String, String, Vec<u8>) {
     let req: ChatCompletionRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
@@ -185,14 +186,24 @@ fn chat_completions(body: &[u8], _cfg: &EngineConfig) -> (String, String, Vec<u8
 
     if req.stream {
         // SSE: stream chunks as tokens arrive.
-        let mut backend = DemoBackend::new();
+        let mut backend: Box<dyn engine_api::generate::ModelRunner> = if let Some(ref model_path) = cfg.model {
+            match Qwen4Backend::open(model_path) {
+                Ok(q) => Box::new(q),
+                Err(e) => {
+                    let msg = format!(r#"{{"error":{{"message":"failed to load model: {e}"}}}}"#);
+                    return ("500 Internal Server Error".into(), "application/json".into(), msg.into_bytes());
+                }
+            }
+        } else {
+            Box::new(DemoBackend::new())
+        };
         // We buffer the SSE events in memory then return them; true
         // incremental flush over this hand-rolled transport happens by
         // writing the whole event stream at once (Connection: close).
         let mut chunk_index = 0u32;
         let mut sse_body = String::new();
         let result = generate_with_prompt(
-            &mut backend,
+            &mut *backend,
             &prompt_tokens,
             &sampler_cfg,
             &stop,
@@ -231,9 +242,19 @@ fn chat_completions(body: &[u8], _cfg: &EngineConfig) -> (String, String, Vec<u8
             }
         }
     } else {
-        let mut backend = DemoBackend::new();
+        let mut backend: Box<dyn engine_api::generate::ModelRunner> = if let Some(ref model_path) = cfg.model {
+            match Qwen4Backend::open(model_path) {
+                Ok(q) => Box::new(q),
+                Err(e) => {
+                    let msg = format!(r#"{{"error":{{"message":"failed to load model: {e}"}}}}"#);
+                    return ("500 Internal Server Error".into(), "application/json".into(), msg.into_bytes());
+                }
+            }
+        } else {
+            Box::new(DemoBackend::new())
+        };
         match generate_with_prompt(
-            &mut backend,
+            &mut *backend,
             &prompt_tokens,
             &sampler_cfg,
             &stop,
