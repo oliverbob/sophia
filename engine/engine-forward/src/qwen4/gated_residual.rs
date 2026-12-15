@@ -37,6 +37,18 @@ fn silu(v: f32) -> f32 {
     v * sigmoid(v)
 }
 
+/// Mix `x` (`[hc_width]`) into a sublayer input only (no inject scales).
+/// Used by the final hyper-connection mixer, which has no inject weights.
+pub fn mix_only(
+    w: &GatedResidualWeights,
+    x: &[f32],
+    hidden_size: usize,
+    eps: f32,
+    mixed_out: &mut [f32],
+) {
+    mix_mixed(w, x, hidden_size, eps, mixed_out);
+}
+
 /// Mix `x` (`[hc_width]`) into a sublayer input plus per-stream inject
 /// scales. `mixed_out` must hold `hidden_size` values; the inject count is
 /// derived as `hc_width / hidden_size`.
@@ -48,23 +60,46 @@ pub fn mix(
     mixed_out: &mut [f32],
     inject_out: &mut [f32],
 ) {
+    mix_mixed(w, x, hidden_size, eps, mixed_out);
+    // Per-stream inject scales.
     let hc_width = x.len();
-    debug_assert_eq!(hc_width % hidden_size, 0);
     let hc_count = hc_width / hidden_size;
-    debug_assert_eq!(mixed_out.len(), hidden_size);
-    debug_assert_eq!(inject_out.len(), hc_count);
-
-    // 1. Grouped RMS norm with (1 + w) scaling.
     let mut normed = vec![0.0f32; hc_width];
+    grouped_norm(w, x, hidden_size, eps, &mut normed);
+    for g in 0..hc_count {
+        let row = &w.inject[g * hc_width..(g + 1) * hc_width];
+        let dot: f32 = row.iter().zip(&normed).map(|(&a, &n)| a * n).sum();
+        inject_out[g] = 2.0 * sigmoid(dot / hc_count as f32);
+    }
+}
+
+fn grouped_norm(w: &GatedResidualWeights, x: &[f32], hidden_size: usize, eps: f32, normed: &mut [f32]) {
+    let hc_count = x.len() / hidden_size;
     for g in 0..hc_count {
         let grp = &x[g * hidden_size..(g + 1) * hidden_size];
         let mean_sq = grp.iter().map(|&v| v * v).sum::<f32>() / hidden_size as f32;
         let inv = 1.0 / (mean_sq + eps).sqrt();
         for i in 0..hidden_size {
-            let idx = g * hidden_size + i;
-            normed[idx] = x[idx] * inv * (1.0 + w.norm[idx]);
+            normed[g * hidden_size + i] = x[g * hidden_size + i] * inv * (1.0 + w.norm[g * hidden_size + i]);
         }
     }
+}
+
+fn mix_mixed(
+    w: &GatedResidualWeights,
+    x: &[f32],
+    hidden_size: usize,
+    eps: f32,
+    mixed_out: &mut [f32],
+) {
+    let hc_width = x.len();
+    debug_assert_eq!(hc_width % hidden_size, 0);
+    let hc_count = hc_width / hidden_size;
+    debug_assert_eq!(mixed_out.len(), hidden_size);
+
+    // 1. Grouped RMS norm with (1 + w) scaling.
+    let mut normed = vec![0.0f32; hc_width];
+    grouped_norm(w, x, hidden_size, eps, &mut normed);
 
     // 2. Low-rank gate: silu(down @ normed / hc_count).
     let lowrank = w.down.len() / hc_width;
@@ -90,13 +125,6 @@ pub fn mix(
             acc += mixv[g * hidden_size + h] * normed[g * hidden_size + h];
         }
         mixed_out[h] = acc / hc_count as f32;
-    }
-
-    // 5. Per-stream inject scales.
-    for g in 0..hc_count {
-        let row = &w.inject[g * hc_width..(g + 1) * hc_width];
-        let dot: f32 = row.iter().zip(&normed).map(|(&a, &n)| a * n).sum();
-        inject_out[g] = 2.0 * sigmoid(dot / hc_count as f32);
     }
 }
 

@@ -102,6 +102,37 @@ current unfinished group's raw keys) implement per-token QSA decode;
 decode state for handoff. Equivalence tests prove prefill ≡ decode:
 layer 0 bit-exact (0.0), layer 3 max diff 7.2e-6 (fp ordering).
 
+## Model assembly + generation (Wave 2)
+
+`engine-forward/src/qwen4/model.rs` assembles the full pipeline exactly
+as the public reference does: token embedding → `hc_count`-wide residual
+(4 concatenated embedding copies) → decoder layers → final
+hyper-connection mixer (`output_hc_*`, mix-only, no inject) → LM head
+(`output.weight`). `Qwen4Model::open` + `prefill`/`decode_step`/
+`generate` drive it.
+
+**Memory architecture:** the GGUF shards stay mmap'd (OS page cache);
+each layer's weights are dequantized to f32 on demand and dropped after
+use, so only one layer (~3.3 GB) is resident plus the embedding/head
+(~2 GB each). Peak RSS stays far below the full f32 model (~140 GB),
+which would not fit. This is the quantized-resident / dequant-on-demand
+design; a follow-up can move to fused quantized matvec to avoid
+materializing f32 experts at all.
+
+**End-to-end proof:** `model_end_to_end_greedy` (ignored, ~2 min for a
+4-layer subset) assembles the model, prefills a prompt, and greedy-decodes
+— finite logits, valid tokens (135133 → 89123) on real weights. A full
+40-layer run is the same code path, only slower (scalar dequant is
+~14 s/layer visit; a full generate is tens of minutes).
+
+**Known gaps (documented, not silent):**
+- **PLE not implemented.** The real model injects hashed n-gram
+  embeddings at layer 1; that injection is absent, so layer 1 runs
+  without it and outputs are not reference-faithful until PLE lands.
+- **Speed.** Per-layer dequant + expert transpose is scalar; quantized
+  matvec / SIMD dequant is the follow-up that makes full-model
+  generation practical.
+
 ## Cross-validation harness (the correctness gate for this wave)
 
 Two harnesses compare the Rust forward against the public HF

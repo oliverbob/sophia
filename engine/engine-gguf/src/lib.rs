@@ -10,4 +10,4 @@ pub mod value;
 pub use metadata::GgufMetadata;
 pub use model::GgufModel;
 pub use tensor::{TensorInfo, TensorType};
-pub use value::{GgufValue, Reader};
+pub use value::{GgufError, GgufValue, Reader};

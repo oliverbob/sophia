@@ -172,8 +172,13 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
   OpenAI-compatible API surface (`engine-api`: types, SSE framing, decode
   loop) are done and tested; `engine-host` now serves `/healthz`,
   `/v1/models`, and `/v1/chat/completions` (JSON + SSE) end-to-end with a
-  clearly-labeled demo backend. Remaining: real Qwen4 backend (blocked on
-  dequant, see `QUANT_NOTES.md`) and continuous batching.
+  clearly-labeled demo backend. The Qwen4 model now assembles and
+  generates end-to-end on real weights (`qwen4::model::Qwen4Model`:
+  embed → layers → output HC → head; dequant-on-demand, one layer
+  resident) — proven on a layer subset with PLE stubbed. Remaining for
+  the real backend: PLE (layer-1 n-gram injection), full 40-layer
+  throughput (quantized matvec), `engine-host` wiring, continuous
+  batching.
 - **Wave 3:** paged KV + block tables, SSE streaming, continuous batching.
 - **Wave 4:** CUDA Graph capture/replay, L2 hints, pinned staging.
 - **Wave 5:** DFlash2 drafter + speculative decoding.

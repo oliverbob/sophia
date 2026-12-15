@@ -363,3 +363,78 @@ fn prefill_decode_equivalence_qsa_layer3() {
     }
     assert_prefill_decode_equivalent(3, 0x5EED03);
 }
+
+#[test]
+fn probe_top_level_dims() {
+    let path = shard1();
+    if !path.exists() { eprintln!("SKIP"); return; }
+    let model = GgufModel::open(&[path.as_path()]).unwrap();
+    for name in ["token_embd.weight", "output.weight", "output_hc_norm.weight",
+                 "output_hc_down.weight", "output_hc_up.weight"] {
+        match model.find(name) {
+            Some(t) => eprintln!("{name}: dims={:?} type={:?} numel={}", t.dims, t.dtype, t.numel),
+            None => eprintln!("{name}: MISSING"),
+        }
+    }
+}
+
+fn shard2() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
+}
+
+/// End-to-end: assemble the model over a subset of layers, prefill a prompt,
+/// and greedy-decode. Validates the full pipeline (embed → layers → output HC
+/// → head) yields finite logits and valid tokens on real weights.
+///
+/// Slow (dequantizes each layer on demand). Run manually:
+///   QWEN4_TEST_LAYERS=4 cargo test -p engine-forward --test qwen4_layer0 \
+///       model_end_to_end --release -- --ignored --nocapture
+#[test]
+#[ignore]
+fn model_end_to_end_greedy() {
+    use engine_forward::qwen4::model::Qwen4Model;
+    let s1 = shard1();
+    let s2 = shard2();
+    if !s1.exists() || !s2.exists() {
+        eprintln!("SKIP: model shards not found");
+        return;
+    }
+    let n_layers: usize = std::env::var("QWEN4_TEST_LAYERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+
+    let t0 = Instant::now();
+    let mut model =
+        Qwen4Model::open(&[s1.as_path(), s2.as_path()], Some(n_layers)).expect("open model");
+    eprintln!("opened model with {n_layers} layers in {:?}", t0.elapsed());
+
+    // A few valid vocab ids (vocab = 248320); any ids exercise the pipeline.
+    let prompt: Vec<u32> = vec![100, 200, 300, 300, 200];
+    let logits = model.prefill(&prompt).expect("prefill");
+    assert_eq!(logits.len(), 248320);
+    assert!(
+        logits.iter().all(|v| v.is_finite()),
+        "non-finite prefill logits"
+    );
+    let first = argmax(&logits);
+    eprintln!("prefill argmax token = {first}");
+
+    let l2 = model.decode_step(first).expect("decode_step");
+    assert!(l2.iter().all(|v| v.is_finite()), "non-finite decode logits");
+    let second = argmax(&l2);
+    assert!(second < 248320);
+    eprintln!("decode argmax token = {second}");
+    eprintln!("total elapsed: {:?}", t0.elapsed());
+}
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut best = 0usize;
+    for i in 1..v.len() {
+        if v[i] > v[best] {
+            best = i;
+        }
+    }
+    best as u32
+}

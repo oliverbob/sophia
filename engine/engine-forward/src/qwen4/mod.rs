@@ -10,6 +10,7 @@ pub mod config;
 pub mod deltanet;
 pub mod gated_residual;
 pub mod layer;
+pub mod model;
 pub mod moe;
 pub mod weights;
 
