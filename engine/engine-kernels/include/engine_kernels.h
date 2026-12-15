@@ -8,6 +8,11 @@ extern "C" {
 
 int engine_kernels_version(void);
 
+/* Wave G0: host entry points (ek_ = engine-kernels namespace; the engine_*
+ * names belong to the Rust provider surface in engine-ffi). */
+int ek_device_count(void);
+int ek_smoke(int *out);
+
 #ifdef __cplusplus
 }
 #endif

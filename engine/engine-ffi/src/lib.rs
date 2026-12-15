@@ -2,6 +2,8 @@
 //! Opaque handles only: Rust never touches CUstream / CUgraph / CUdeviceptr.
 //! Contract: engine/SPEC.md section 9.
 
+pub mod gpu;
+
 pub type StreamHandle = u64;
 pub type GraphHandle = u64;
 pub type DevicePtr = u64;

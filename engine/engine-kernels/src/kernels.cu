@@ -7,3 +7,26 @@ int engine_kernels_version(void) { return 1; }
 __global__ void engine_probe_kernel(int *out) {
     if (threadIdx.x == 0) out[0] = 42;
 }
+
+int ek_device_count(void) {
+    int n = 0;
+    return cudaGetDeviceCount(&n) == cudaSuccess ? n : -1;
+}
+
+/* Host round-trip: alloc -> launch probe -> copy back -> free. Proves the
+ * Rust -> CMake -> CUDA -> GPU -> Rust loop end to end. */
+int ek_smoke(int *out) {
+    int *d = nullptr;
+    if (cudaMalloc(&d, sizeof(int)) != cudaSuccess) return -1;
+    engine_probe_kernel<<<1, 1>>>(d);
+    cudaError_t err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) {
+        cudaFree(d);
+        return -2;
+    }
+    int v = -1;
+    cudaMemcpy(&v, d, sizeof(int), cudaMemcpyDeviceToHost);
+    cudaFree(d);
+    if (out != nullptr) *out = v;
+    return v == 42 ? 0 : -3;
+}
