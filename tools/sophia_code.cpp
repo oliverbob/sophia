@@ -3485,7 +3485,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                 const bool hit = q.empty()
                                     ? pass == 0
                                     : pass == 0 ? name.rfind(q, 0) == 0
-                                                          : name.find(q) != std::string::npos;
+                                                          : name.find(q) != std::string::npos && name.rfind(q, 0) != 0;
                 if (hit) out.push_back(e);
             }
         }
