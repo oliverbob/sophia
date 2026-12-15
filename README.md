@@ -9,7 +9,7 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 <p align="center"><i>Democratizing Vibe-coding on general hardware</i></p>
 
 <p align="center">
-  <b>Sophia</b> is authored by <b>Bob Reyes</b> — the Sophia CLI tools (harness + terminal client) are released under the <a href="#licenses">Sophia license</a>.
+  <b>Sophia</b> is authored by <b>Bob Reyes (Datu Gyud)</b> — the Sophia CLI tools (harness + terminal client) are released under the <a href="#licenses">Sophia license</a>.
 </p>
 
 <p align="center">
@@ -46,7 +46,7 @@ Prebuilt Linux and Windows releases target RTX 3090 `sm_86`, RTX 4090 `sm_89`, a
 
 > [!IMPORTANT]
 > **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** in revenue/funding. Running `seppia` in production at **>= $1M** or offering a **hosted inference API**?
-> **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Enterprise Licensing](ENTERPRISE.md) · [BUSL-1.1](LICENSE)
+> **[gintocorp@gmail.com](mailto:gintocorp@gmail.com)** · [Enterprise Licensing](ENTERPRISE.md) · [BUSL-1.1](LICENSE)
 
 <p align="center">
   <img alt="seppia streaming Qwen4-35B-A3B UD-IQ4_XS with 1M context, DFlash2, and live telemetry HUD at 804.2 tok/s in 1x real-time on one 24 GiB RTX 4090" src="docs/assets/seppia-demo-qwen4-1m-804tps-41ms.gif" width="100%">
@@ -482,7 +482,6 @@ Both are BUSL-1.1 and share the same terms:
 
 Running open LLMs or MoE models in production and need a commercial license or direct engineering support?
 
-- **Email:** [enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)
-- **Book a licensing call:** [calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)
+- **Email:** [gintocorp@gmail.com](mailto:gintocorp@gmail.com)
 
-Built by Sfumato AI at [sfumato-ai/seppia](https://github.com/sfumato-ai/seppia).
+Sophia is built by **Bob Reyes (Datu Gyud)**; the underlying seppia engine is built by [Sfumato AI](https://github.com/sfumato-ai/seppia).
