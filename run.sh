@@ -47,6 +47,7 @@ case "$CMD" in
     ;;
   -h|--help|help)
     echo "usage: ./run.sh [start|stop|restart]   (tunables live in the settings block below)"
+    echo "clients: sophia = C++ TUI (default) · sophia-rs = Rust headless client (rust/)"
     exit 0
     ;;
   *)
@@ -130,6 +131,30 @@ MODEL="./Qwen4-35B-A3B/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
 DRAFTER_PATH="./Qwen4-35B-A3B/DFlash2"
 
 # ─── settings end ────────────────────────────────────────────────────────────
+
+# Ensure the Rust client (sophia-rs) is built and installed so the Rust track
+# is available from a shell after this script runs. The C++ TUI (`sophia`) is
+# still installed below until the Rust REPL/TUI lands (rust/README.md phases
+# 2-3) — flipping the `sophia` name now would leave no interactive client.
+ensure_rust_cli() {
+  if command -v sophia-rs >/dev/null 2>&1; then return 0; fi
+  command -v cargo >/dev/null 2>&1 || export PATH="$HOME/.cargo/bin:$PATH"
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "[run] NOTE: cargo not found — skipping sophia-rs install (rust/README.md)"
+    return 0
+  fi
+  if ! (cd rust && cargo build --release -p sophia-cli >/dev/null 2>&1); then
+    echo "[run] WARNING: sophia-rs build failed" >&2
+    return 0
+  fi
+  mkdir -p "$HOME/.local/bin"
+  cp -f rust/target/release/sophia-rs "$HOME/.local/bin/sophia-rs"
+  if [ -w /usr/local/bin ] && [ ! -e /usr/local/bin/sophia-rs ]; then
+    ln -s "$HOME/.local/bin/sophia-rs" /usr/local/bin/sophia-rs 2>/dev/null
+  fi
+  echo "[run] installed sophia-rs (Rust client) into ~/.local/bin"
+}
+ensure_rust_cli
 
 # Ensure the sophia CLI (sophia code / sophiacode) is installed so `sophia` works
 # from a shell after this script runs: PATH first, then ~/.local/bin, then any
