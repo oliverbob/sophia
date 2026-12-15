@@ -74,42 +74,50 @@ implementation wave; open questions are listed at the end.
 
 ## Status of the open questions (updated)
 
-1. **Gated Q** — resolved by the public config/code: `attn_q` holds, per
-   head, 256 query values then 256 gate values (interleaved per head);
-   output × sigmoid(gate) before o_proj. Lands with the QSA wave.
+1. **Gated Q** — RESOLVED: implemented in `attention.rs` (per-head q|gate
+   split, sigmoid gate on the attention output) and xval-verified.
 2. **Recurrent layer math** — RESOLVED: implemented in
    `engine-forward/src/qwen4/deltanet.rs` and cross-validated against
    the public HF `qwen4_moe` reference (see below).
 3. **Hyper-connection composition** — RESOLVED: implemented in
    `gated_residual.rs` (grouped RMSNorm with 1+w, low-rank sigmoid gate,
-   2·sigmoid inject) and cross-validated.
-4. **PLE flow** — open (layer 1; not needed for layer 0). Public spec:
-   16 hashed n-gram lookups (8 bigram + 8 trigram heads × 128 dim) from
-   the 160M-row table, gated projection + dilated depthwise conv.
-5. **Indexer use** — open (QSA wave). Public spec: 4 query heads × 1
-   shared key head (dim 128), block-4 key averaging, top-512 blocks
-   (2048 tokens) + unfinished tail.
-6. **MTP head** — open (MTP wave). Lives in `blk.40.*` (block_count 41 =
+   2·sigmoid inject) and xval-verified.
+4. **PLE flow** — OPEN (layer 1; needs the 20.5B-row table from shard 2 —
+   sparse row-gather design required). Public spec: 16 hashed n-gram
+   lookups (8 bigram + 8 trigram heads × 128 dim), gated projection +
+   dilated depthwise conv.
+5. **Indexer use** — RESOLVED: implemented + xval-verified with budget
+   pruning exercised (block-4 compression, relu-sum scoring, stable
+   top-group selection, unfinished-tail inclusion).
+6. **MTP head** — OPEN (MTP wave). Lives in `blk.40.*` (block_count 41 =
    40 decoder + 1 MTP).
-7. **RoPE sections** — open (QSA wave). Metadata: sections [11, 11, 10,
-   0] over 32 pairs, theta 1e7, partial rotary 64/256 dims.
+7. **RoPE sections** — RESOLVED: partial half-split rotary over the first
+   64 dims, 32 frequencies, theta 1e7; xval-verified. Text-only M-RoPE
+   grids coincide with the token index.
+
+**New open item — decode path:** `attention::prefill` covers prompt
+processing; per-token decode with a KV cache for QSA layers (and conv/
+recurrent state carry for DeltaNet layers) lands with the serving wave.
 
 ## Cross-validation harness (the correctness gate for this wave)
 
-`engine/tools/xval_qwen4_layer0.py` compares the Rust layer-0 forward
-against the public HF transformers `qwen4_moe` implementation using the
-real dequantized weights:
+Two harnesses compare the Rust forward against the public HF
+`qwen4_moe` reference using real dequantized weights:
 
-```
-cargo test -p engine-forward --test qwen4_layer0 dump_layer0 --release
-python3 engine/tools/xval_qwen4_layer0.py
-```
+- **Layer 0 (Gated DeltaNet):** `cargo test -p engine-forward --test
+  qwen4_layer0 dump_layer0 --release` +
+  `python3 engine/tools/xval_qwen4_layer0.py` — max abs diff **7.9e-5**
+  over 8×8192 stream elements. PASS.
+- **Layer 3 (QSA full attention):** `cargo test -p engine-forward --test
+  qwen4_layer0 dump_layer3 --release` +
+  `python3 engine/tools/xval_qwen4_layer3.py` — max abs diff **3.9e-5**
+  over 100×8192 stream elements, with indexer budget reduced to 64 so
+  group-selection pruning is exercised. PASS.
 
-Result: **max abs diff 7.9e-5** over 8 tokens × 8192 stream elements
-(fp32 accumulation-order noise) — PASS. This validates every ordering
-assumption: `ssm_beta_alpha` = b|a, `attn_qkv_gate` = q|k|v|z, conv
-orientation, the delta-rule recurrence, gated norm, HC mixing, MoE
-routing, and the layer composition.
+Both validate every ordering assumption: `ssm_beta_alpha` = b|a,
+`attn_qkv_gate` = q|k|v|z, `attn_q` = per-head q|gate, conv orientation,
+the delta-rule recurrence, indexer compression/selection, gated norms,
+HC mixing, MoE routing, and the layer compositions.
 
 ## Weight access status
 

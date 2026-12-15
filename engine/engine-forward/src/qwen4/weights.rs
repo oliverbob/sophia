@@ -9,7 +9,8 @@
 
 use engine_gguf::GgufModel;
 
-use crate::qwen4::config::Qwen4Config;
+use crate::qwen4::attention::QsaWeights;
+use crate::qwen4::config::{LayerType, Qwen4Config};
 use crate::qwen4::deltanet::DeltaNetWeights;
 use crate::qwen4::gated_residual::GatedResidualWeights;
 use crate::qwen4::layer::Qwen4Layer;
@@ -131,43 +132,13 @@ pub fn load_layer(
     cfg: &Qwen4Config,
     layer: usize,
 ) -> Result<Qwen4Layer, LoadError> {
-    let num_v_heads = cfg.linear_num_value_heads;
-    let conv_dim = cfg.linear_key_dim() * 2 + cfg.linear_value_dim();
     let p = format!("blk.{layer}.");
 
-    // --- Gated DeltaNet input projections (fused q|k|v|z).
-    let qkv_rows = cfg.linear_key_dim() * 2 + cfg.linear_value_dim();
-    let qkv_z = tensor_t2(
-        model,
-        &format!("{p}attn_qkv_gate.weight"),
-        cfg.hidden_size,
-        qkv_rows + cfg.linear_value_dim(),
-    )?;
-    let in_proj_qkv = qkv_z[..qkv_rows * cfg.hidden_size].to_vec();
-    let in_proj_z = qkv_z[qkv_rows * cfg.hidden_size..].to_vec();
-
-    // beta|alpha fused projection.
-    let in_proj_ba = tensor_t2(model, &format!("{p}ssm_beta_alpha.weight"), cfg.hidden_size, 2 * num_v_heads)?;
-
-    // Depthwise causal conv over [q|k|v].
-    let conv = tensor_t2(model, &format!("{p}ssm_conv1d.weight"), cfg.linear_conv_kernel, conv_dim)?;
-
-    // 1-D DeltaNet parameters.
-    let a_log = tensor_1d(model, &format!("{p}ssm_a"), num_v_heads)?;
-    let dt_bias = tensor_1d(model, &format!("{p}ssm_dt.bias"), num_v_heads)?;
-    let norm = tensor_1d(model, &format!("{p}ssm_norm.weight"), cfg.linear_value_head_dim)?;
-    let out_proj = tensor_t2(model, &format!("{p}ssm_out.weight"), cfg.linear_value_dim(), cfg.hidden_size)?;
-
-    let deltanet = Some(DeltaNetWeights {
-        in_proj_qkv,
-        in_proj_z,
-        in_proj_ba,
-        conv,
-        a_log,
-        dt_bias,
-        norm,
-        out_proj,
-    });
+    // Mixer: Gated DeltaNet (Linear layers) or QSA (full-attention layers).
+    let (deltanet, qsa) = match cfg.layer_types[layer] {
+        LayerType::Linear => (Some(load_deltanet(model, cfg, &p)?), None),
+        LayerType::Full => (None, Some(load_qsa(model, cfg, &p)?)),
+    };
 
     // --- MoE.
     let router = tensor_t2(model, &format!("{p}ffn_gate_inp.weight"), cfg.hidden_size, cfg.num_experts)?;
@@ -239,6 +210,7 @@ pub fn load_layer(
         hc_attn,
         hc_ffn,
         deltanet,
+        qsa,
         moe,
     })
 }
@@ -267,5 +239,105 @@ fn load_hc(
         down,
         up,
         inject,
+    })
+}
+
+/// Load a Gated DeltaNet mixer's weights.
+fn load_deltanet(
+    model: &GgufModel,
+    cfg: &Qwen4Config,
+    p: &str,
+) -> Result<DeltaNetWeights, LoadError> {
+    let num_v_heads = cfg.linear_num_value_heads;
+    let conv_dim = cfg.linear_key_dim() * 2 + cfg.linear_value_dim();
+
+    // Input projections (fused q|k|v|z).
+    let qkv_rows = cfg.linear_key_dim() * 2 + cfg.linear_value_dim();
+    let qkv_z = tensor_t2(
+        model,
+        &format!("{p}attn_qkv_gate.weight"),
+        cfg.hidden_size,
+        qkv_rows + cfg.linear_value_dim(),
+    )?;
+    let qkv_rows = cfg.linear_key_dim() * 2 + cfg.linear_value_dim();
+    let in_proj_qkv = qkv_z[..qkv_rows * cfg.hidden_size].to_vec();
+    let in_proj_z = qkv_z[qkv_rows * cfg.hidden_size..].to_vec();
+
+    // beta|alpha fused projection.
+    let in_proj_ba =
+        tensor_t2(model, &format!("{p}ssm_beta_alpha.weight"), cfg.hidden_size, 2 * num_v_heads)?;
+
+    // Depthwise causal conv over [q|k|v].
+    let conv = tensor_t2(
+        model,
+        &format!("{p}ssm_conv1d.weight"),
+        cfg.linear_conv_kernel,
+        conv_dim,
+    )?;
+
+    // 1-D DeltaNet parameters.
+    let a_log = tensor_1d(model, &format!("{p}ssm_a"), num_v_heads)?;
+    let dt_bias = tensor_1d(model, &format!("{p}ssm_dt.bias"), num_v_heads)?;
+    let norm =
+        tensor_1d(model, &format!("{p}ssm_norm.weight"), cfg.linear_value_head_dim)?;
+    let out_proj = tensor_t2(
+        model,
+        &format!("{p}ssm_out.weight"),
+        cfg.linear_value_dim(),
+        cfg.hidden_size,
+    )?;
+
+    Ok(DeltaNetWeights {
+        in_proj_qkv,
+        in_proj_z,
+        in_proj_ba,
+        conv,
+        a_log,
+        dt_bias,
+        norm,
+        out_proj,
+    })
+}
+
+/// Load a Qwen Sparse Attention (QSA) mixer's weights.
+fn load_qsa(model: &GgufModel, cfg: &Qwen4Config, p: &str) -> Result<QsaWeights, LoadError> {
+    let head_dim = cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * head_dim;
+    let q_dim = cfg.num_attention_heads * head_dim;
+
+    let q = tensor_t2(model, &format!("{p}attn_q.weight"), cfg.hidden_size, q_dim * 2)?;
+    let k = tensor_t2(model, &format!("{p}attn_k.weight"), cfg.hidden_size, kv_dim)?;
+    let v = tensor_t2(model, &format!("{p}attn_v.weight"), cfg.hidden_size, kv_dim)?;
+    let o = tensor_t2(model, &format!("{p}attn_output.weight"), q_dim, cfg.hidden_size)?;
+    let q_norm = tensor_1d(model, &format!("{p}attn_q_norm.weight"), head_dim)?;
+    let k_norm = tensor_1d(model, &format!("{p}attn_k_norm.weight"), head_dim)?;
+    let indexer_q = tensor_t2(
+        model,
+        &format!("{p}indexer.q_proj.weight"),
+        cfg.hidden_size,
+        cfg.indexer_heads * cfg.indexer_head_dim,
+    )?;
+    let indexer_k = tensor_t2(
+        model,
+        &format!("{p}indexer.k_proj.weight"),
+        cfg.hidden_size,
+        cfg.indexer_head_dim,
+    )?;
+    let indexer_q_norm =
+        tensor_1d(model, &format!("{p}indexer.q_norm.weight"), cfg.indexer_head_dim)?;
+    let indexer_k_norm =
+        tensor_1d(model, &format!("{p}indexer.k_norm.weight"), cfg.indexer_head_dim)?;
+
+    Ok(QsaWeights {
+        q,
+        k,
+        v,
+        o,
+        q_norm,
+        k_norm,
+        indexer_q,
+        indexer_k,
+        indexer_q_norm,
+        indexer_k_norm,
     })
 }

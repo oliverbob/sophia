@@ -166,3 +166,116 @@ fn dump_layer0_for_crossval() {
     .unwrap();
     eprintln!("dumped cross-val artifacts to {}", out_dir.display());
 }
+
+/// Dump layer 3 (QSA full-attention layer) weights + prefill I/O for
+/// cross-validation. Uses a reduced indexer budget (64 tokens) so the
+/// group-selection/pruning path is exercised within a short sequence.
+#[test]
+fn dump_layer3_for_crossval() {
+    use engine_forward::qwen4::config::LayerType;
+
+    let path = shard1();
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+    let model = GgufModel::open(&[path.as_path()]).expect("open shard 1");
+    let embd = model.find("token_embd.weight").expect("token_embd");
+    let vocab = *embd.dims.last().expect("dims") as usize;
+    let mut cfg = Qwen4Config::from_metadata(model.metadata(), vocab).expect("config");
+    assert_eq!(cfg.layer_types[3], LayerType::Full);
+    cfg.indexer_budget = 64; // exercise pruning with T=100
+
+    let layer = weights::load_layer(&model, &cfg, 3).expect("load layer 3");
+    assert!(layer.qsa.is_some(), "layer 3 is a QSA layer");
+    assert!(layer.deltanet.is_none());
+
+    let out_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/qwen4-xval-l3");
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    let mut manifest = serde_json::Map::new();
+    let mut dump = |name: &str, shape: Vec<usize>, data: &[f32]| {
+        let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(out_dir.join(format!("{name}.bin")), &bytes).unwrap();
+        let mut entry = serde_json::Map::new();
+        entry.insert("file".into(), serde_json::json!(format!("{name}.bin")));
+        entry.insert("shape".into(), serde_json::json!(shape));
+        manifest.insert(name.into(), serde_json::Value::Object(entry));
+    };
+
+    let q = layer.qsa.as_ref().unwrap();
+    let h = cfg.hidden_size;
+    dump("qsa.q.weight", vec![8192, h], &q.q);
+    dump("qsa.k.weight", vec![512, h], &q.k);
+    dump("qsa.v.weight", vec![512, h], &q.v);
+    dump("qsa.o.weight", vec![h, 4096], &q.o);
+    dump("qsa.q_norm.weight", vec![256], &q.q_norm);
+    dump("qsa.k_norm.weight", vec![256], &q.k_norm);
+    dump("qsa.indexer.q_proj.weight", vec![512, h], &q.indexer_q);
+    dump("qsa.indexer.k_proj.weight", vec![128, h], &q.indexer_k);
+    dump("qsa.indexer.q_norm.weight", vec![128], &q.indexer_q_norm);
+    dump("qsa.indexer.k_norm.weight", vec![128], &q.indexer_k_norm);
+
+    let m = &layer.moe;
+    dump("moe.gate_up_proj", vec![256, 1024, h], &m.gate_up);
+    dump("moe.down_proj", vec![256, h, 512], &m.down);
+    dump("moe.router.weight", vec![256, h], &m.router);
+    dump("moe.shared_gate.weight", vec![512, h], &m.shared_gate);
+    dump("moe.shared_up.weight", vec![512, h], &m.shared_up);
+    dump("moe.shared_down.weight", vec![h, 512], &m.shared_down);
+    dump("moe.shared_scalar.weight", vec![1, h], &m.shared_scalar);
+
+    for (tag, hc) in [("attn", &layer.hc_attn), ("ffn", &layer.hc_ffn)] {
+        dump(&format!("hc_{tag}.norm.weight"), vec![8192], &hc.norm);
+        dump(&format!("hc_{tag}.down.weight"), vec![256, 8192], &hc.down);
+        dump(&format!("hc_{tag}.up.weight"), vec![8192, 256], &hc.up);
+        dump(&format!("hc_{tag}.inject.weight"), vec![4, 8192], &hc.inject);
+    }
+
+    // Prefill I/O: 100 tokens through the full layer.
+    const T: usize = 100;
+    let mut rng = Rng(0x1A3E);
+    let mut streams = vec![0.0f32; T * cfg.hc_width()];
+    for v in streams.iter_mut() {
+        *v = rng.next_f32() * 0.1;
+    }
+    dump("input_streams", vec![T, cfg.hc_width()], &streams);
+
+    let mut state = Qwen4LayerState::new(&cfg, layer.layer_type);
+    let mut work = streams.clone();
+    layer.prefill(&cfg, &mut state, &mut work);
+    assert!(work.iter().all(|v| v.is_finite()), "prefill produced non-finite");
+    dump("expected_outputs", vec![T, cfg.hc_width()], &work);
+
+    // Stage-by-stage debug dumps (HC mix → QSA → inject), mirroring
+    // Qwen4Layer::prefill, to localize any cross-val divergence.
+    {
+        use engine_forward::qwen4::{attention, gated_residual};
+        let hidden = cfg.hidden_size;
+        let hw = cfg.hc_width();
+        let mut mixed = vec![0.0f32; T * hidden];
+        let mut inject = vec![0.0f32; T * cfg.hc_count];
+        for token in 0..T {
+            gated_residual::mix(
+                &layer.hc_attn,
+                &streams[token * hw..(token + 1) * hw],
+                hidden,
+                cfg.rms_norm_eps,
+                &mut mixed[token * hidden..(token + 1) * hidden],
+                &mut inject[token * cfg.hc_count..(token + 1) * cfg.hc_count],
+            );
+        }
+        let mut mixer_out = vec![0.0f32; T * hidden];
+        attention::prefill(layer.qsa.as_ref().unwrap(), &cfg, &mixed, &mut mixer_out);
+        dump("dbg.mixed", vec![T, hidden], &mixed);
+        dump("dbg.inject", vec![T, cfg.hc_count], &inject);
+        dump("dbg.mixer_out", vec![T, hidden], &mixer_out);
+    }
+
+    std::fs::write(
+        out_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&serde_json::Value::Object(manifest)).unwrap(),
+    )
+    .unwrap();
+    eprintln!("dumped layer-3 cross-val artifacts to {}", out_dir.display());
+}

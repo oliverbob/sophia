@@ -5,6 +5,7 @@
 //! 2.0) cross-checked against the GGUF metadata and tensor shapes in the
 //! shards. No code or constants are taken from any other engine's source.
 
+pub mod attention;
 pub mod config;
 pub mod deltanet;
 pub mod gated_residual;
