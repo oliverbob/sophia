@@ -1318,8 +1318,30 @@ void ChatService::handle_agent(const httplib::Request& req, httplib::Response& r
                                                      {"content", tool_content}});
                     }
                 }
+                // Turn budget exhausted with no final answer: run one more
+                // tool-less turn so the user gets a written response instead of
+                // an empty stream (the client renders that as "(no response)").
+                std::string final_content;
+                {
+                    Json summary = Json{{"messages", *run_messages},
+                                        {"tools", Json::array()},
+                                        {"stream", false},
+                                        {"max_completion_tokens", k_turn_token_cap}};
+                    summary["messages"].push_back(
+                        Json{{"role", "user"},
+                             {"content",
+                              "You have reached the tool-call limit. Do not call any more tools; "
+                              "give your final answer to the user now from what you have found."}});
+                    if (!effort.empty()) summary["reasoning_effort"] = effort;
+                    const TurnOutcome so =
+                        run_turn(engines, summary, transport, call_counter, current_job, deadline);
+                    if (!so.timed_out && !so.failure.has_value()) final_content = so.completion.content;
+                }
                 log::emit("agent", "turns=" + std::to_string(turns_used) + " status=max_turns");
-                transport.event("done", Json{{"status", "max_turns"}, {"turns", max_turns}});
+                transport.event("done",
+                                Json{{"status", "max_turns"},
+                                     {"turns", max_turns},
+                                     {"content", final_content}});
                 return true;
             } catch (const ClientDisconnected&) {
                 scheduler_.withdraw(current_job);
