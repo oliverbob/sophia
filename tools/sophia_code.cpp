@@ -437,7 +437,7 @@ struct Msg {
     std::string reasoning;      // model thinking/reasoning trail (rendered collapsibly)
     bool think_open = false;    // collapsed by default; expanded by clicking the "Thought" header
     std::vector<ToolUse> tools;   // tool calls this turn (rendered as an activity summary)
-    bool tools_open = false;      // activity group expanded?
+    bool tools_open = true;       // activity list open by default so the commands are visible
     // user-message attachments: "file:<path>", "clip:<payload>", "imagefile:<path>"
     std::vector<std::string> attachments;
 };
@@ -525,7 +525,7 @@ inline Msg msg_from_json(const json& j) {
             t.done = tj.value("done", false);
             m.tools.push_back(t);
         }
-    m.tools_open = j.value("tools_open", false);
+    m.tools_open = j.value("tools_open", true);
     if (j.contains("attachments") && j["attachments"].is_array())
         m.attachments = j["attachments"].get<std::vector<std::string>>();
     return m;
