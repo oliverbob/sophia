@@ -34,6 +34,20 @@ int ek_dequant(int type_id, const void *w, float *out, long long numel);
 int ek_copy_h_to_d(void *dst, const void *h, size_t bytes);
 int ek_copy_d_to_h(void *dst, const void *src, size_t bytes);
 
+/* Wave G2: MoE (expert-contiguous transpose + grouped GEMM).
+ * ek_moe_transpose: dequantize expert-interleaved quantized weights
+ * [dim_in, dim_out, num_experts] into expert-contiguous f32
+ * [num_experts, dim_in, dim_out] (one-time at load). ek_moe_grouped_gemm:
+ * batched GEMM over routed tokens per expert using contiguous f32 weights
+ * and bf16 activations (mirrors seppia's bf16 dequant MMA path, but only
+ * routed experts' bytes are read). x/y are bf16 (passed as void* for the
+ * C ABI); tasks is an array of GemmTask on device. */
+int ek_moe_transpose(int type_id, const void *quant_w, float *f32_w,
+                     int dim_in, int dim_out, int num_experts);
+int ek_moe_grouped_gemm(const float *w_contig, const void *x, void *y,
+                        const void *tasks, int num_tasks,
+                        int dim_in, int dim_out);
+
 #ifdef __cplusplus
 }
 #endif

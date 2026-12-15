@@ -16,18 +16,18 @@
 namespace ek {
 
 /* f16 bits -> f32 (IEEE-exact, matches engine-quant's manual converter). */
-__device__ __forceinline__ float f16_to_f32(unsigned bits) {
+static __device__ __forceinline__ float f16_to_f32(unsigned bits) {
     __half_raw hr{static_cast<unsigned short>(bits)};
     return __half2float(__half(hr));
 }
 
 /* bf16 bits -> f32 (top 16 bits of an f32). */
-__device__ __forceinline__ float bf16_to_f32(unsigned bits) {
+static __device__ __forceinline__ float bf16_to_f32(unsigned bits) {
     return __uint_as_float(bits << 16);
 }
 
 /* e8m0 scale byte -> f32 (MXFP4). */
-__device__ __forceinline__ float e8m0_to_f32(unsigned byte) {
+static __device__ __forceinline__ float e8m0_to_f32(unsigned byte) {
     const unsigned f32_bits =
         byte < 2 ? (0x00200000u << byte) : ((byte - 1) << 23);
     return __uint_as_float(f32_bits);
@@ -35,14 +35,14 @@ __device__ __forceinline__ float e8m0_to_f32(unsigned byte) {
 
 /* IQ4_NL / IQ4_XS 16-entry codebook (same lattice-derived values as
  * engine-quant's const-compiled table; that table is unit-tested). */
-__device__ __forceinline__ float iq4nl_value(int idx) {
+static __device__ __forceinline__ float iq4nl_value(int idx) {
     constexpr int8_t LUT[16] = {-127, -104, -83,  -65, -49,  -35, -22, -10,
                                 1,    13,   25,   38,  53,   69,  89,  113};
     return static_cast<float>(LUT[idx & 15]);
 }
 
 /* MXFP4 codebook: magnitude bytes (LE), bit 3 = sign. */
-__device__ __forceinline__ float mxfp4_value(int idx) {
+static __device__ __forceinline__ float mxfp4_value(int idx) {
     constexpr uint64_t kMag = 0x0C08060403020100ull;
     const int u = idx & 15;
     const int m = static_cast<int>((kMag >> (8 * (u & 7))) & 0xFF);
@@ -52,7 +52,7 @@ __device__ __forceinline__ float mxfp4_value(int idx) {
 }
 
 /* K-quant sub-block scale/min (6-bit each) from the 12-byte packed array. */
-__device__ __forceinline__ void k4_scale_min(int j, const uint8_t* s,
+static __device__ __forceinline__ void k4_scale_min(int j, const uint8_t* s,
                                              int& sc, int& m) {
     if (j < 4) {
         sc = s[j] & 0x3F;
@@ -66,7 +66,7 @@ __device__ __forceinline__ void k4_scale_min(int j, const uint8_t* s,
 /* Eight nibble-half values: `rem` picks the half ({0,8} low, {16,24} high)
  * within the 16-byte group. Mirrors engine-quant's decode8_nibble_half. */
 template <typename Map>
-__device__ __forceinline__ void decode8_nibble_half(const uint8_t* qs, int rem,
+static __device__ __forceinline__ void decode8_nibble_half(const uint8_t* qs, int rem,
                                                     float scale, Map map,
                                                     float* out) {
     const bool hi = rem >= 16;
@@ -91,14 +91,14 @@ struct Mxfp4Map {
 
 /* ---- 32-weight window decoders ---- */
 
-__device__ void dequant_win_q8_0(const uint8_t* b, float* out) {
+static __device__ void dequant_win_q8_0(const uint8_t* b, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
 #pragma unroll
     for (int j = 0; j < 32; ++j)
         out[j] = static_cast<float>(static_cast<int8_t>(b[2 + j])) * d;
 }
 
-__device__ void dequant_win_q4_0(const uint8_t* b, float* out) {
+static __device__ void dequant_win_q4_0(const uint8_t* b, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
@@ -108,7 +108,7 @@ __device__ void dequant_win_q4_0(const uint8_t* b, float* out) {
     }
 }
 
-__device__ void dequant_win_q5_0(const uint8_t* b, float* out) {
+static __device__ void dequant_win_q5_0(const uint8_t* b, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
     const unsigned qh = unsigned(b[2]) | (unsigned(b[2 + 1]) << 8) |
                         (unsigned(b[4]) << 16) | (unsigned(b[5]) << 24);
@@ -123,7 +123,7 @@ __device__ void dequant_win_q5_0(const uint8_t* b, float* out) {
     }
 }
 
-__device__ void dequant_win_iq4_nl(const uint8_t* b, float* out) {
+static __device__ void dequant_win_iq4_nl(const uint8_t* b, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
 #pragma unroll
     for (int sub_k = 0; sub_k < 32; sub_k += 8) {
@@ -131,7 +131,7 @@ __device__ void dequant_win_iq4_nl(const uint8_t* b, float* out) {
     }
 }
 
-__device__ void dequant_win_mxfp4(const uint8_t* b, float* out) {
+static __device__ void dequant_win_mxfp4(const uint8_t* b, float* out) {
     const float d = e8m0_to_f32(b[0]);
 #pragma unroll
     for (int sub_k = 0; sub_k < 32; sub_k += 8) {
@@ -141,7 +141,7 @@ __device__ void dequant_win_mxfp4(const uint8_t* b, float* out) {
 
 /* Super-block formats: `sub` (0..7) selects the 32-weight window. */
 
-__device__ void dequant_win_q4_k(const uint8_t* b, int sub, float* out) {
+static __device__ void dequant_win_q4_k(const uint8_t* b, int sub, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
     const float dmin = f16_to_f32(unsigned(b[2]) | (unsigned(b[2 + 1]) << 8));
     const int base = sub << 5;
@@ -163,7 +163,7 @@ __device__ void dequant_win_q4_k(const uint8_t* b, int sub, float* out) {
     }
 }
 
-__device__ void dequant_win_q5_k(const uint8_t* b, int sub, float* out) {
+static __device__ void dequant_win_q5_k(const uint8_t* b, int sub, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
     const float dmin = f16_to_f32(unsigned(b[2]) | (unsigned(b[2 + 1]) << 8));
     const int base = sub << 5;
@@ -187,7 +187,7 @@ __device__ void dequant_win_q5_k(const uint8_t* b, int sub, float* out) {
     }
 }
 
-__device__ void dequant_win_q6_k(const uint8_t* b, int sub, float* out) {
+static __device__ void dequant_win_q6_k(const uint8_t* b, int sub, float* out) {
     const float d = f16_to_f32(unsigned(b[208]) | (unsigned(b[209]) << 8));
     const int base = sub << 5;
     for (int sk = base; sk < base + 32; sk += 8) {
@@ -211,7 +211,7 @@ __device__ void dequant_win_q6_k(const uint8_t* b, int sub, float* out) {
     }
 }
 
-__device__ void dequant_win_iq4_xs(const uint8_t* b, int sub, float* out) {
+static __device__ void dequant_win_iq4_xs(const uint8_t* b, int sub, float* out) {
     const float d = f16_to_f32(unsigned(b[0]) | (unsigned(b[1]) << 8));
     const unsigned scales_h = unsigned(b[2]) | (unsigned(b[2 + 1]) << 8);
     const unsigned scales_l =
@@ -230,32 +230,32 @@ __device__ void dequant_win_iq4_xs(const uint8_t* b, int sub, float* out) {
 
 /* ---- whole-block decoders (thin loops over windows) ---- */
 
-__device__ void dequant_block_q8_0(const uint8_t* b, float* out) {
+static __device__ void dequant_block_q8_0(const uint8_t* b, float* out) {
     dequant_win_q8_0(b, out);
 }
-__device__ void dequant_block_q4_0(const uint8_t* b, float* out) {
+static __device__ void dequant_block_q4_0(const uint8_t* b, float* out) {
     dequant_win_q4_0(b, out);
 }
-__device__ void dequant_block_q5_0(const uint8_t* b, float* out) {
+static __device__ void dequant_block_q5_0(const uint8_t* b, float* out) {
     dequant_win_q5_0(b, out);
 }
-__device__ void dequant_block_iq4_nl(const uint8_t* b, float* out) {
+static __device__ void dequant_block_iq4_nl(const uint8_t* b, float* out) {
     dequant_win_iq4_nl(b, out);
 }
-__device__ void dequant_block_mxfp4(const uint8_t* b, float* out) {
+static __device__ void dequant_block_mxfp4(const uint8_t* b, float* out) {
     dequant_win_mxfp4(b, out);
 }
 
-__device__ void dequant_block_q4_k(const uint8_t* b, float* out) {
+static __device__ void dequant_block_q4_k(const uint8_t* b, float* out) {
     for (int s = 0; s < 8; ++s) dequant_win_q4_k(b, s, out + s * 32);
 }
-__device__ void dequant_block_q5_k(const uint8_t* b, float* out) {
+static __device__ void dequant_block_q5_k(const uint8_t* b, float* out) {
     for (int s = 0; s < 8; ++s) dequant_win_q5_k(b, s, out + s * 32);
 }
-__device__ void dequant_block_q6_k(const uint8_t* b, float* out) {
+static __device__ void dequant_block_q6_k(const uint8_t* b, float* out) {
     for (int s = 0; s < 8; ++s) dequant_win_q6_k(b, s, out + s * 32);
 }
-__device__ void dequant_block_iq4_xs(const uint8_t* b, float* out) {
+static __device__ void dequant_block_iq4_xs(const uint8_t* b, float* out) {
     for (int s = 0; s < 8; ++s) dequant_win_iq4_xs(b, s, out + s * 32);
 }
 
@@ -299,7 +299,7 @@ __host__ __device__ constexpr int dequant_block_bytes(int type_id) {
 /* Eight nibble-half values dotted with `x` (accumulating sibling of
  * decode8_nibble_half for fused dequant+dot). */
 template <typename Map>
-__device__ __forceinline__ float decode8_dot(const uint8_t* qs, int rem,
+static __device__ __forceinline__ float decode8_dot(const uint8_t* qs, int rem,
                                              float scale, Map map,
                                              const float* x) {
     const bool hi = rem >= 16;

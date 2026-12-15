@@ -438,3 +438,67 @@ fn argmax(v: &[f32]) -> u32 {
     }
     best as u32
 }
+
+/// Probe MoE / expert tensor shapes + config (no dequant, fast).
+#[test]
+fn probe_moe_shapes() {
+    let path = shard1();
+    if !path.exists() { eprintln!("SKIP"); return; }
+    let model = GgufModel::open(&[path.as_path()]).unwrap();
+    for name in [
+        "blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight", "blk.0.ffn_down_exps.weight",
+        "blk.0.ffn_gate.weight", "blk.0.ffn_up.weight", "blk.0.ffn_down.weight",
+        "blk.0.attn_q.weight", "blk.0.attn_k.weight", "blk.0.attn_v.weight", "blk.0.attn_o.weight",
+    ] {
+        match model.find(name) {
+            Some(t) => eprintln!("{name}: dims={:?} type={:?} numel={}", t.dims, t.dtype, t.numel),
+            None => eprintln!("{name}: MISSING"),
+        }
+    }
+}
+
+/// Probe layer type distribution across all 40 layers (fast, no dequant).
+#[test]
+fn probe_layer_types() {
+    let path = shard1();
+    if !path.exists() { eprintln!("SKIP"); return; }
+    let model = GgufModel::open(&[path.as_path()]).unwrap();
+    let mut moe = 0usize; let mut qsa = 0usize; let mut delta = 0usize; let mut other = 0usize;
+    for i in 0..40usize {
+        let has_gate = model.find(&format!("blk.{}.ffn_gate_exps.weight", i)).is_some();
+        let has_qsa = model.find(&format!("blk.{}.attn_q.weight", i)).is_some()
+            || model.find(&format!("blk.{}.attention.q.weight", i)).is_some();
+        let has_delta = model.find(&format!("blk.{}.dconv.weight", i)).is_some()
+            || model.find(&format!("blk.{}.delta_net.weight", i)).is_some();
+        if has_gate { moe += 1; }
+        else if has_qsa { qsa += 1; }
+        else if has_delta { delta += 1; }
+        else { other += 1; }
+    }
+    eprintln!("layers: moe={moe} qsa={qsa} delta={delta} other={other} total={}", moe+qsa+delta+other);
+    for i in 0..40usize {
+        let g = model.find(&format!("blk.{}.ffn_gate_exps.weight", i)).map(|_|"M").unwrap_or(".");
+        let q = model.find(&format!("blk.{}.attn_q.weight", i)).map(|_|"Q").or_else(|| model.find(&format!("blk.{}.attention.q.weight", i)).map(|_|"Q")).unwrap_or(".");
+        let d = model.find(&format!("blk.{}.dconv.weight", i)).map(|_|"D").or_else(|| model.find(&format!("blk.{}.delta_net.weight", i)).map(|_|"D")).unwrap_or(".");
+        eprint!("{i}:{g}{q}{d} ");
+        if i % 10 == 9 { eprintln!(); }
+    }
+    eprintln!();
+}
+
+/// Probe expert weight dtypes across layers (confirm uniform format).
+#[test]
+fn probe_expert_dtypes() {
+    let path = shard1();
+    if !path.exists() { eprintln!("SKIP"); return; }
+    let model = GgufModel::open(&[path.as_path()]).unwrap();
+    for li in [0usize, 1, 3, 7, 39] {
+        for name in ["ffn_gate_exps.weight","ffn_up_exps.weight","ffn_down_exps.weight"] {
+            let full = format!("blk.{}.{}", li, name);
+            match model.find(&full) {
+                Some(t) => eprintln!("L{li} {name}: {:?} numel={}", t.dtype, t.numel),
+                None => eprintln!("L{li} {name}: MISSING"),
+            }
+        }
+    }
+}

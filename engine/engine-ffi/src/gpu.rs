@@ -119,6 +119,75 @@ pub fn gemv(
     }
 }
 
+/// Per-expert GEMM task: route rows [row_start, row_start+row_count) to
+/// `expert`'s contiguous weight matrix.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GemmTask {
+    pub expert: i32,
+    pub row_start: i32,
+    pub row_count: i32,
+}
+
+/// Transpose expert-interleaved quantized weights to expert-contiguous f32.
+/// One-time cost at load; enables fast grouped GEMM at decode.
+pub fn moe_transpose(
+    type_id: i32,
+    quant_w: &DeviceBuf,
+    f32_w: &DeviceBuf,
+    dim_in: i32,
+    dim_out: i32,
+    num_experts: i32,
+) -> Result<(), i32> {
+    // SAFETY: quant_w spans dim_in*dim_out quant blocks; f32_w spans
+    // num_experts*dim_in*dim_out f32 values.
+    let rc = unsafe {
+        ek_moe_transpose(
+            type_id,
+            quant_w.ptr() as *const c_void,
+            f32_w.ptr() as *mut f32,
+            dim_in,
+            dim_out,
+            num_experts,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Batched grouped GEMM: for each task, x[rows, dim_in] × W_expert[dim_in,
+/// dim_out] → y[rows, dim_out]. x and y are bf16 (u16 arrays on the Rust
+/// side). w_contig is f32 expert-contiguous [num_experts, dim_in, dim_out].
+pub fn moe_grouped_gemm(
+    w_contig: &DeviceBuf,
+    x: &DeviceBuf,
+    y: &DeviceBuf,
+    tasks: &[GemmTask],
+    dim_in: i32,
+    dim_out: i32,
+) -> Result<(), i32> {
+    // SAFETY: device buffers span the declared ranges; tasks outlives the call.
+    let rc = unsafe {
+        ek_moe_grouped_gemm(
+            w_contig.ptr() as *const c_void,
+            x.ptr() as *const c_void,
+            y.ptr() as *mut c_void,
+            tasks.as_ptr() as *const c_void,
+            tasks.len() as i32,
+            dim_in,
+            dim_out,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 extern "C" {
     fn ek_device_count() -> i32;
     fn ek_smoke(out: *mut i32) -> i32;
@@ -134,5 +203,22 @@ extern "C" {
         y: *mut f32,
         out_dim: i32,
         in_dim: i32,
+    ) -> i32;
+    fn ek_moe_transpose(
+        type_id: i32,
+        quant_w: *const c_void,
+        f32_w: *mut f32,
+        dim_in: i32,
+        dim_out: i32,
+        num_experts: i32,
+    ) -> i32;
+    fn ek_moe_grouped_gemm(
+        w_contig: *const c_void,
+        x: *const c_void,
+        y: *mut c_void,
+        tasks: *const c_void,
+        num_tasks: i32,
+        dim_in: i32,
+        dim_out: i32,
     ) -> i32;
 }
