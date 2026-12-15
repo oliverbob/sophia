@@ -1,0 +1,10 @@
+[package]
+name = "engine-infer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-api = { path = "../engine-api" }
+engine-forward = { path = "../engine-forward" }
+engine-kv = { path = "../engine-kv" }
+engine-sampling = { path = "../engine-sampling" }

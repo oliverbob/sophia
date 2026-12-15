@@ -38,6 +38,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-infer"
+version = "0.1.0"
+dependencies = [
+ "engine-api",
+ "engine-forward",
+ "engine-kv",
+ "engine-sampling",
+]
+
+[[package]]
 name = "engine-kv"
 version = "0.1.0"
 
