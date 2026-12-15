@@ -69,6 +69,26 @@ int ek_hc_norm_down(const float *x, const float *norm_w, const float *down_w,
 int ek_hc_up_mix(const float *normed, const float *low, const float *up_w,
                  float *mixed_out, int hidden, int hc_count, int lowrank);
 
+/* Wave G3: Gated DeltaNet decode. ek_gemv_inout computes y[o] = sum_i
+ * W[i, o] * x[i] with W f32 [in_dim, out_dim] row-major (the GGUF
+ * projection layout); isplit > 1 splits the input dim across CTAs with
+ * atomic accumulation (caller must zero y first, e.g. via ek_memset_f32).
+ * ek_gdn_conv: causal depthwise conv + SiLU over [q|k|v] with per-channel
+ * history, plus per-head beta / exp(decay) gates. ek_gdn_recur: per value
+ * head, the delta-rule state update + gated RMS norm into `core_out`. */
+int ek_gemv_inout(const float *w, const float *x, float *y, int in_dim,
+                  int out_dim, int isplit);
+int ek_gdn_conv(const float *qkv, const float *conv_w, float *hist,
+                float *conv_out, const float *ba, const float *a_log,
+                const float *dt_bias, float *beta_out, float *d_exp_out,
+                int conv_dim, int kernel, int num_v_heads);
+int ek_gdn_recur(const float *conv_out, const float *beta,
+                 const float *d_exp, const float *norm_w, const float *qkv,
+                 float *state, float *core_out, int z_offset, int key_dim,
+                 int num_v_heads, int k_head_dim, int v_head_dim, int ratio,
+                 float qk_scale, float eps);
+int ek_memset_f32(float *ptr, long long count);
+
 #ifdef __cplusplus
 }
 #endif

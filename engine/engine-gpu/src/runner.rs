@@ -459,6 +459,217 @@ impl GpuRunner {
         Ok(())
     }
 
+    /// Load one Gated DeltaNet mixer (layer `idx`) with fresh zeroed state.
+    pub fn load_gdn(&self, idx: usize) -> Result<GdnLayer, GpuError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let key_dim = cfg.linear_key_dim();
+        let value_dim = cfg.linear_value_dim();
+        let conv_dim = key_dim * 2 + value_dim;
+        let k_head_dim = cfg.linear_key_head_dim;
+        let v_head_dim = cfg.linear_value_head_dim;
+        let num_k_heads = cfg.linear_num_key_heads;
+        let num_v_heads = cfg.linear_num_value_heads;
+        let kernel = cfg.linear_conv_kernel;
+        let ratio = num_v_heads / num_k_heads;
+        let qk_scale = 1.0 / (k_head_dim as f32).sqrt();
+        let p = format!("blk.{idx}.");
+
+        // Projections: raw GGUF layout is [in, out], matching the kernels.
+        let qkv_w = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_qkv_gate.weight"),
+            hidden * (conv_dim + value_dim),
+        )?)?;
+        let ba_w = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}ssm_beta_alpha.weight"),
+            hidden * 2 * num_v_heads,
+        )?)?;
+        let out_w = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}ssm_out.weight"),
+            value_dim * hidden,
+        )?)?;
+
+        // Conv weights: GGUF [kernel, conv_dim] -> [conv_dim, kernel].
+        let conv_raw =
+            self.dequant_tensor(&format!("{p}ssm_conv1d.weight"), kernel * conv_dim)?;
+        let mut conv_w = vec![0.0f32; conv_dim * kernel];
+        for c in 0..conv_dim {
+            for t in 0..kernel {
+                conv_w[c * kernel + t] = conv_raw[t * conv_dim + c];
+            }
+        }
+        let conv_w = self.upload_f32(&conv_w)?;
+
+        let a_log =
+            self.upload_f32(&self.dequant_tensor(&format!("{p}ssm_a"), num_v_heads)?)?;
+        let dt_bias = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}ssm_dt.bias"),
+            num_v_heads,
+        )?)?;
+        let norm_w = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}ssm_norm.weight"),
+            v_head_dim,
+        )?)?;
+
+        // Zeroed state + workspaces.
+        let conv_hist = DeviceBuf::new(conv_dim * (kernel - 1) * 4).ok_or(GpuError::Oom)?;
+        gpu::memset_f32(&conv_hist, (conv_dim * (kernel - 1)) as i64)
+            .map_err(GpuError::Cuda)?;
+        let recurrent =
+            DeviceBuf::new(num_v_heads * k_head_dim * v_head_dim * 4).ok_or(GpuError::Oom)?;
+        gpu::memset_f32(&recurrent, (num_v_heads * k_head_dim * v_head_dim) as i64)
+            .map_err(GpuError::Cuda)?;
+
+        let ws = |n: usize| -> Result<DeviceBuf, GpuError> {
+            DeviceBuf::new(n * 4).ok_or(GpuError::Oom)
+        };
+        let dev_x = ws(hidden)?;
+        let qkv_y = ws(conv_dim + value_dim)?;
+        let ba_y = ws(2 * num_v_heads)?;
+        let conv_out = ws(conv_dim)?;
+        let beta = ws(num_v_heads)?;
+        let d_exp = ws(num_v_heads)?;
+        let core = ws(value_dim)?;
+        let out_y = ws(hidden)?;
+
+        Ok(GdnLayer {
+            qkv_w,
+            ba_w,
+            conv_w,
+            a_log,
+            dt_bias,
+            norm_w,
+            out_w,
+            conv_hist,
+            recurrent,
+            dev_x,
+            qkv_y,
+            ba_y,
+            conv_out,
+            beta,
+            d_exp,
+            core,
+            out_y,
+            hidden,
+            conv_dim,
+            value_dim,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+            key_dim,
+            kernel,
+            ratio,
+            qk_scale,
+            eps: cfg.rms_norm_eps,
+        })
+    }
+
+    /// Advance one token through a GDN layer: `x` `[hidden]` in, layer
+    /// output `[hidden]` out. State updates in place.
+    pub fn gdn_step(&self, g: &mut GdnLayer, x: &[f32], out: &mut [f32]) -> Result<(), GpuError> {
+        debug_assert_eq!(x.len(), g.hidden);
+        debug_assert_eq!(out.len(), g.hidden);
+
+        let mut xbytes = Vec::with_capacity(g.hidden * 4);
+        for &v in x {
+            xbytes.extend_from_slice(&v.to_le_bytes());
+        }
+        gpu::copy_h_to_d(&g.dev_x, &xbytes).map_err(GpuError::Cuda)?;
+
+        // Fused qkv|z projection (input-split: zero y first).
+        gpu::memset_f32(&g.qkv_y, (g.conv_dim + g.value_dim) as i64)
+            .map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &g.qkv_w,
+            &g.dev_x,
+            &g.qkv_y,
+            g.hidden as i32,
+            (g.conv_dim + g.value_dim) as i32,
+            4,
+        )
+        .map_err(GpuError::Cuda)?;
+        // beta|alpha projection.
+        gpu::gemv_inout(
+            &g.ba_w,
+            &g.dev_x,
+            &g.ba_y,
+            g.hidden as i32,
+            (2 * g.num_v_heads) as i32,
+            1,
+        )
+        .map_err(GpuError::Cuda)?;
+        // Conv + SiLU + history shift; head gates.
+        gpu::gdn_conv(
+            &g.qkv_y,
+            &g.conv_w,
+            &g.conv_hist,
+            &g.conv_out,
+            &g.ba_y,
+            &g.a_log,
+            &g.dt_bias,
+            &g.beta,
+            &g.d_exp,
+            g.conv_dim as i32,
+            g.kernel as i32,
+            g.num_v_heads as i32,
+        )
+        .map_err(GpuError::Cuda)?;
+        // Recurrence + gated RMS norm.
+        gpu::gdn_recur(
+            &g.conv_out,
+            &g.beta,
+            &g.d_exp,
+            &g.norm_w,
+            &g.qkv_y,
+            &g.recurrent,
+            &g.core,
+            g.conv_dim as i32,
+            g.key_dim as i32,
+            g.num_v_heads as i32,
+            g.k_head_dim as i32,
+            g.v_head_dim as i32,
+            g.ratio as i32,
+            g.qk_scale,
+            g.eps,
+        )
+        .map_err(GpuError::Cuda)?;
+        // Output projection (input-split: zero y first).
+        gpu::memset_f32(&g.out_y, g.hidden as i64).map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &g.out_w,
+            &g.core,
+            &g.out_y,
+            g.value_dim as i32,
+            g.hidden as i32,
+            8,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        let mut obytes = vec![0u8; g.hidden * 4];
+        gpu::copy_d_to_h(&mut obytes, &g.out_y).map_err(GpuError::Cuda)?;
+        for (h, chunk) in obytes.chunks(4).enumerate() {
+            out[h] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        Ok(())
+    }
+
+    /// Copy a device workspace buffer to the host (validation debugging).
+    pub fn gdn_read(&self, g: &GdnLayer, which: GdnBuf, out: &mut [f32]) {
+        let buf = match which {
+            GdnBuf::QkvY => &g.qkv_y,
+            GdnBuf::ConvOut => &g.conv_out,
+            GdnBuf::Beta => &g.beta,
+            GdnBuf::DExp => &g.d_exp,
+            GdnBuf::Core => &g.core,
+            GdnBuf::OutY => &g.out_y,
+        };
+        let mut bytes = vec![0u8; out.len() * 4];
+        engine_ffi::gpu::copy_d_to_h(&mut bytes, buf).expect("copy_d_to_h");
+        for (i, chunk) in bytes.chunks(4).enumerate() {
+            out[i] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+    }
+
     /// Upload raw quantized expert bytes, transpose to expert-contiguous f32.
     fn transpose_experts(
         &self,
@@ -564,6 +775,61 @@ pub struct HcGpu {
     pub hc_count: usize,
     pub hc_width: usize,
     pub lowrank: usize,
+}
+
+/// Which GDN workspace buffer to read back (validation debugging).
+#[derive(Clone, Copy)]
+pub enum GdnBuf {
+    /// Fused qkv|z projection output.
+    QkvY,
+    /// Post-conv SiLU output.
+    ConvOut,
+    /// Per-head sigmoid(beta).
+    Beta,
+    /// Per-head exp(decay).
+    DExp,
+    /// Post-recurrence gated core.
+    Core,
+    /// Output-projection result.
+    OutY,
+}
+
+/// One Gated DeltaNet layer: weights, persistent recurrent state, and
+/// per-step workspaces (all VRAM-resident). Fields are public for
+/// validation debugging; orchestration should go through `gdn_step`.
+pub struct GdnLayer {
+    // Weights (f32, `[in, out]` projection layout except conv).
+    pub qkv_w: DeviceBuf,
+    pub ba_w: DeviceBuf,
+    pub conv_w: DeviceBuf,
+    pub a_log: DeviceBuf,
+    pub dt_bias: DeviceBuf,
+    pub norm_w: DeviceBuf,
+    pub out_w: DeviceBuf,
+    // Persistent state.
+    pub conv_hist: DeviceBuf,
+    pub recurrent: DeviceBuf,
+    // Workspaces.
+    pub dev_x: DeviceBuf,
+    pub qkv_y: DeviceBuf,
+    pub ba_y: DeviceBuf,
+    pub conv_out: DeviceBuf,
+    pub beta: DeviceBuf,
+    pub d_exp: DeviceBuf,
+    pub core: DeviceBuf,
+    pub out_y: DeviceBuf,
+    // Dimensions.
+    pub hidden: usize,
+    pub conv_dim: usize,
+    pub value_dim: usize,
+    pub num_v_heads: usize,
+    pub k_head_dim: usize,
+    pub v_head_dim: usize,
+    pub key_dim: usize,
+    pub kernel: usize,
+    pub ratio: usize,
+    pub qk_scale: f32,
+    pub eps: f32,
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {

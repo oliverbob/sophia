@@ -281,6 +281,132 @@ pub fn hc_norm_down(
     }
 }
 
+/// `y[o] = sum_i W[i, o] * x[i]`, W f32 `[in_dim, out_dim]` row-major.
+/// `isplit > 1` splits the input dim across CTAs (atomic accumulation; the
+/// caller must zero `y` first, e.g. with [`memset_f32`]).
+pub fn gemv_inout(
+    w: &DeviceBuf,
+    x: &DeviceBuf,
+    y: &DeviceBuf,
+    in_dim: i32,
+    out_dim: i32,
+    isplit: i32,
+) -> Result<(), i32> {
+    // SAFETY: w spans in_dim*out_dim, x spans in_dim, y spans out_dim f32.
+    let rc = unsafe {
+        ek_gemv_inout(
+            w.ptr() as *const f32,
+            x.ptr() as *const f32,
+            y.ptr() as *mut f32,
+            in_dim,
+            out_dim,
+            isplit,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Zero `count` f32 at the start of `buf`.
+pub fn memset_f32(buf: &DeviceBuf, count: i64) -> Result<(), i32> {
+    // SAFETY: buf spans `count` f32 (caller-sized).
+    let rc = unsafe { ek_memset_f32(buf.ptr() as *mut f32, count) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// GDN causal depthwise conv + SiLU, plus per-head beta / exp(decay) gates.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_conv(
+    qkv: &DeviceBuf,
+    conv_w: &DeviceBuf,
+    hist: &DeviceBuf,
+    conv_out: &DeviceBuf,
+    ba: &DeviceBuf,
+    a_log: &DeviceBuf,
+    dt_bias: &DeviceBuf,
+    beta_out: &DeviceBuf,
+    d_exp_out: &DeviceBuf,
+    conv_dim: i32,
+    kernel: i32,
+    num_v_heads: i32,
+) -> Result<(), i32> {
+    // SAFETY: every buffer spans its declared extent (caller-sized).
+    let rc = unsafe {
+        ek_gdn_conv(
+            qkv.ptr() as *const f32,
+            conv_w.ptr() as *const f32,
+            hist.ptr() as *mut f32,
+            conv_out.ptr() as *mut f32,
+            ba.ptr() as *const f32,
+            a_log.ptr() as *const f32,
+            dt_bias.ptr() as *const f32,
+            beta_out.ptr() as *mut f32,
+            d_exp_out.ptr() as *mut f32,
+            conv_dim,
+            kernel,
+            num_v_heads,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// GDN per-head delta-rule recurrence + gated RMS norm into `core_out`.
+#[allow(clippy::too_many_arguments)]
+pub fn gdn_recur(
+    conv_out: &DeviceBuf,
+    beta: &DeviceBuf,
+    d_exp: &DeviceBuf,
+    norm_w: &DeviceBuf,
+    qkv: &DeviceBuf,
+    state: &DeviceBuf,
+    core_out: &DeviceBuf,
+    z_offset: i32,
+    key_dim: i32,
+    num_v_heads: i32,
+    k_head_dim: i32,
+    v_head_dim: i32,
+    ratio: i32,
+    qk_scale: f32,
+    eps: f32,
+) -> Result<(), i32> {
+    // SAFETY: every buffer spans its declared extent (caller-sized).
+    let rc = unsafe {
+        ek_gdn_recur(
+            conv_out.ptr() as *const f32,
+            beta.ptr() as *const f32,
+            d_exp.ptr() as *const f32,
+            norm_w.ptr() as *const f32,
+            qkv.ptr() as *const f32,
+            state.ptr() as *mut f32,
+            core_out.ptr() as *mut f32,
+            z_offset,
+            key_dim,
+            num_v_heads,
+            k_head_dim,
+            v_head_dim,
+            ratio,
+            qk_scale,
+            eps,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 /// Hyper-connection mix, stage 2: up-projection + sigmoid + stream mean.
 ///
 /// Writes `mixed_out` (hidden).
@@ -382,4 +508,44 @@ extern "C" {
         hc_count: i32,
         lowrank: i32,
     ) -> i32;
+    fn ek_gemv_inout(
+        w: *const f32,
+        x: *const f32,
+        y: *mut f32,
+        in_dim: i32,
+        out_dim: i32,
+        isplit: i32,
+    ) -> i32;
+    fn ek_gdn_conv(
+        qkv: *const f32,
+        conv_w: *const f32,
+        hist: *mut f32,
+        conv_out: *mut f32,
+        ba: *const f32,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        beta_out: *mut f32,
+        d_exp_out: *mut f32,
+        conv_dim: i32,
+        kernel: i32,
+        num_v_heads: i32,
+    ) -> i32;
+    fn ek_gdn_recur(
+        conv_out: *const f32,
+        beta: *const f32,
+        d_exp: *const f32,
+        norm_w: *const f32,
+        qkv: *const f32,
+        state: *mut f32,
+        core_out: *mut f32,
+        z_offset: i32,
+        key_dim: i32,
+        num_v_heads: i32,
+        k_head_dim: i32,
+        v_head_dim: i32,
+        ratio: i32,
+        qk_scale: f32,
+        eps: f32,
+    ) -> i32;
+    fn ek_memset_f32(ptr: *mut f32, count: i64) -> i32;
 }

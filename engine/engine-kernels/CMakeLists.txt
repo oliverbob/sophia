@@ -3,7 +3,7 @@ project(engine_kernels LANGUAGES CUDA CXX)
 
 find_package(CUDAToolkit REQUIRED)
 
-add_library(engine_kernels STATIC src/kernels.cu src/gemv.cu src/moe.cu src/hc.cu)
+add_library(engine_kernels STATIC src/kernels.cu src/gemv.cu src/moe.cu src/hc.cu src/gdn.cu)
 set_target_properties(engine_kernels PROPERTIES
     CUDA_STANDARD 20
     CUDA_ARCHITECTURES 89
