@@ -59,4 +59,13 @@ impl Config {
         }
         cfg
     }
+
+    /// Persist to ~/.config/sophia-code/config.json (legacy-compatible keys).
+    pub fn save(&self) -> anyhow::Result<()> {
+        if let Some(parent) = Self::path().parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(Self::path(), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
 }
