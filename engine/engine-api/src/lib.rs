@@ -5,5 +5,6 @@ pub mod sse;
 pub mod types;
 
 pub use types::{
-    ChatCompletionChunk, ChatCompletionRequest, ChatMessage, FinishReason, Usage,
+    ChatCompletion, ChatCompletionChunk, ChatCompletionRequest, ChatMessage, CompletionChoice,
+    ChunkChoice, ChunkDelta, FinishReason, ResponseMessage, Usage,
 };

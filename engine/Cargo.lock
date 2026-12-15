@@ -30,7 +30,10 @@ dependencies = [
 name = "engine-host"
 version = "0.1.0"
 dependencies = [
+ "engine-api",
  "engine-ffi",
+ "engine-sampling",
+ "serde_json",
 ]
 
 [[package]]

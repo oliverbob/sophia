@@ -9,3 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 engine-ffi = { path = "../engine-ffi" }
+engine-api = { path = "../engine-api" }
+engine-sampling = { path = "../engine-sampling" }
+serde_json = "1"

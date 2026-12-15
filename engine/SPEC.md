@@ -163,8 +163,12 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
   dequant (see `QUANT_NOTES.md` — type-8 layout unresolved, five quant
   types to implement from public format docs) + single-layer Qwen4
   forward.
-- **Wave 2:** full transformer forward, sampling pipeline, non-streaming
-  `/v1/chat/completions`.
+- **Wave 2 — PARTIAL:** sampling pipeline (`engine-sampling`) and the
+  OpenAI-compatible API surface (`engine-api`: types, SSE framing, decode
+  loop) are done and tested; `engine-host` now serves `/healthz`,
+  `/v1/models`, and `/v1/chat/completions` (JSON + SSE) end-to-end with a
+  clearly-labeled demo backend. Remaining: real Qwen4 backend (blocked on
+  dequant, see `QUANT_NOTES.md`) and continuous batching.
 - **Wave 3:** paged KV + block tables, SSE streaming, continuous batching.
 - **Wave 3:** CUDA Graph capture/replay, L2 hints, pinned staging.
 - **Wave 4:** DFlash2 drafter + speculative decoding.
