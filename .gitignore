@@ -21,6 +21,10 @@ Qwen4-35B-A3B/
 # portable LXD install (binaries + state, too large for git)
 drive/lxd-local/
 
+# Rust build artifacts
+target/
+engine/target/
+
 # incus runtime state (containerized daemon state; not for git)
 drive/incus/state/
 drive/incus/cache/

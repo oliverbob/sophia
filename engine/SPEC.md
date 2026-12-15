@@ -1,0 +1,129 @@
+# Engine SPEC (Step 1 — public interface specification)
+
+This is the complete contract the Rust engine implements. Everything here is
+derivable from public documentation and public model artifacts; nothing here
+was taken from another engine's source (see OWN-ENGINE.md, Independence
+Boundary).
+
+## 1. HTTP API (OpenAI-compatible)
+
+All endpoints under `/v1`. JSON bodies, UTF-8.
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/v1/models` | GET | List loaded models: `{object:"list", data:[{id, object:"model", created, owned_by}]}` |
+| `/v1/chat/completions` | POST | Chat completion; `stream:true` switches to SSE |
+| `/v1/completions` | POST | Raw completion (same params minus messages) |
+| `/v1/embeddings` | GET/POST | Optional, wave 2+ |
+| `/healthz` | GET | Liveness: `{status, engine, wave}` (no model required) |
+| `/v1/selfmetrics` | GET | Engine metrics + gate state (OWN-ENGINE.md pillar 11) |
+
+Model id = the `general.name` from the GGUF metadata (e.g. `Qwen4-35B-A3B`).
+
+## 2. SSE chunk shape (streaming)
+
+- Content-Type: `text/event-stream`; each event is `data: <json>\n\n`.
+- Streamed chunks are `chat.completion.chunk` objects with a single
+  `delta` object; the final content chunk carries `finish_reason`
+  (`stop` | `length` | content-filter reasons reserved).
+- Terminator: a final line `data: [DONE]\n\n`, then close.
+- Usage block is sent in the last chunk only when `stream_options.include_usage`
+  is true: `{prompt_tokens, completion_tokens, total_tokens}`.
+
+## 3. Generation-parameter semantics
+
+| Param | Default | Semantics |
+|-------|---------|-----------|
+| `temperature` | 1.0 | Softmax scaling; 0 = greedy (argmax) |
+| `top_p` | 1.0 | Nucleus sampling after temperature |
+| `top_k` | 0 (off) | Truncate to k logits before top_p |
+| `presence_penalty` | 0 | Added to logits of already-seen tokens |
+| `frequency_penalty` | 0 | Scaled by token count |
+| `repeat_penalty` | 1.0 | Multiplicative (llama.cpp-style); applied before penalties |
+| `max_tokens` | model max | Hard cap; `finish_reason:"length"` when hit |
+| `stop` | [] | Up to 4 sequences; generation ends when one matches (partial match allowed at token boundary) |
+| `seed` | random | Deterministic sampling given same inputs |
+| `n` | 1 | Parallel samples share prefill/KV |
+| `logprobs` | null | `true`/`int` → per-token logprobs in chunk |
+
+Order of operations per step: logits → repeat_penalty → presence/frequency →
+temperature → top_k → top_p → sample.
+
+## 4. Memory / OOM policy
+
+- KV cache is pre-allocated at load from `--kv-size` (blocks × block_size ×
+  bytes_per_token); default sized to leave headroom for activations.
+- Request admission: reject with 503 + `{"error":{"type":"overloaded_error"}}`
+  when free blocks < estimated need. No silent truncation.
+- Preemption: when a running request cannot be served, evict lowest-priority
+  (shortest-remaining first) and requeue; recompute or swap per policy flag.
+- Hard cap: `max_seq_len` from model config (Qwen4: 1,048,576 context, but
+  practical cap set by KV budget at load).
+
+## 5. FFI surface (engine-ffi ↔ engine-kernels)
+
+Rust owns all state and control flow; the CUDA library is a set of pure-ish
+entry points. Opaque handles only — Rust never touches `CUstream`, `CUgraph`,
+or `CUdeviceptr` (they travel as `u64`).
+
+```
+engine_version() -> i32
+engine_stream_create() -> handle            engine_stream_destroy(handle) -> i32
+engine_graph_capture_begin/end/instantiate/launch
+engine_mem_alloc(bytes) -> ptr              engine_mem_free(ptr) -> i32
+engine_stream_set_l2_evict_first(handle) -> i32
+engine_host_pin(bytes) -> i32               engine_host_unpin(bytes) -> i32
+```
+
+Error codes: `ENGINE_OK 0`, `ENGINE_UNSUPPORTED -1`, `ENGINE_OOM -2`,
+`ENGINE_BAD_ARG -3`. Every entry point is one-to-one with a CUDA call; no
+business logic in the shim.
+
+## 6. Model mapping (from public artifacts)
+
+Qwen4-35B-A3B GGUF metadata (read from the shard header, not hardcoded):
+
+- `qwen4exp.block_count = 41`, `embedding_length = 2048`
+- `attention.head_count = 16`, `head_count_kv = 2` (GQA)
+- `rope.freq_base = 1e7`, `rope.dimension_count = 64`
+- `expert_count = 256`, `expert_used_count = 8`,
+  `expert_feed_forward_length = 512` (+ shared expert, same size)
+- `nextn_predict_layers = 1` (MTP head)
+- Quant: `UD-IQ4_XS`, 2 shards, 911 tensors.
+
+DFlash2 drafter (safetensors, 81 tensors, BF16):
+
+- `layers.N.self_attn.{q,k,v,o}_proj` with `k/v` at 256 dim (4 heads × 64),
+  `q/o` at 2048; `q_norm`/`k_norm` at 128.
+- `layers.N.{attention,mlp}_conv.{base_kernel,kernel_projection}` — short
+  convolution state.
+- `candidate_selector.{hidden_projection, predecessor_codebook[248320,256],
+  successor_codebook[248320,256]}` — tree-attention candidate selection.
+- `fc [2048,10240]`, `hidden_norm [2048]`.
+
+## 7. Speculative decoding protocol
+
+1. Drafter proposes `draft_len` tokens (tree or chain, config-selectable).
+2. Target verifies in one batched forward.
+3. Greedy mode: keep longest argmax-matching prefix. Sampling mode: rejection
+   sampling (Leviathan et al.) so output distribution matches the target
+   exactly.
+4. Accepted tokens append to KV in one commit; rejected draft state rolls back.
+
+## 8. Wave plan (what exists when)
+
+- **Wave 0 (done):** repo skeleton, FFI surface + stubs, HTTP `/healthz`,
+  kernel build + ptxas spill gate (`engine/check.sh`).
+- **Wave 1:** tokenizer + chat template, GGUF shard reader, weight loading,
+  single-layer forward correctness test.
+- **Wave 2:** full transformer forward, sampling pipeline, non-streaming
+  `/v1/chat/completions`.
+- **Wave 3:** paged KV + block tables, SSE streaming, continuous batching.
+- **Wave 4:** CUDA Graph capture/replay, L2 hints, pinned staging.
+- **Wave 5:** DFlash2 drafter + speculative decoding.
+- **Wave 6:** metrics surface, gate evaluator, adaptive controller (RSI
+  inner loop), parity run vs. legacy engine recorded in `tools/rsi`.
+
+No wave ships ahead of its correctness test. Legacy C++ engine stays the
+default until every Success Criterion in OWN-ENGINE.md passes (Legacy
+Coexistence section).

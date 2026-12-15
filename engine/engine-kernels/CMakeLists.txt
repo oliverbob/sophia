@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.23)
+project(engine_kernels LANGUAGES CUDA CXX)
+
+find_package(CUDAToolkit REQUIRED)
+
+add_library(engine_kernels STATIC src/kernels.cu)
+set_target_properties(engine_kernels PROPERTIES
+    CUDA_STANDARD 20
+    POSITION_INDEPENDENT_CODE ON
+    OUTPUT_NAME engine_kernels)
+target_include_directories(engine_kernels PUBLIC include)

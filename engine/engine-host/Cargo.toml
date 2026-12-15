@@ -1,0 +1,11 @@
+[package]
+name = "engine-host"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "seppia-rs"
+path = "src/main.rs"
+
+[dependencies]
+engine-ffi = { path = "../engine-ffi" }
