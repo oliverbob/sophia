@@ -710,7 +710,7 @@ impl GpuRunner {
         self.hc_mix(&rt.hc_ffn, stream, &mut mixed, &mut inject)?;
         let routed = route_router(&rt.router, rt.hidden, &mixed, rt.top_k);
         let mut ffn_out = vec![0.0f32; rt.hidden];
-        self.moe_forward(&rt.moe, &rt.shared, &mixed, &routed, &mut ffn_out)?;
+        self.moe_forward_quantized(&rt.moe, &rt.shared, &mixed, &routed, &mut ffn_out)?;
         inject_streams(stream, &ffn_out, &inject, rt.hidden, rt.hc_count);
         Ok(())
     }
@@ -726,13 +726,23 @@ impl GpuRunner {
         };
         let hc_attn = self.load_hc(idx, "attn")?;
         let hc_ffn = self.load_hc(idx, "ffn")?;
-        let moe = self.load_moe_layer(idx)?;
+        let moe = self.load_moe_layer_quantized(idx)?;
         let shared = self.load_shared_layer(idx)?;
         // Router stays on the host: routing is a small softmax + top-k.
-        let router = self.dequant_tensor(
+        // GGUF layout is [hidden, num_experts]; route_router indexes
+        // [num_experts, hidden], so transpose (mirrors the CPU's tensor_t2).
+        let router_raw = self.dequant_tensor(
             &format!("blk.{idx}.ffn_gate_inp.weight"),
             self.cfg.num_experts * self.cfg.hidden_size,
         )?;
+        let nexp = self.cfg.num_experts;
+        let hidden = self.cfg.hidden_size;
+        let mut router = vec![0.0f32; nexp * hidden];
+        for e in 0..nexp {
+            for h in 0..hidden {
+                router[e * hidden + h] = router_raw[h * nexp + e];
+            }
+        }
         Ok(LayerRuntime {
             hc_attn,
             hc_ffn,
@@ -1467,7 +1477,7 @@ pub struct LayerRuntime {
     pub hc_attn: HcGpu,
     pub hc_ffn: HcGpu,
     pub mixer: Mixer,
-    pub moe: MoeGpu,
+    pub moe: MoeQuantized,
     pub shared: SharedGpu,
     /// Router weights `[num_experts, hidden]` (host; routing is host-side).
     pub router: Vec<f32>,
