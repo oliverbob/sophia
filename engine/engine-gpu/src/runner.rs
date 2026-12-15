@@ -1055,6 +1055,228 @@ impl GpuRunner {
         gpu::copy_h_to_d(&dev, &bytes).map_err(GpuError::Cuda)?;
         Ok(dev)
     }
+
+    /// Repack interleaved IQ4_XS experts into expert-contiguous codes +
+    /// 8-byte per-position headers on the device.
+    fn repack_iq4xs(
+        &self,
+        raw: &[u8],
+        npos: usize,
+        nexp: usize,
+    ) -> Result<(DeviceBuf, DeviceBuf), GpuError> {
+        let dev_raw = DeviceBuf::new(raw.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_raw, raw).map_err(GpuError::Cuda)?;
+        let codes = DeviceBuf::new(nexp * npos).ok_or(GpuError::Oom)?;
+        let headers = DeviceBuf::new(npos * 8).ok_or(GpuError::Oom)?;
+        gpu::moe_repack_iq4xs(&dev_raw, &codes, &headers, npos as i32, nexp as i32)
+            .map_err(GpuError::Cuda)?;
+        Ok((codes, headers))
+    }
+
+    /// Repack interleaved Q4_K experts (16-byte headers).
+    fn repack_q4k(
+        &self,
+        raw: &[u8],
+        npos: usize,
+        nexp: usize,
+    ) -> Result<(DeviceBuf, DeviceBuf), GpuError> {
+        let dev_raw = DeviceBuf::new(raw.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_raw, raw).map_err(GpuError::Cuda)?;
+        let codes = DeviceBuf::new(nexp * npos).ok_or(GpuError::Oom)?;
+        let headers = DeviceBuf::new(npos * 16).ok_or(GpuError::Oom)?;
+        gpu::moe_repack_q4k(&dev_raw, &codes, &headers, npos as i32, nexp as i32)
+            .map_err(GpuError::Cuda)?;
+        Ok((codes, headers))
+    }
+
+    /// Load one layer's routed-expert MoE quantization-resident (exact repack:
+    /// expert-contiguous codes + headers, no f32 materialization).
+    pub fn load_moe_layer_quantized(&self, idx: usize) -> Result<MoeQuantized, GpuError> {
+        let hidden = self.cfg.hidden_size;
+        let inter = self.cfg.moe_intermediate_size;
+        let nexp = self.cfg.num_experts;
+        let p = format!("blk.{idx}.");
+        let npos_gate = hidden * inter;
+        let npos_down = inter * hidden;
+        let (gate_codes, gate_headers) = self.repack_iq4xs(
+            &self.tensor_bytes(&format!("{p}ffn_gate_exps.weight"))?,
+            npos_gate,
+            nexp,
+        )?;
+        let (up_codes, up_headers) = self.repack_iq4xs(
+            &self.tensor_bytes(&format!("{p}ffn_up_exps.weight"))?,
+            npos_gate,
+            nexp,
+        )?;
+        let (down_codes, down_headers) = self.repack_q4k(
+            &self.tensor_bytes(&format!("{p}ffn_down_exps.weight"))?,
+            npos_down,
+            nexp,
+        )?;
+        Ok(MoeQuantized {
+            gate_codes,
+            gate_headers,
+            up_codes,
+            up_headers,
+            down_codes,
+            down_headers,
+            hidden: hidden as i32,
+            inter: inter as i32,
+            num_experts: nexp as i32,
+            npos_gate,
+            npos_down,
+        })
+    }
+
+    /// Quantization-resident MoE FFN (decode): routed experts via the fused
+    /// dequant GEMM + the f32 shared expert. Mirrors `moe_forward`; the only
+    /// difference is the routed gate/up/down weight source.
+    pub fn moe_forward_quantized(
+        &self,
+        moe: &MoeQuantized,
+        shared: &SharedGpu,
+        x: &[f32],
+        routed: &[(usize, f32)],
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let k = routed.len();
+        let hidden = moe.hidden as usize;
+        let inter = moe.inter as usize;
+        let inter_s = shared.inter as usize;
+        debug_assert_eq!(x.len(), hidden);
+        debug_assert_eq!(out.len(), hidden);
+
+        let mut x_rep = Vec::with_capacity(k * hidden * 2);
+        for _ in 0..k {
+            for &v in x {
+                x_rep.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let dev_x = DeviceBuf::new(x_rep.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_x, &x_rep).map_err(GpuError::Cuda)?;
+
+        let tasks: Vec<GemmTask> = routed
+            .iter()
+            .enumerate()
+            .map(|(i, &(e, _))| GemmTask {
+                expert: e as i32,
+                row_start: i as i32,
+                row_count: 1,
+            })
+            .collect();
+
+        // Routed gate/up (IQ4_XS fused): [k, hidden] @ [hidden, inter].
+        let dev_gate = DeviceBuf::new(k * inter * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm_iq4xs(
+            &moe.gate_codes,
+            &moe.gate_headers,
+            &dev_x,
+            &dev_gate,
+            &tasks,
+            moe.hidden,
+            moe.inter,
+            moe.npos_gate as i32,
+        )
+        .map_err(GpuError::Cuda)?;
+        let dev_up = DeviceBuf::new(k * inter * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm_iq4xs(
+            &moe.up_codes,
+            &moe.up_headers,
+            &dev_x,
+            &dev_up,
+            &tasks,
+            moe.hidden,
+            moe.inter,
+            moe.npos_gate as i32,
+        )
+        .map_err(GpuError::Cuda)?;
+        let dev_act = DeviceBuf::new(k * inter * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_silu_mul(&dev_gate, &dev_up, &dev_act, (k * inter) as i32)
+            .map_err(GpuError::Cuda)?;
+
+        // Shared expert (f32), one row.
+        let one = [GemmTask {
+            expert: 0,
+            row_start: 0,
+            row_count: 1,
+        }];
+        let dev_sgate = DeviceBuf::new(inter_s * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(
+            &shared.gate,
+            &dev_x,
+            &dev_sgate,
+            &one,
+            moe.hidden,
+            shared.inter,
+        )
+        .map_err(GpuError::Cuda)?;
+        let dev_sup = DeviceBuf::new(inter_s * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(
+            &shared.up,
+            &dev_x,
+            &dev_sup,
+            &one,
+            moe.hidden,
+            shared.inter,
+        )
+        .map_err(GpuError::Cuda)?;
+        let dev_sact = DeviceBuf::new(inter_s * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_silu_mul(&dev_sgate, &dev_sup, &dev_sact, inter_s as i32)
+            .map_err(GpuError::Cuda)?;
+
+        // Routed down (Q4_K fused): [k, inter] @ [inter, hidden].
+        let dev_down = DeviceBuf::new(k * hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm_q4k(
+            &moe.down_codes,
+            &moe.down_headers,
+            &dev_act,
+            &dev_down,
+            &tasks,
+            moe.inter,
+            moe.hidden,
+            moe.npos_down as i32,
+        )
+        .map_err(GpuError::Cuda)?;
+        let dev_sdown = DeviceBuf::new(hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(
+            &shared.down,
+            &dev_sact,
+            &dev_sdown,
+            &one,
+            shared.inter,
+            moe.hidden,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // Weighted accumulation: routed, then gated shared; added on host.
+        let mut wbytes = Vec::with_capacity(k * 4);
+        for &(_, w) in routed {
+            wbytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let dev_w = DeviceBuf::new(wbytes.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_w, &wbytes).map_err(GpuError::Cuda)?;
+        let dev_acc_r = DeviceBuf::new(hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_accum_weighted(&dev_down, &dev_w, &dev_acc_r, k as i32, moe.hidden)
+            .map_err(GpuError::Cuda)?;
+
+        let gate = sigmoid(dot(x, &shared.scalar));
+        let dev_ws = DeviceBuf::new(4).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_ws, &gate.to_le_bytes()).map_err(GpuError::Cuda)?;
+        let dev_acc_s = DeviceBuf::new(hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_accum_weighted(&dev_sdown, &dev_ws, &dev_acc_s, 1, moe.hidden)
+            .map_err(GpuError::Cuda)?;
+
+        let mut bytes_r = vec![0u8; hidden * 2];
+        gpu::copy_d_to_h(&mut bytes_r, &dev_acc_r).map_err(GpuError::Cuda)?;
+        let mut bytes_s = vec![0u8; hidden * 2];
+        gpu::copy_d_to_h(&mut bytes_s, &dev_acc_s).map_err(GpuError::Cuda)?;
+        for (h, (cr, cs)) in bytes_r.chunks(2).zip(bytes_s.chunks(2)).enumerate() {
+            let fr = f32::from_bits((u16::from_le_bytes([cr[0], cr[1]]) as u32) << 16);
+            let fs = f32::from_bits((u16::from_le_bytes([cs[0], cs[1]]) as u32) << 16);
+            out[h] = fr + fs;
+        }
+        Ok(())
+    }
 }
 
 /// VRAM-resident routed-expert MoE weights for one layer (expert-contiguous f32).
@@ -1068,6 +1290,22 @@ pub struct MoeGpu {
     pub hidden: i32,
     pub inter: i32,
     pub num_experts: i32,
+}
+
+/// Quantization-resident routed-expert MoE weights (exact repack:
+/// expert-contiguous codes + per-position headers; no f32 materialization).
+pub struct MoeQuantized {
+    gate_codes: DeviceBuf,
+    gate_headers: DeviceBuf,
+    up_codes: DeviceBuf,
+    up_headers: DeviceBuf,
+    down_codes: DeviceBuf,
+    down_headers: DeviceBuf,
+    pub hidden: i32,
+    pub inter: i32,
+    pub num_experts: i32,
+    npos_gate: usize,
+    npos_down: usize,
 }
 
 /// Truncate f32 to bf16 bits (round-toward-zero; matches the test refs).
