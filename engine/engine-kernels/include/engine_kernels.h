@@ -2,6 +2,14 @@
 #ifndef ENGINE_KERNELS_H
 #define ENGINE_KERNELS_H
 
+#include <stddef.h>
+
+/* Status codes (mirrored by engine-ffi's Rust constants). */
+#define ENGINE_OK 0
+#define ENGINE_UNSUPPORTED (-1)
+#define ENGINE_OOM (-2)
+#define ENGINE_BAD_ARG (-3)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -12,6 +20,19 @@ int engine_kernels_version(void);
  * names belong to the Rust provider surface in engine-ffi). */
 int ek_device_count(void);
 int ek_smoke(int *out);
+unsigned long long ek_mem_alloc(unsigned long long bytes);
+void ek_mem_free(unsigned long long p);
+
+/* Wave G1: fused dequant + GEMV. `type_id` is the GGUF ggml type id.
+ * w/x/y/out are device pointers unless noted. ek_gemv computes y[out_dim]
+ * = W[out_dim, in_dim] * x[in_dim] with W quantized (row-major, one
+ * quant-block run per in_dim row). ek_dequant writes numel f32 to `out`.
+ * ek_copy_* move raw bytes across the host/device boundary. */
+int ek_gemv(int type_id, const void *w, const float *x, float *y, int out_dim,
+            int in_dim);
+int ek_dequant(int type_id, const void *w, float *out, long long numel);
+int ek_copy_h_to_d(void *dst, const void *h, size_t bytes);
+int ek_copy_d_to_h(void *dst, const void *src, size_t bytes);
 
 #ifdef __cplusplus
 }

@@ -14,6 +14,9 @@ dependencies = [
 [[package]]
 name = "engine-ffi"
 version = "0.1.0"
+dependencies = [
+ "engine-quant",
+]
 
 [[package]]
 name = "engine-forward"
