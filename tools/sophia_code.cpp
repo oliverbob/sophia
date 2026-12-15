@@ -2164,6 +2164,9 @@ void draw_screen(TuiRef& r) {
                     }
                 }
                 if (!m.tools.empty()) {
+                    // keep a blank line above the activity cards so they don't butt
+                    // against the prose that precedes them
+                    if (!lines.empty()) lines.push_back("");
                     activity_hdrs.push_back({(int)lines.size(), (int)mi});
                     int n_read = 0, n_cmd = 0, n_edit = 0, n_tool = 0;
                     for (const auto& t : m.tools) {
