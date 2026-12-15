@@ -4,6 +4,7 @@
 pub mod bpe;
 pub mod bytes;
 pub mod chat;
+pub mod chat_template;
 pub mod error;
 pub mod pretokenize;
 pub mod vocab;
