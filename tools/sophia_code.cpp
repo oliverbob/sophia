@@ -1066,7 +1066,17 @@ std::string style_md_links(const std::string& s, std::vector<MdLink>& out) {
                 --j;  // trim trailing sentence punctuation
             const std::size_t len = j - i;
             bool ok = len > 0;
-            if (is_path && ((s[i] == '/' && len < 2) || (s[i] == '~' && len < 3))) ok = false;
+            if (is_path) {
+                if (s[i] == '/') {
+                    // A bare "/token" (e.g. "/4", "/compact") is prose, not a
+                    // filesystem path; require a second "/" so real paths
+                    // (/home/...) stay clickable while stray slashes stay plain.
+                    const std::string probe = s.substr(i, len);
+                    if (len < 2 || probe.find('/', 1) == std::string::npos) ok = false;
+                } else if (len < 3) {  // a lone "~"
+                    ok = false;
+                }
+            }
             if (ok) {
                 const std::string url = s.substr(i, len);
                 const int w = (int)disp_width(url);
