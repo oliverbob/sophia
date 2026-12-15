@@ -2142,7 +2142,8 @@ void draw_screen(TuiRef& r) {
                 lines.push_back(padrow);  // bottom padding
                 lines.push_back("");      // gap to the next message
             } else if (m.role == "compact") {
-                // recap first, then the "Compacted" divider as a closing marker; no Copy pill
+                // recap, then the "Compacted" divider as a closing marker, then the
+                // usual Copy pill + inference meta so it reads like any response.
                 const int w = std::max(8, main_w - 2);
                 const std::string label = " Compacted ";
                 const int fill = (int)label.size() < w ? w - (int)label.size() : 0;
@@ -2156,6 +2157,25 @@ void draw_screen(TuiRef& r) {
                     lines.push_back(l);
                 lines.push_back("");  // gap so the divider doesn't butt against the recap
                 lines.push_back(div);
+                lines.push_back("");
+                // Copy pill under the divider: clicking it copies the recap text.
+                {
+                    const bool show_tick =
+                        copied_msg == mi &&
+                        std::chrono::steady_clock::now() - copied_tp <
+                            std::chrono::milliseconds(2500);
+                    std::string pill = std::string(C::panel) + std::string(C::secondary) +
+                                       " Copy " + C::reset;
+                    if (show_tick)
+                        pill += std::string(C::green) + "  ✓ copied" + C::reset;
+                    const int top = (int)lines.size();
+                    lines.push_back(pill);
+                    copy_hdrs.push_back({top, (int)mi});
+                }
+                if (!m.meta.empty()) {
+                    lines.push_back("");
+                    lines.push_back(m.meta);
+                }
                 lines.push_back("");
             } else {
                 if (!m.reasoning.empty()) {
@@ -2936,7 +2956,11 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
                         {"stream", false}};
     std::string recap;
     const std::size_t before = st.history.size();
-    if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = chat_oneshot(st.cfg, cbody, recap);
+    const double el = std::chrono::duration<double>(
+                          std::chrono::steady_clock::now() - t0).count();
+    if (ok && !recap.empty()) {
         // The divider already says "Compacted"; drop a leading title heading or
         // a "Compacted ..." restatement so the recap starts with real content,
         // not a heading that just repeats what the divider already conveyed.
@@ -2975,8 +2999,18 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
         // context for every following turn.
         st.history = {json{{"role", "user"}, {"content", "[compact recap]\n" + recap}}};
         st.ctx_tokens = (long)recap.size() / 4;  // rough estimate; corrected next round-trip
-        // opencode-style divider + recap, no Copy pill
-        st.log.push_back(Msg{"compact", recap, ""});
+        // Inference meta for the compact message, same shape as a streamed reply
+        // (mode · model · seconds · tok/s) so the compaction block carries the
+        // same inference footer a normal response does.
+        const std::string model_disp =
+            "Sophia " + (st.cfg.model.empty() ? "qwen4-dflash" : st.cfg.model);
+        const long gen = (long)recap.size() / 4;
+        char tail[96];
+        snprintf(tail, sizeof(tail), " · %s · %.0fs · %.1f tok/s",
+                 model_disp.c_str(), el, el > 0 ? (double)gen / el : 0.0);
+        const std::string meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
+                                 C::reset + std::string(C::muted) + tail + C::reset;
+        st.log.push_back(Msg{"compact", recap, meta});
         return "compacted";
     }
     // Recap LLM unavailable: still compact by keeping only the most recent
