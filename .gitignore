@@ -29,3 +29,6 @@ engine/target/
 drive/incus/state/
 drive/incus/cache/
 drive/incus/logs/
+
+# tiny test model (downloaded for GPU kernel validation)
+Qwen2.5-0.5B-Instruct-GGUF/

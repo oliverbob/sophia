@@ -15,6 +15,7 @@ dependencies = [
 name = "engine-ffi"
 version = "0.1.0"
 dependencies = [
+ "engine-gguf",
  "engine-quant",
 ]
 
