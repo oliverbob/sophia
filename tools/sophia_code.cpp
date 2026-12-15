@@ -2141,6 +2141,25 @@ void draw_screen(TuiRef& r) {
                 }
                 lines.push_back(padrow);  // bottom padding
                 lines.push_back("");      // gap to the next message
+            } else if (m.role == "compact") {
+                // opencode-style "Compacted" divider + recap; no Copy pill
+                const int w = std::max(8, main_w - 2);
+                const std::string label = " Compacted ";
+                const int fill = (int)label.size() < w ? w - (int)label.size() : 0;
+                const std::string div = std::string(C::dim) + std::string((size_t)(fill / 2), '-') +
+                                        C::reset + std::string(C::label) + label + C::reset +
+                                        std::string(C::dim) + std::string((size_t)(fill - fill / 2), '-') +
+                                        C::reset;
+                lines.push_back(div);
+                std::istringstream iss(m.text);
+                std::string ln;
+                while (std::getline(iss, ln)) {
+                    if (ln.empty()) { lines.push_back(""); continue; }
+                    for (const auto& wl : wrap(ln, w))
+                        lines.push_back(std::string(C::dim) + "  " + C::reset +
+                                        std::string(C::muted) + wl + C::reset);
+                }
+                lines.push_back("");
             } else {
                 if (!m.reasoning.empty()) {
                     thought_hdrs.push_back({(int)lines.size(), (int)mi});
@@ -2927,12 +2946,8 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
         // context for every following turn.
         st.history = {json{{"role", "user"}, {"content", "[compact recap]\n" + recap}}};
         st.ctx_tokens = (long)recap.size() / 4;  // rough estimate; corrected next round-trip
-        st.log.push_back(Msg{"system",
-                             "compacted " + std::to_string(before) + " messages into a recap" +
-                                 (why.empty() ? std::string() : " (" + why + ")"),
-                             ""});
-        // surface the recap itself on screen so the user can see what was kept
-        st.log.push_back(Msg{"system", recap, ""});
+        // opencode-style divider + recap, no Copy pill
+        st.log.push_back(Msg{"compact", recap, ""});
         return "compacted";
     }
     // Recap LLM unavailable: still compact by keeping only the most recent
@@ -2940,7 +2955,7 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
     const std::size_t keep = std::min<std::size_t>(st.history.size(), 6);
     st.history.erase(st.history.begin(), st.history.end() - keep);
     st.ctx_tokens = 0;
-    st.log.push_back(Msg{"system",
+    st.log.push_back(Msg{"compact",
                          "compacted history locally (recap unavailable); kept the last " +
                              std::to_string(keep) + " messages",
                              ""});
