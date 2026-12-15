@@ -30,7 +30,7 @@ impl Mat {
 
 /// C = A (m×k) @ B (n×k)^T + bias — the shape every projection uses
 /// (weights stored row-major as out_dim × in_dim).
-pub fn matmul_at_bT(a: &Mat, b: &Mat, bias: Option<&[f32]>, out: &mut Mat) {
+pub fn matmul_at_bt(a: &Mat, b: &Mat, bias: Option<&[f32]>, out: &mut Mat) {
     debug_assert_eq!(a.cols, b.cols, "inner dims must match");
     debug_assert_eq!(out.rows, a.rows);
     debug_assert_eq!(out.cols, b.rows);
@@ -120,7 +120,7 @@ mod tests {
         let a = rand_mat(5, 7, 1);
         let b = rand_mat(4, 7, 2);
         let mut out = Mat::zeros(5, 4);
-        matmul_at_bT(&a, &b, None, &mut out);
+        matmul_at_bt(&a, &b, None, &mut out);
 
         for r in 0..5 {
             for c in 0..4 {
@@ -139,9 +139,9 @@ mod tests {
         let b = rand_mat(2, 3, 4);
         let bias = [10.0, -10.0];
         let mut out = Mat::zeros(2, 2);
-        matmul_at_bT(&a, &b, Some(&bias), &mut out);
+        matmul_at_bt(&a, &b, Some(&bias), &mut out);
         let mut nobias = Mat::zeros(2, 2);
-        matmul_at_bT(&a, &b, None, &mut nobias);
+        matmul_at_bt(&a, &b, None, &mut nobias);
         assert!((out.get(0, 0) - (nobias.get(0, 0) + 10.0)).abs() < 1e-6);
         assert!((out.get(1, 1) - (nobias.get(1, 1) - 10.0)).abs() < 1e-6);
     }

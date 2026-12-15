@@ -1,7 +1,7 @@
 //! Causal attention and a full synthetic transformer layer, with the
 //! property tests that gate Wave 1c correctness.
 
-use crate::{matmul_at_bT, rms_norm_in_place, softmax_in_place, silu_in_place, Mat};
+use crate::{matmul_at_bt, rms_norm_in_place, softmax_in_place, silu_in_place, Mat};
 
 /// Causal single-head attention.
 ///
@@ -15,30 +15,27 @@ pub fn causal_attention(q: &Mat, k: &Mat, v: &Mat, scale: f32, out: &mut Mat) {
     debug_assert_eq!(out.rows, q.rows);
     debug_assert_eq!(out.cols, q.cols);
 
+    let dim = q.cols;
     let mut scores = vec![0.0f32; q.rows];
     for i in 0..q.rows {
-        for j in 0..=i {
-            let mut dot = 0.0;
-            for d in 0..q.cols {
-                dot += q.get(i, d) * k.get(j, d);
+        // Score every position against q[i]; future positions get -inf.
+        for (j, slot) in scores.iter_mut().enumerate() {
+            if j > i {
+                *slot = f32::NEG_INFINITY;
+            } else {
+                let dot: f32 = (0..dim).map(|d| q.get(i, d) * k.get(j, d)).sum();
+                *slot = dot * scale;
             }
-            scores[j] = dot * scale;
-        }
-        // Mask future positions out of the softmax.
-        for j in i + 1..q.rows {
-            scores[j] = f32::NEG_INFINITY;
         }
         softmax_in_place(&mut scores[..=i]);
-        // scores[i+1..] still holds garbage; only use [0..=i].
-        let mut acc = vec![0.0f32; q.cols];
-        for j in 0..=i {
-            let p = scores[j];
-            for d in 0..q.cols {
-                acc[d] += p * v.get(j, d);
+        // Weighted sum of v rows, accumulated into out row i.
+        let row = &mut out.data[i * dim..(i + 1) * dim];
+        row.fill(0.0);
+        for (j, slot) in scores[..=i].iter().enumerate() {
+            let vrow = &v.data[j * dim..(j + 1) * dim];
+            for (o, vval) in row.iter_mut().zip(vrow) {
+                *o += slot * vval;
             }
-        }
-        for d in 0..q.cols {
-            out.set(i, d, acc[d]);
         }
     }
 }
@@ -106,7 +103,7 @@ pub fn layer_forward(w: &LayerWeights, x: &Mat, eps: f32, out: &mut Mat) {
 /// Helper: `x @ w^T` (w stored out_dim × in_dim).
 fn matmul(x: &Mat, w: &Mat) -> Mat {
     let mut out = Mat::zeros(x.rows, w.rows);
-    matmul_at_bT(x, w, None, &mut out);
+    matmul_at_bt(x, w, None, &mut out);
     out
 }
 
