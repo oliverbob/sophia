@@ -238,6 +238,81 @@ pub fn moe_accum_weighted(
     }
 }
 
+/// Hyper-connection mix, stage 1: grouped RMSNorm + low-rank gate + inject.
+///
+/// Writes `normed_out` (hc_width), `low_out` (lowrank), `inject_out`
+/// (hc_count). `nblocks` is the grid size for the down-GEMV.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_norm_down(
+    x: &DeviceBuf,
+    norm_w: &DeviceBuf,
+    down_w: &DeviceBuf,
+    inject_w: &DeviceBuf,
+    normed_out: &DeviceBuf,
+    low_out: &DeviceBuf,
+    inject_out: &DeviceBuf,
+    hidden: i32,
+    hc_count: i32,
+    lowrank: i32,
+    eps: f32,
+    nblocks: i32,
+) -> Result<(), i32> {
+    // SAFETY: each buffer spans its declared extent (caller-sized).
+    let rc = unsafe {
+        ek_hc_norm_down(
+            x.ptr() as *const f32,
+            norm_w.ptr() as *const f32,
+            down_w.ptr() as *const f32,
+            inject_w.ptr() as *const f32,
+            normed_out.ptr() as *mut f32,
+            low_out.ptr() as *mut f32,
+            inject_out.ptr() as *mut f32,
+            hidden,
+            hc_count,
+            lowrank,
+            eps,
+            nblocks,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Hyper-connection mix, stage 2: up-projection + sigmoid + stream mean.
+///
+/// Writes `mixed_out` (hidden).
+pub fn hc_up_mix(
+    normed: &DeviceBuf,
+    low: &DeviceBuf,
+    up_w: &DeviceBuf,
+    mixed_out: &DeviceBuf,
+    hidden: i32,
+    hc_count: i32,
+    lowrank: i32,
+) -> Result<(), i32> {
+    // SAFETY: normed spans hc_width, low spans lowrank, up_w spans
+    // hc_width*lowrank, mixed_out spans hidden.
+    let rc = unsafe {
+        ek_hc_up_mix(
+            normed.ptr() as *const f32,
+            low.ptr() as *const f32,
+            up_w.ptr() as *const f32,
+            mixed_out.ptr() as *mut f32,
+            hidden,
+            hc_count,
+            lowrank,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 extern "C" {
     fn ek_device_count() -> i32;
     fn ek_smoke(out: *mut i32) -> i32;
@@ -283,5 +358,28 @@ extern "C" {
         out: *mut c_void,
         slots: i32,
         hidden: i32,
+    ) -> i32;
+    fn ek_hc_norm_down(
+        x: *const f32,
+        norm_w: *const f32,
+        down_w: *const f32,
+        inject_w: *const f32,
+        normed_out: *mut f32,
+        low_out: *mut f32,
+        inject_out: *mut f32,
+        hidden: i32,
+        hc_count: i32,
+        lowrank: i32,
+        eps: f32,
+        nblocks: i32,
+    ) -> i32;
+    fn ek_hc_up_mix(
+        normed: *const f32,
+        low: *const f32,
+        up_w: *const f32,
+        mixed_out: *mut f32,
+        hidden: i32,
+        hc_count: i32,
+        lowrank: i32,
     ) -> i32;
 }

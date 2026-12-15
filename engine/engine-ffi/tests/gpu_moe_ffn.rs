@@ -67,7 +67,7 @@ fn moe_routed_ffn_matches_cpu() {
     };
 
     // --- routing: softmax(router @ x), top-TOPK ---
-    let mut logits = vec![0.0f32; NEXP];
+    let mut logits = [0.0f32; NEXP];
     for e in 0..NEXP {
         let mut d = 0.0;
         for h in 0..HIDDEN {
@@ -91,7 +91,7 @@ fn moe_routed_ffn_matches_cpu() {
     let mut cpu_out = vec![0.0f32; HIDDEN];
     for &(e, w) in &routed {
         // act = silu(gate)*up, gate = W_gate[e] @ x, up = W_up[e] @ x
-        let mut act = vec![0.0f32; INTER];
+        let mut act = [0.0f32; INTER];
         for o in 0..INTER {
             let mut g = 0.0;
             let mut u = 0.0;

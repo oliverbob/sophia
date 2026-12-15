@@ -54,6 +54,21 @@ int ek_moe_silu_mul(const void *gate, const void *up, void *act, int count);
 int ek_moe_accum_weighted(const void *src, const float *weights, void *out,
                           int slots, int hidden);
 
+/* Wave G3: hyper-connection (gated residual) mix, decode path. All-f32;
+ * ek_hc_norm_down computes the grouped RMSNorm (into `normed_out`), the
+ * low-rank gate (`low_out` = silu(down @ normed / hc_count)) and the
+ * per-stream inject scales (`inject_out` = 2*sigmoid(inject @ normed /
+ * hc_count)). ek_hc_up_mix computes the sublayer input
+ * (`mixed_out` = mean_g sigmoid(up @ low) * normed). Weights are
+ * [lowrank, hc_width] / [hc_width, lowrank] / [hc_count, hc_width]
+ * row-major. */
+int ek_hc_norm_down(const float *x, const float *norm_w, const float *down_w,
+                    const float *inject_w, float *normed_out, float *low_out,
+                    float *inject_out, int hidden, int hc_count, int lowrank,
+                    float eps, int nblocks);
+int ek_hc_up_mix(const float *normed, const float *low, const float *up_w,
+                 float *mixed_out, int hidden, int hc_count, int lowrank);
+
 #ifdef __cplusplus
 }
 #endif

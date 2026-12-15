@@ -334,6 +334,131 @@ impl GpuRunner {
         Ok(())
     }
 
+    /// Load one layer's hyper-connection (gated residual) block. `which` is
+    /// `"attn"` or `"ffn"`. Quantized tensors (Q8_0 down_inject, Q6_K up)
+    /// are dequantized on the host and relaid out for the fused kernels:
+    /// down `[lowrank, hc_width]`, up `[hc_width, lowrank]`, inject
+    /// `[hc_count, hc_width]`, all f32.
+    pub fn load_hc(&self, idx: usize, which: &str) -> Result<HcGpu, GpuError> {
+        let hidden = self.cfg.hidden_size;
+        let hc_count = self.cfg.hc_count;
+        let lowrank = self.cfg.hc_lowrank;
+        let hc_width = hc_count * hidden;
+        let p = format!("blk.{idx}.hc_{which}");
+
+        let norm = self.upload_f32(
+            &self.dequant_tensor(&format!("{p}_norm.weight"), hc_width)?,
+        )?;
+
+        // down_inject: raw [hc_width, lowrank + hc_count] row-major; split
+        // the fused columns and transpose into [lowrank|hc_count, hc_width].
+        let di = self.dequant_tensor(
+            &format!("{p}_down_inject.weight"),
+            hc_width * (lowrank + hc_count),
+        )?;
+        let cols = lowrank + hc_count;
+        let mut down = vec![0.0f32; lowrank * hc_width];
+        let mut inject = vec![0.0f32; hc_count * hc_width];
+        for i in 0..hc_width {
+            for r in 0..lowrank {
+                down[r * hc_width + i] = di[i * cols + r];
+            }
+            for g in 0..hc_count {
+                inject[g * hc_width + i] = di[i * cols + lowrank + g];
+            }
+        }
+        let down = self.upload_f32(&down)?;
+        let inject = self.upload_f32(&inject)?;
+
+        // up: raw [lowrank, hc_width] -> [hc_width, lowrank].
+        let up_raw =
+            self.dequant_tensor(&format!("{p}_up.weight"), lowrank * hc_width)?;
+        let mut up = vec![0.0f32; hc_width * lowrank];
+        for r in 0..lowrank {
+            for o in 0..hc_width {
+                up[o * lowrank + r] = up_raw[r * hc_width + o];
+            }
+        }
+        let up = self.upload_f32(&up)?;
+
+        Ok(HcGpu {
+            norm,
+            down,
+            up,
+            inject,
+            hidden,
+            hc_count,
+            hc_width,
+            lowrank,
+        })
+    }
+
+    /// One hyper-connection mix on device: stream `[hc_width]` in, sublayer
+    /// input `mixed` `[hidden]` + per-stream `inject` `[hc_count]` out.
+    pub fn hc_mix(
+        &self,
+        hc: &HcGpu,
+        stream: &[f32],
+        mixed: &mut [f32],
+        inject: &mut [f32],
+    ) -> Result<(), GpuError> {
+        debug_assert_eq!(stream.len(), hc.hc_width);
+        debug_assert_eq!(mixed.len(), hc.hidden);
+        debug_assert_eq!(inject.len(), hc.hc_count);
+
+        let mut sbytes = Vec::with_capacity(hc.hc_width * 4);
+        for &v in stream {
+            sbytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let dev_x = DeviceBuf::new(sbytes.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_x, &sbytes).map_err(GpuError::Cuda)?;
+
+        let dev_normed = DeviceBuf::new(hc.hc_width * 4).ok_or(GpuError::Oom)?;
+        let dev_low = DeviceBuf::new(hc.lowrank * 4).ok_or(GpuError::Oom)?;
+        let dev_inject = DeviceBuf::new(hc.hc_count * 4).ok_or(GpuError::Oom)?;
+        let dev_mixed = DeviceBuf::new(hc.hidden * 4).ok_or(GpuError::Oom)?;
+
+        gpu::hc_norm_down(
+            &dev_x,
+            &hc.norm,
+            &hc.down,
+            &hc.inject,
+            &dev_normed,
+            &dev_low,
+            &dev_inject,
+            hc.hidden as i32,
+            hc.hc_count as i32,
+            hc.lowrank as i32,
+            self.cfg.rms_norm_eps,
+            16, // down-GEMV grid; lowrank (256) % 16 == 0
+        )
+        .map_err(GpuError::Cuda)?;
+        gpu::hc_up_mix(
+            &dev_normed,
+            &dev_low,
+            &hc.up,
+            &dev_mixed,
+            hc.hidden as i32,
+            hc.hc_count as i32,
+            hc.lowrank as i32,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        let mut mbytes = vec![0u8; hc.hidden * 4];
+        gpu::copy_d_to_h(&mut mbytes, &dev_mixed).map_err(GpuError::Cuda)?;
+        for (h, chunk) in mbytes.chunks(4).enumerate() {
+            mixed[h] =
+                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        let mut ibytes = vec![0u8; hc.hc_count * 4];
+        gpu::copy_d_to_h(&mut ibytes, &dev_inject).map_err(GpuError::Cuda)?;
+        for (g, chunk) in ibytes.chunks(4).enumerate() {
+            inject[g] =
+                f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        Ok(())
+    }
+
     /// Upload raw quantized expert bytes, transpose to expert-contiguous f32.
     fn transpose_experts(
         &self,
@@ -422,6 +547,23 @@ pub struct SharedGpu {
     /// Sigmoid-gate vector `[hidden]` (host copy; dotted per token).
     scalar: Vec<f32>,
     pub inter: i32,
+}
+
+/// VRAM-resident hyper-connection (gated residual) block for one sublayer
+/// (f32; quantized GGUF tensors dequantized at load).
+pub struct HcGpu {
+    /// Grouped-RMSNorm weight `[hc_width]`.
+    norm: DeviceBuf,
+    /// Down projection `[lowrank, hc_width]`.
+    down: DeviceBuf,
+    /// Up projection `[hc_width, lowrank]`.
+    up: DeviceBuf,
+    /// Inject projection `[hc_count, hc_width]`.
+    inject: DeviceBuf,
+    pub hidden: usize,
+    pub hc_count: usize,
+    pub hc_width: usize,
+    pub lowrank: usize,
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
