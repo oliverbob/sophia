@@ -670,6 +670,82 @@ impl GpuRunner {
         }
     }
 
+    /// Run one token mixer (GDN or QSA): `x` `[hidden]` -> `out` `[hidden]`.
+    pub fn mixer_step(&self, m: &mut Mixer, x: &[f32], out: &mut [f32]) -> Result<(), GpuError> {
+        match m {
+            Mixer::Gdn(g) => self.gdn_step(g, x, out),
+            Mixer::Qsa(q) => self.qsa_step(q, x, out),
+        }
+    }
+
+    /// Attention sublayer: hc-attn mix -> mixer -> inject into the residual
+    /// stream. Mirrors the first half of `Qwen4Layer::forward`.
+    pub fn attention_sublayer(
+        &self,
+        hc: &HcGpu,
+        mixer: &mut Mixer,
+        stream: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let hidden = hc.hidden;
+        let hc_count = hc.hc_count;
+        let mut mixed = vec![0.0f32; hidden];
+        let mut inject = vec![0.0f32; hc_count];
+        self.hc_mix(hc, stream, &mut mixed, &mut inject)?;
+        let mut mixer_out = vec![0.0f32; hidden];
+        self.mixer_step(mixer, &mixed, &mut mixer_out)?;
+        inject_streams(stream, &mixer_out, &inject, hidden, hc_count);
+        Ok(())
+    }
+
+    /// Full decoder layer: attention sublayer + FFN sublayer (hc -> MoE ->
+    /// inject). Mirrors `Qwen4Layer::forward`.
+    pub fn layer_forward(
+        &self,
+        rt: &mut LayerRuntime,
+        stream: &mut [f32],
+    ) -> Result<(), GpuError> {
+        self.attention_sublayer(&rt.hc_attn, &mut rt.mixer, stream)?;
+        let mut mixed = vec![0.0f32; rt.hidden];
+        let mut inject = vec![0.0f32; rt.hc_count];
+        self.hc_mix(&rt.hc_ffn, stream, &mut mixed, &mut inject)?;
+        let routed = route_router(&rt.router, rt.hidden, &mixed, rt.top_k);
+        let mut ffn_out = vec![0.0f32; rt.hidden];
+        self.moe_forward(&rt.moe, &rt.shared, &mixed, &routed, &mut ffn_out)?;
+        inject_streams(stream, &ffn_out, &inject, rt.hidden, rt.hc_count);
+        Ok(())
+    }
+
+    /// Load every per-layer weight/state for decoder layer `idx`: both
+    /// hyper-connection mixers, the token mixer (GDN or QSA per
+    /// `layer_types`), the routed + shared MoE, and the host-side router.
+    pub fn load_layer_runtime(&self, idx: usize) -> Result<LayerRuntime, GpuError> {
+        use engine_forward::qwen4::config::LayerType;
+        let mixer = match self.cfg.layer_types[idx] {
+            LayerType::Linear => Mixer::Gdn(self.load_gdn(idx)?),
+            LayerType::Full => Mixer::Qsa(self.load_qsa(idx, 4096)?),
+        };
+        let hc_attn = self.load_hc(idx, "attn")?;
+        let hc_ffn = self.load_hc(idx, "ffn")?;
+        let moe = self.load_moe_layer(idx)?;
+        let shared = self.load_shared_layer(idx)?;
+        // Router stays on the host: routing is a small softmax + top-k.
+        let router = self.dequant_tensor(
+            &format!("blk.{idx}.ffn_gate_inp.weight"),
+            self.cfg.num_experts * self.cfg.hidden_size,
+        )?;
+        Ok(LayerRuntime {
+            hc_attn,
+            hc_ffn,
+            mixer,
+            moe,
+            shared,
+            router,
+            hidden: self.cfg.hidden_size,
+            hc_count: self.cfg.hc_count,
+            top_k: self.cfg.num_experts_per_tok,
+        })
+    }
+
     /// Load one QSA layer (full-attention mixer) with a fresh KV cache.
     /// `cache_cap` is the maximum sequence length the caches hold.
     pub fn load_qsa(&self, idx: usize, cache_cap: usize) -> Result<QsaLayer, GpuError> {
@@ -1140,6 +1216,79 @@ pub struct QsaLayer {
     idx_scale: f32,
     attn_scale: f32,
     eps: f32,
+}
+
+/// Per-layer token mixer: Gated DeltaNet or Qwen Sparse Attention.
+pub enum Mixer {
+    Gdn(GdnLayer),
+    Qsa(QsaLayer),
+}
+
+/// All per-layer weights/state needed for one decoder-layer forward.
+pub struct LayerRuntime {
+    pub hc_attn: HcGpu,
+    pub hc_ffn: HcGpu,
+    pub mixer: Mixer,
+    pub moe: MoeGpu,
+    pub shared: SharedGpu,
+    /// Router weights `[num_experts, hidden]` (host; routing is host-side).
+    pub router: Vec<f32>,
+    pub hidden: usize,
+    pub hc_count: usize,
+    pub top_k: usize,
+}
+
+/// `stream[g*hidden + h] += out[h] * inject[g]` (mirrors layer.rs).
+pub fn inject_streams(
+    stream: &mut [f32],
+    out: &[f32],
+    inject: &[f32],
+    hidden: usize,
+    hc_count: usize,
+) {
+    for g in 0..hc_count {
+        for h in 0..hidden {
+            stream[g * hidden + h] += out[h] * inject[g];
+        }
+    }
+}
+
+/// Host-side MoE routing: softmax over router logits, top-k, renormalized.
+/// Mirrors `engine_forward::qwen4::moe::route` exactly (same dot, softmax,
+/// stable descending sort, renormalization) so GPU and CPU select alike.
+pub fn route_router(
+    router: &[f32],
+    hidden: usize,
+    x: &[f32],
+    top_k: usize,
+) -> Vec<(usize, f32)> {
+    let num_experts = router.len() / hidden;
+    let mut probs = vec![0.0f32; num_experts];
+    let mut max_logit = f32::NEG_INFINITY;
+    for e in 0..num_experts {
+        let row = &router[e * hidden..(e + 1) * hidden];
+        let d: f32 = row.iter().zip(x).map(|(&a, &b)| a * b).sum();
+        probs[e] = d;
+        if d > max_logit {
+            max_logit = d;
+        }
+    }
+    let mut sum = 0.0f32;
+    for p in probs.iter_mut() {
+        *p = (*p - max_logit).exp();
+        sum += *p;
+    }
+    for p in probs.iter_mut() {
+        *p /= sum;
+    }
+    let k = top_k.min(num_experts);
+    let mut order: Vec<usize> = (0..num_experts).collect();
+    order.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]));
+    let total: f32 = order[..k].iter().map(|&i| probs[i]).sum();
+    order[..k]
+        .iter()
+        .map(|&i| (i, probs[i] / total))
+        .collect()
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
