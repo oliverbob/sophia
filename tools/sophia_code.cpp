@@ -1977,7 +1977,7 @@ void draw_screen(TuiRef& r) {
                 const std::string meta = std::string(C::red) + mode + std::string(C::dim) + " · " +
                                          std::string(C::text) + model;
                 const int meta_w = (int)disp_width(meta);
-                int gap = cw - 3 - meta_w - mic_w;
+                int gap = cw - 5 - meta_w - mic_w;  // match main-composer padding (┃ + 2 pad + 2 trailing)
                 if (gap < 1) gap = 1;
                 o += "\033[" + std::to_string(ctop + w_vis + 2) + ";1H" + std::string(cl, ' ') +
                      C::blue + "┃" + C::reset + C::panel + "  " + meta +
