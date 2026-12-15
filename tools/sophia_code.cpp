@@ -2151,14 +2151,10 @@ void draw_screen(TuiRef& r) {
                                         std::string(C::dim) + std::string((size_t)(fill - fill / 2), '-') +
                                         C::reset;
                 lines.push_back(div);
-                std::istringstream iss(m.text);
-                std::string ln;
-                while (std::getline(iss, ln)) {
-                    if (ln.empty()) { lines.push_back(""); continue; }
-                    for (const auto& wl : wrap(ln, w))
-                        lines.push_back(std::string(C::dim) + "  " + C::reset +
-                                        std::string(C::muted) + wl + C::reset);
-                }
+                // Render the recap as markdown (bold/bullets/code) like any other
+                // message, instead of showing raw markup under the divider.
+                for (const auto& l : render_md(m.text, main_w - 2))
+                    lines.push_back(l);
                 lines.push_back("");
             } else {
                 if (!m.reasoning.empty()) {
@@ -2931,7 +2927,8 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
     std::string ask = "Summarize this conversation for continuation. "
                       "Keep goals, decisions, file paths, and open questions. "
                       "Write only the summary content itself — do not announce "
-                      "or describe the compaction.\n";
+                      "or describe the compaction, and do not add a title or "
+                      "heading such as 'Conversation Summary'.\n";
     if (st.cfg.compact_out > 0)
         ask += "Keep the recap under " + std::to_string(st.cfg.compact_out) + " characters.\n";
     const json cbody = {{"messages", {json{{"role", "user"}, {"content", ask + transcript}}}},
@@ -2939,23 +2936,28 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
     std::string recap;
     const std::size_t before = st.history.size();
     if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
-        // The divider already says "Compacted"; drop a leading meta line the
-        // model echoes back ("Compacted session history (6 -> 4 messages)")
-        // so the recap starts with real content, not a restatement.
+        // The divider already says "Compacted"; drop a leading title heading or
+        // a "Compacted ..." restatement so the recap starts with real content,
+        // not a heading that just repeats what the divider already conveyed.
         {
             std::istringstream is(recap);
             std::vector<std::string> kept;
             std::string ln;
+            bool leading = true;  // still before the first content line
             while (std::getline(is, ln)) {
-                if (kept.empty()) {
+                if (leading) {
                     const std::size_t start = ln.find_first_not_of(" \t");
                     if (start == std::string::npos) continue;  // skip leading blanks
+                    leading = false;
                     std::string core = ln.substr(start, 7);
                     for (char& c : core) c = (char)std::tolower((unsigned char)c);
-                    if (core.rfind("compact", 0) == 0) continue;  // restates the divider
+                    if (ln[start] == '#' || core.rfind("compact", 0) == 0) continue;
                 }
                 kept.push_back(ln);
             }
+            std::size_t b = 0;
+            while (b < kept.size() && kept[b].find_first_not_of(" \t") == std::string::npos) ++b;
+            kept.erase(kept.begin(), kept.begin() + (std::ptrdiff_t)b);
             std::string out;
             for (std::size_t i = 0; i < kept.size(); ++i) {
                 if (i) out += '\n';
