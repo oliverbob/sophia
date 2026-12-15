@@ -59,3 +59,30 @@ fn special_tokens_resolve() {
     let s = tk.vocab().token_str(eos).unwrap_or("");
     assert!(s.starts_with("<|") && s.ends_with("|>"), "eos token looks wrong: {s:?}");
 }
+
+#[test]
+fn chat_template_round_trips_through_real_vocab() {
+    let Some(tk) = tokenizer_or_skip() else { return };
+    let msgs = vec![
+        engine_tokenizer::chat_template::Msg {
+            role: "system".into(),
+            content: "You are helpful.".into(),
+            reasoning: None,
+        },
+        engine_tokenizer::chat_template::Msg {
+            role: "user".into(),
+            content: "Hello, world!".into(),
+            reasoning: None,
+        },
+    ];
+    let prompt = engine_tokenizer::chat_template::render(
+        &msgs,
+        &engine_tokenizer::chat_template::RenderOptions::default(),
+    )
+    .unwrap();
+    assert!(prompt.contains("Reasoning effort is set to high."));
+    // The rendered prompt must survive a real-vocab encode/decode cycle.
+    // (Note: the BPE encoder treats special-token text as ordinary bytes;
+    // atomic special-token encoding is a separate concern.)
+    assert!(tk.round_trips(&prompt), "chat prompt round-trip failed");
+}
