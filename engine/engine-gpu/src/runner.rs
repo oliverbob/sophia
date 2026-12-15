@@ -185,6 +185,155 @@ impl GpuRunner {
         Ok(())
     }
 
+    /// Load one layer's shared-expert weights. Small tensors: dequantized on
+    /// the host and uploaded as f32 in GEMM `[dim_in, dim_out]` order (the
+    /// raw GGUF layout already matches, no transpose needed).
+    pub fn load_shared_layer(&self, idx: usize) -> Result<SharedGpu, GpuError> {
+        let hidden = self.cfg.hidden_size;
+        let inter = self.cfg.shared_expert_intermediate_size;
+        let p = format!("blk.{idx}.");
+        let gate = self
+            .upload_f32(&self.dequant_tensor(&format!("{p}ffn_gate_shexp.weight"), hidden * inter)?)?;
+        let up = self
+            .upload_f32(&self.dequant_tensor(&format!("{p}ffn_up_shexp.weight"), hidden * inter)?)?;
+        let down =
+            self.upload_f32(&self.dequant_tensor(&format!("{p}ffn_down_shexp.weight"), inter * hidden)?)?;
+        let scalar =
+            self.dequant_tensor(&format!("{p}ffn_gate_inp_shexp.weight"), hidden)?;
+        Ok(SharedGpu {
+            gate,
+            up,
+            down,
+            scalar,
+            inter: inter as i32,
+        })
+    }
+
+    /// Full MoE FFN (decode path): routed top-k experts plus the
+    /// sigmoid-gated shared expert, in one grouped-GEMM pass.
+    ///
+    /// Mirrors `engine_forward::qwen4::moe::apply`. `x` is `[hidden]` f32,
+    /// `routed` is `[(expert, weight)]` (top-k), `out` receives `[hidden]` f32.
+    pub fn moe_forward(
+        &self,
+        moe: &MoeGpu,
+        shared: &SharedGpu,
+        x: &[f32],
+        routed: &[(usize, f32)],
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let k = routed.len();
+        let hidden = moe.hidden as usize;
+        let inter = moe.inter as usize;
+        let inter_s = shared.inter as usize;
+        debug_assert_eq!(x.len(), hidden);
+        debug_assert_eq!(out.len(), hidden);
+
+        // Replicate the token k times -> [k, hidden] bf16. The shared expert
+        // reuses row 0's copy.
+        let mut x_rep = Vec::with_capacity(k * hidden * 2);
+        for _ in 0..k {
+            for &v in x {
+                x_rep.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
+            }
+        }
+        let dev_x = DeviceBuf::new(x_rep.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_x, &x_rep).map_err(GpuError::Cuda)?;
+
+        // One task per routed slot: slot i uses expert routed[i].0, row i.
+        let tasks: Vec<GemmTask> = routed
+            .iter()
+            .enumerate()
+            .map(|(i, &(e, _))| GemmTask {
+                expert: e as i32,
+                row_start: i as i32,
+                row_count: 1,
+            })
+            .collect();
+
+        // Routed gate/up: [k, hidden] @ [hidden, inter] -> [k, inter].
+        let dev_gate = DeviceBuf::new(k * inter * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(&moe.gate, &dev_x, &dev_gate, &tasks, moe.hidden, moe.inter)
+            .map_err(GpuError::Cuda)?;
+        let dev_up = DeviceBuf::new(k * inter * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(&moe.up, &dev_x, &dev_up, &tasks, moe.hidden, moe.inter)
+            .map_err(GpuError::Cuda)?;
+        // act = silu(gate) * up.
+        let dev_act = DeviceBuf::new(k * inter * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_silu_mul(&dev_gate, &dev_up, &dev_act, (k * inter) as i32)
+            .map_err(GpuError::Cuda)?;
+
+        // Shared expert: one row, its own weight buffers.
+        let one = [GemmTask {
+            expert: 0,
+            row_start: 0,
+            row_count: 1,
+        }];
+        let dev_sgate = DeviceBuf::new(inter_s * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(
+            &shared.gate,
+            &dev_x,
+            &dev_sgate,
+            &one,
+            moe.hidden,
+            shared.inter,
+        )
+        .map_err(GpuError::Cuda)?;
+        let dev_sup = DeviceBuf::new(inter_s * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(&shared.up, &dev_x, &dev_sup, &one, moe.hidden, shared.inter)
+            .map_err(GpuError::Cuda)?;
+        let dev_sact = DeviceBuf::new(inter_s * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_silu_mul(&dev_sgate, &dev_sup, &dev_sact, inter_s as i32)
+            .map_err(GpuError::Cuda)?;
+
+        // Down projections. The grouped-GEMM kernel indexes its input by the
+        // output row number, so the shared expert (single input row) gets its
+        // own 1-row output buffer instead of a slot inside the routed buffer.
+        let dev_down = DeviceBuf::new(k * hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(&moe.down, &dev_act, &dev_down, &tasks, moe.inter, moe.hidden)
+            .map_err(GpuError::Cuda)?;
+        let dev_sdown = DeviceBuf::new(hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_grouped_gemm(
+            &shared.down,
+            &dev_sact,
+            &dev_sdown,
+            &one,
+            shared.inter,
+            moe.hidden,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // Weighted accumulation: routed experts, then the sigmoid-gated
+        // shared expert; the two partial sums are added on the host.
+        let mut wbytes = Vec::with_capacity(k * 4);
+        for &(_, w) in routed {
+            wbytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let dev_w = DeviceBuf::new(wbytes.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_w, &wbytes).map_err(GpuError::Cuda)?;
+        let dev_acc_r = DeviceBuf::new(hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_accum_weighted(&dev_down, &dev_w, &dev_acc_r, k as i32, moe.hidden)
+            .map_err(GpuError::Cuda)?;
+
+        let gate = sigmoid(dot(x, &shared.scalar));
+        let dev_ws = DeviceBuf::new(4).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev_ws, &gate.to_le_bytes()).map_err(GpuError::Cuda)?;
+        let dev_acc_s = DeviceBuf::new(hidden * 2).ok_or(GpuError::Oom)?;
+        gpu::moe_accum_weighted(&dev_sdown, &dev_ws, &dev_acc_s, 1, moe.hidden)
+            .map_err(GpuError::Cuda)?;
+
+        let mut bytes_r = vec![0u8; hidden * 2];
+        gpu::copy_d_to_h(&mut bytes_r, &dev_acc_r).map_err(GpuError::Cuda)?;
+        let mut bytes_s = vec![0u8; hidden * 2];
+        gpu::copy_d_to_h(&mut bytes_s, &dev_acc_s).map_err(GpuError::Cuda)?;
+        for (h, (cr, cs)) in bytes_r.chunks(2).zip(bytes_s.chunks(2)).enumerate() {
+            let fr = f32::from_bits((u16::from_le_bytes([cr[0], cr[1]]) as u32) << 16);
+            let fs = f32::from_bits((u16::from_le_bytes([cs[0], cs[1]]) as u32) << 16);
+            out[h] = fr + fs;
+        }
+        Ok(())
+    }
+
     /// Upload raw quantized expert bytes, transpose to expert-contiguous f32.
     fn transpose_experts(
         &self,
@@ -214,6 +363,33 @@ impl GpuRunner {
             .map_err(|e| GpuError::Gguf(e.to_string()))?;
         Ok(data.to_vec())
     }
+
+    /// Dequantize a tensor to host f32 (Unknown if absent).
+    fn dequant_tensor(&self, name: &str, elems: usize) -> Result<Vec<f32>, GpuError> {
+        let t = self
+            .model
+            .find(name)
+            .ok_or_else(|| GpuError::Unknown(name.to_string()))?;
+        let data = self
+            .model
+            .tensor_data(name)
+            .map_err(|e| GpuError::Gguf(e.to_string()))?;
+        let mut out = vec![0.0f32; elems];
+        engine_quant::dequant_into(t.dtype.id(), data, &mut out)
+            .map_err(|e| GpuError::Gguf(format!("dequant {name}: {e}")))?;
+        Ok(out)
+    }
+
+    /// Upload host f32 as a device buffer (little-endian).
+    fn upload_f32(&self, v: &[f32]) -> Result<DeviceBuf, GpuError> {
+        let mut bytes = Vec::with_capacity(v.len() * 4);
+        for &x in v {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        let dev = DeviceBuf::new(bytes.len()).ok_or(GpuError::Oom)?;
+        gpu::copy_h_to_d(&dev, &bytes).map_err(GpuError::Cuda)?;
+        Ok(dev)
+    }
 }
 
 /// VRAM-resident routed-expert MoE weights for one layer (expert-contiguous f32).
@@ -232,4 +408,27 @@ pub struct MoeGpu {
 /// Truncate f32 to bf16 bits (round-toward-zero; matches the test refs).
 fn f32_to_bf16_bits(f: f32) -> u16 {
     (f.to_bits() >> 16) as u16
+}
+
+/// VRAM-resident shared-expert weights for one layer (f32, GEMM
+/// `[dim_in, dim_out]` order — no expert interleaving).
+pub struct SharedGpu {
+    /// `[hidden, inter]` f32.
+    gate: DeviceBuf,
+    /// `[hidden, inter]` f32.
+    up: DeviceBuf,
+    /// `[inter, hidden]` f32.
+    down: DeviceBuf,
+    /// Sigmoid-gate vector `[hidden]` (host copy; dotted per token).
+    scalar: Vec<f32>,
+    pub inter: i32,
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
+}
+
+fn sigmoid(v: f32) -> f32 {
+    1.0 / (1.0 + (-v).exp())
 }
