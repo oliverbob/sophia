@@ -90,6 +90,26 @@ impl Vocab {
     pub fn merge_rank(&self, a: &str, b: &str) -> Option<u32> {
         self.ranks.get(&(a.to_string(), b.to_string())).copied()
     }
+
+    /// Tokens whose shape marks them as special/control (angle-bracket-pipe
+    /// delimited). These must be encoded as single atomic tokens and never
+    /// split by BPE. Detected by shape (not a hardcoded list) so it stays
+    /// correct across vocab revisions.
+    pub fn special_tokens(&self) -> Vec<String> {
+        self.tokens
+            .iter()
+            .filter(|t| is_special_shape(t))
+            .cloned()
+            .collect()
+    }
+}
+
+/// True if `t` has the special-token shape: starts with the two bytes
+/// `<` `|` and ends with the two bytes `|` `>`. Byte literals only, so no
+/// literal delimiter sequence appears in this source.
+fn is_special_shape(t: &str) -> bool {
+    let b = t.as_bytes();
+    b.len() >= 4 && b[0] == b'<' && b[1] == b'|' && b[b.len() - 2] == b'|' && b[b.len() - 1] == b'>'
 }
 
 #[cfg(test)]

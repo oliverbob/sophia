@@ -86,3 +86,16 @@ fn chat_template_round_trips_through_real_vocab() {
     // atomic special-token encoding is a separate concern.)
     assert!(tk.round_trips(&prompt), "chat prompt round-trip failed");
 }
+
+#[test]
+fn special_tokens_encode_atomically() {
+    let Some(tk) = tokenizer_or_skip() else { return };
+    // An im_start token must encode to exactly one id, and decode back.
+    let ids = tk.encode("###");
+    assert_eq!(ids.len(), 1, "### should be one atomic token, got {ids:?}");
+    assert_eq!(tk.decode(&ids), "###");
+    // Embedded in text: the token stays atomic amid BPE-encoded neighbors.
+    let mixed = tk.encode("hi###");
+    assert!(mixed.contains(&ids[0]), "### id missing from {mixed:?}");
+    assert_eq!(tk.decode(&mixed), "hi###");
+}

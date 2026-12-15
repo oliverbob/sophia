@@ -6,6 +6,55 @@ use crate::vocab::Vocab;
 
 /// Encode text to token ids.
 pub fn encode(vocab: &Vocab, text: &str) -> Vec<u32> {
+    encode_with_specials(vocab, text, &[])
+}
+
+/// Encode text to token ids, treating each string in `specials` as a single
+/// atomic token (matched leftmost-longest, non-overlapping). Text outside
+/// special tokens goes through the normal byte-level BPE path.
+///
+/// Special tokens must exist in `vocab`; occurrences whose string is not a
+/// known token are skipped (treated as ordinary text).
+pub fn encode_with_specials(vocab: &Vocab, text: &str, specials: &[String]) -> Vec<u32> {
+    if specials.is_empty() {
+        return encode_plain(vocab, text);
+    }
+    let mut ids = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        // Leftmost special-token occurrence.
+        let mut best_pos = usize::MAX;
+        let mut best_tok = "";
+        for s in specials.iter() {
+            if s.is_empty() {
+                continue;
+            }
+            if let Some(pos) = rest.find(s.as_str()) {
+                if pos < best_pos {
+                    best_pos = pos;
+                    best_tok = s.as_str();
+                }
+            }
+        }
+        if best_pos == usize::MAX {
+            ids.extend(encode_plain(vocab, rest));
+            break;
+        }
+        if best_pos > 0 {
+            ids.extend(encode_plain(vocab, &rest[..best_pos]));
+        }
+        match vocab.token_id(best_tok) {
+            Some(id) => ids.push(id),
+            // Unknown special: fall through as ordinary text.
+            None => ids.extend(encode_plain(vocab, best_tok)),
+        }
+        rest = &rest[best_pos + best_tok.len()..];
+    }
+    ids
+}
+
+/// Plain byte-level BPE encode (no special-token handling).
+fn encode_plain(vocab: &Vocab, text: &str) -> Vec<u32> {
     let symbols = byte_to_symbol();
     let mut ids = Vec::new();
     for piece in pretokenize(text) {
@@ -101,5 +150,41 @@ mod tests {
         );
         let decoded = decode(&vocab, &[1]);
         assert_eq!(decoded, " y");
+    }
+
+    #[test]
+    fn special_tokens_are_atomic() {
+        // vocab: a=0, b=1, <|sp|>=2
+        let vocab = Vocab::for_test(
+            vec!["a".into(), "b".into(), "<|sp|>".into()],
+            vec![],
+        );
+        let specials = vec!["<|sp|>".to_string()];
+        let ids = encode_with_specials(&vocab, "a<|sp|>b", &specials);
+        assert_eq!(ids, vec![0, 2, 1]);
+    }
+
+    #[test]
+    fn special_token_round_trip() {
+        let vocab = Vocab::for_test(
+            vec!["a".into(), "b".into(), "<|sp|>".into()],
+            vec![],
+        );
+        let specials = vec!["<|sp|>".to_string()];
+        let text = "a<|sp|>b";
+        let ids = encode_with_specials(&vocab, text, &specials);
+        assert_eq!(decode(&vocab, &ids), text);
+    }
+
+    #[test]
+    fn adjacent_special_tokens() {
+        let vocab = Vocab::for_test(
+            vec!["<|a|>".into(), "<|/a|>".into()],
+            vec![],
+        );
+        let specials = vec!["<|a|>".to_string(), "<|/a|>".to_string()];
+        let ids = encode_with_specials(&vocab, "<|a|><|/a|>", &specials);
+        assert_eq!(ids, vec![0, 1]);
+        assert_eq!(decode(&vocab, &ids), "<|a|><|/a|>");
     }
 }
