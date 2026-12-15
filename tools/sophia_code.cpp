@@ -3144,7 +3144,8 @@ bool run_command(TuiRef& r, const std::string& name, const std::string& arg) {
         if (total > 0) { st.contexts.push_back(block); out = "added " + arg + " (" + std::to_string(total) + " bytes)"; }
         else out = "nothing added for " + arg;
     } else if (name == "compact") {
-        out = do_compact(r, "");
+        do_compact(r, "");
+        return false;  // do_compact already logged the recap/details; skip the bare line
     } else if (name == "settings") {
         r.settings_open = true;
         r.settings_sel = 0;
