@@ -40,6 +40,18 @@ impl GgufValue {
         }
     }
 
+    pub fn as_i32(&self) -> Option<i32> {
+        match self {
+            GgufValue::I32(v) => Some(*v),
+            GgufValue::U8(v) => Some(*v as i32),
+            GgufValue::I8(v) => Some(*v as i32),
+            GgufValue::U16(v) => Some(*v as i32),
+            GgufValue::I16(v) => Some(*v as i32),
+            GgufValue::U32(v) if *v <= i32::MAX as u32 => Some(*v as i32),
+            _ => None,
+        }
+    }
+
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             GgufValue::F64(v) => Some(*v),

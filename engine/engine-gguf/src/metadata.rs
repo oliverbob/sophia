@@ -39,6 +39,14 @@ impl GgufMetadata {
         self.entries.get(key).and_then(|v| v.as_str())
     }
 
+    /// Array value by key (typed elements live inside `GgufValue::Array`).
+    pub fn array(&self, key: &str) -> Option<&Vec<GgufValue>> {
+        match self.entries.get(key)? {
+            GgufValue::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+
     /// Parse KV pairs from `reader` until `count` entries are read.
     /// Leaves the cursor positioned right after the last entry.
     pub fn parse(reader: &mut Reader<'_>, count: u64) -> Result<Self, GgufError> {

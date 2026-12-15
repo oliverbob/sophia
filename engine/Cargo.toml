@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine-host", "engine-ffi", "engine-gguf"]
+members = ["engine-host", "engine-ffi", "engine-gguf", "engine-tokenizer"]
 
 [workspace.package]
 version = "0.1.0"

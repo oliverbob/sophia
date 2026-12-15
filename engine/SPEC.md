@@ -81,15 +81,53 @@ business logic in the shim.
 
 ## 6. Model mapping (from public artifacts)
 
-Qwen4-35B-A3B GGUF metadata (read from the shard header, not hardcoded):
+Qwen4-35B-A3B GGUF metadata (read from the shard header, not hardcoded).
+All values below were verified against the actual shard-1 header:
 
+Core:
 - `qwen4exp.block_count = 41`, `embedding_length = 2048`
 - `attention.head_count = 16`, `head_count_kv = 2` (GQA)
-- `rope.freq_base = 1e7`, `rope.dimension_count = 64`
+- `attention.key_length = 256`, `attention.value_length = 256`
+- `rope.freq_base = 1e7`, `rope.dimension_count = 64`,
+  `rope.dimension_sections` = ARRAY[4] i32 (multi-section RoPE)
 - `expert_count = 256`, `expert_used_count = 8`,
   `expert_feed_forward_length = 512` (+ shared expert, same size)
 - `nextn_predict_layers = 1` (MTP head)
-- Quant: `UD-IQ4_XS`, 2 shards, 911 tensors.
+- Quant: `UD-IQ4_XS` (`file_type = 30`), 2 shards, 912 tensors per split
+  (`split.tensors.count = 912`, `split.count = 2`)
+
+Hybrid attention/SSM (NOT a pure transformer):
+- `attention.recurrent_layers` = ARRAY[41] bool — per-layer recurrent flag
+- `full_attention_interval = 4` — full attention every 4 layers
+- SSM block: `ssm.conv_kernel = 4`, `ssm.state_size = 128`,
+  `ssm.group_count = 16`, `ssm.time_step_rank = 32`, `ssm.inner_size = 4096`
+
+Hyper-connections:
+- `hyper_connection.count = 4`, `hyper_connection.low_rank = 256`
+- Tensor family `blk.N.hc_*` (hc_attn_norm, hc_attn_down_inject,
+  hc_ffn_down_inject, ...) carries hyper-connection state
+
+Sparse-attention indexer:
+- `attention.indexer.head_count = 4`, `indexer.key_length = 128`,
+  `indexer.top_k = 2048`
+- `attention.compress_ratios` = ARRAY[41] i32 (per-layer compression)
+
+PLE (per-layer n-gram embeddings):
+- `ple.layers = [1]`, `ple.ngram_size = 3`, `ple.heads_per_ngram = 8`,
+  `ple.conv_kernel = 4`, `ple.eos_token_id = 248044`,
+  `ple.image_token_id = 248056`
+- `embedding_length_per_layer_input = 128`
+- `ple.layer_multipliers` (3×i64), `ple.head_offsets` (16×i64),
+  `ple.head_vocab_sizes` (16×i64)
+
+Tokenizer (`tokenizer.ggml.*`):
+- `model = gpt2`, `pre = qwen4` — byte-level BPE
+- 248,320 vocab tokens, 247,587 merges
+- `eos_token_id = 248046`, `padding_token_id = 248044`
+- `add_bos_token = false`, `add_eos_token = false`, `clean_spaces = false`
+- `tokenizer.chat_template`: Qwen4 Jinja template with thinking blocks
+  (`</think>
+
 
 DFlash2 drafter (safetensors, 81 tensors, BF16):
 
@@ -114,14 +152,19 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
 
 - **Wave 0 (done):** repo skeleton, FFI surface + stubs, HTTP `/healthz`,
   kernel build + ptxas spill gate (`engine/check.sh`).
-- **Wave 1:** tokenizer + chat template, GGUF shard reader, weight loading,
-  single-layer forward correctness test.
+- **Wave 1a — DONE:** `engine-gguf` crate: GGUF v3 header/KV/tensor
+  directory, multi-shard mmap, validated against the real Qwen4 shards.
+- **Wave 1b — DONE:** `engine-tokenizer` crate: byte-level BPE (gpt2/qwen4
+  pre-tokenization), vocab from GGUF metadata, minimal chat renderer;
+  encode/decode round-trips verified against the real 248k vocab.
+- **Wave 1c — next:** weight loading into the model graph + single-layer
+  forward correctness test (needs IQ4_XS dequant).
 - **Wave 2:** full transformer forward, sampling pipeline, non-streaming
   `/v1/chat/completions`.
 - **Wave 3:** paged KV + block tables, SSE streaming, continuous batching.
-- **Wave 4:** CUDA Graph capture/replay, L2 hints, pinned staging.
-- **Wave 5:** DFlash2 drafter + speculative decoding.
-- **Wave 6:** metrics surface, gate evaluator, adaptive controller (RSI
+- **Wave 3:** CUDA Graph capture/replay, L2 hints, pinned staging.
+- **Wave 4:** DFlash2 drafter + speculative decoding.
+- **Wave 5:** metrics surface, gate evaluator, adaptive controller (RSI
   inner loop), parity run vs. legacy engine recorded in `tools/rsi`.
 
 No wave ships ahead of its correctness test. Legacy C++ engine stays the
