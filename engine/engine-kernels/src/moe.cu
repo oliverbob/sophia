@@ -123,6 +123,37 @@ __global__ void grouped_moe_gemm_kernel(
     }
 }
 
+/* ---- MoE FFN decode helpers ----
+
+   silu_mul: act[i] = silu(gate[i]) * up[i], elementwise (bf16 in/out).
+   Mirrors engine-forward moe.rs: act = silu(g) * u, silu(g) = g*sigmoid(g). */
+__global__ void silu_mul_kernel(const __nv_bfloat16* __restrict__ gate,
+                                const __nv_bfloat16* __restrict__ up,
+                                __nv_bfloat16* __restrict__ act, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const float g = __bfloat162float(gate[i]);
+    const float u = __bfloat162float(up[i]);
+    const float sig = 1.0f / (1.0f + expf(-g));
+    act[i] = __float2bfloat16_rn(g * sig * u);
+}
+
+/* accum_weighted: out[o] = sum_s weights[s] * src[s*hidden + o].
+   Reduces the routed experts' down-projections into the residual stream,
+   weighted by each expert's router probability. */
+__global__ void accum_weighted_kernel(const __nv_bfloat16* __restrict__ src,
+                                      const float* __restrict__ weights,
+                                      __nv_bfloat16* __restrict__ out,
+                                      int slots, int hidden) {
+    const int o = blockIdx.x * blockDim.x + threadIdx.x;
+    if (o >= hidden) return;
+    float acc = 0.0f;
+    for (int s = 0; s < slots; ++s)
+        acc += weights[s] *
+               __bfloat162float(src[static_cast<size_t>(s) * hidden + o]);
+    out[o] = __float2bfloat16_rn(acc);
+}
+
 }  // namespace
 
 /* ---- C entry points ---- */
@@ -183,6 +214,35 @@ int ek_moe_grouped_gemm(const float* w_contig, const void* x, void* y,
         static_cast<__nv_bfloat16*>(y),
         static_cast<const GemmTask*>(tasks), num_tasks,
         dim_in, dim_out);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    err = cudaDeviceSynchronize();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    return ENGINE_OK;
+}
+
+int ek_moe_silu_mul(const void* gate, const void* up, void* act, int count) {
+    if (count <= 0) return ENGINE_OK;
+    const int threads = 256;
+    const int blocks = (count + threads - 1) / threads;
+    silu_mul_kernel<<<blocks, threads>>>(
+        static_cast<const __nv_bfloat16*>(gate),
+        static_cast<const __nv_bfloat16*>(up),
+        static_cast<__nv_bfloat16*>(act), count);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    err = cudaDeviceSynchronize();
+    return err == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+int ek_moe_accum_weighted(const void* src, const float* weights, void* out,
+                          int slots, int hidden) {
+    if (hidden <= 0) return ENGINE_OK;
+    const int threads = 256;
+    const int blocks = (hidden + threads - 1) / threads;
+    accum_weighted_kernel<<<blocks, threads>>>(
+        static_cast<const __nv_bfloat16*>(src), weights,
+        static_cast<__nv_bfloat16*>(out), slots, hidden);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
     err = cudaDeviceSynchronize();

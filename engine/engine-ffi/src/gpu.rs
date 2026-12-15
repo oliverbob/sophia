@@ -188,6 +188,56 @@ pub fn moe_grouped_gemm(
     }
 }
 
+/// Elementwise `act = silu(gate) * up` over `count` bf16 elements.
+pub fn moe_silu_mul(
+    gate: &DeviceBuf,
+    up: &DeviceBuf,
+    act: &DeviceBuf,
+    count: i32,
+) -> Result<(), i32> {
+    // SAFETY: all three buffers span `count` bf16 elements.
+    let rc = unsafe {
+        ek_moe_silu_mul(
+            gate.ptr() as *const c_void,
+            up.ptr() as *const c_void,
+            act.ptr() as *mut c_void,
+            count,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// `out[o] = sum_s weights[s] * src[s*hidden + o]` — reduces the routed
+/// experts' down-projections into the residual, weighted by router probs.
+pub fn moe_accum_weighted(
+    src: &DeviceBuf,
+    weights: &DeviceBuf,
+    out: &DeviceBuf,
+    slots: i32,
+    hidden: i32,
+) -> Result<(), i32> {
+    // SAFETY: src spans slots*hidden bf16, weights spans slots f32,
+    // out spans hidden bf16.
+    let rc = unsafe {
+        ek_moe_accum_weighted(
+            src.ptr() as *const c_void,
+            weights.ptr() as *const f32,
+            out.ptr() as *mut c_void,
+            slots,
+            hidden,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 extern "C" {
     fn ek_device_count() -> i32;
     fn ek_smoke(out: *mut i32) -> i32;
@@ -220,5 +270,18 @@ extern "C" {
         num_tasks: i32,
         dim_in: i32,
         dim_out: i32,
+    ) -> i32;
+    fn ek_moe_silu_mul(
+        gate: *const c_void,
+        up: *const c_void,
+        act: *mut c_void,
+        count: i32,
+    ) -> i32;
+    fn ek_moe_accum_weighted(
+        src: *const c_void,
+        weights: *const f32,
+        out: *mut c_void,
+        slots: i32,
+        hidden: i32,
     ) -> i32;
 }

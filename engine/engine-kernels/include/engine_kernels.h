@@ -47,6 +47,12 @@ int ek_moe_transpose(int type_id, const void *quant_w, float *f32_w,
 int ek_moe_grouped_gemm(const float *w_contig, const void *x, void *y,
                         const void *tasks, int num_tasks,
                         int dim_in, int dim_out);
+/* MoE FFN decode helpers (bf16 in/out). silu_mul: act = silu(gate)*up over
+ * `count` elements. accum_weighted: out[o] = sum_s weights[s]*src[s*hidden+o]
+ * (reduces routed experts' down-projections into the residual). */
+int ek_moe_silu_mul(const void *gate, const void *up, void *act, int count);
+int ek_moe_accum_weighted(const void *src, const float *weights, void *out,
+                          int slots, int hidden);
 
 #ifdef __cplusplus
 }
