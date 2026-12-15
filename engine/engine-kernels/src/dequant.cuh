@@ -46,7 +46,9 @@ __device__ __forceinline__ float mxfp4_value(int idx) {
     constexpr uint64_t kMag = 0x0C08060403020100ull;
     const int u = idx & 15;
     const int m = static_cast<int>((kMag >> (8 * (u & 7))) & 0xFF);
-    return (u & 8) ? -static_cast<float>(m) : static_cast<float>(m);
+    /* Match CPU: i8 has no signed zero, so index 8 maps to +0.0f, not -0.0f. */
+    if (u & 8) return m == 0 ? 0.0f : -static_cast<float>(m);
+    return static_cast<float>(m);
 }
 
 /* K-quant sub-block scale/min (6-bit each) from the 12-byte packed array. */
