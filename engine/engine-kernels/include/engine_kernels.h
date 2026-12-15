@@ -3,6 +3,7 @@
 #define ENGINE_KERNELS_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Status codes (mirrored by engine-ffi's Rust constants). */
 #define ENGINE_OK 0
@@ -124,6 +125,18 @@ int ek_qsa_attend(const float *q_normed, const float *qg,
  * writes the token's embedding column to `out` [hidden]. */
 int ek_embed_gather(const float *embed, int vocab, int token, float *out,
                     int hidden);
+
+/* Wave G3 (path A): exact-repack fused-dequant MoE grouped GEMM.
+ * ek_moe_repack_iq4xs: interleaved IQ4_XS experts ([npos * 136] raw, one block
+ * per (hidden,inter) position across all experts) -> expert-contiguous
+ * codes[num_experts * npos] (unpacked 4-bit) + headers[npos * 8].
+ * ek_moe_grouped_gemm_iq4xs: grouped GEMM dequantizing on the fly from codes +
+ * headers; bit-identical to ek_moe_transpose + ek_moe_grouped_gemm. */
+int ek_moe_repack_iq4xs(const uint8_t *raw, uint8_t *codes, uint8_t *headers,
+                        int npos, int num_experts);
+int ek_moe_grouped_gemm_iq4xs(const uint8_t *codes, const uint8_t *headers,
+                              const void *x, void *y, const void *tasks,
+                              int num_tasks, int dim_in, int dim_out, int npos);
 
 #ifdef __cplusplus
 }

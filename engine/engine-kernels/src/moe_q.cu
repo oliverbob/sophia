@@ -1,0 +1,126 @@
+/* Fused-dequant MoE grouped GEMM for the exact-repack (path A) design.
+ *
+ * ek_moe_repack_iq4xs transforms the interleaved IQ4_XS expert tensor
+ * ([npos blocks x 136 B], one block per (hidden, inter) position covering all
+ * 256 experts) into an expert-contiguous layout:
+ *   - codes[e * npos + p] : the 4-bit code for expert e at position p, stored
+ *     unpacked in a byte.
+ *   - headers[p * 8 ..]   : the position's 8-byte IQ4_XS header (d + scales).
+ *
+ * ek_moe_grouped_gemm_iq4xs then runs the grouped GEMM dequantizing on the fly
+ * from codes + headers. Because the dequant formula is bit-exact against the
+ * oracle (see repack_exact tests), this GEMM's output is bit-identical to the
+ * f32 path (ek_moe_transpose + ek_moe_grouped_gemm) for the same inputs.
+ */
+
+#include "engine_kernels.h"
+#include "dequant.cuh"
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+
+namespace {
+
+using namespace ek;
+
+struct GemmTask {
+    int expert;
+    int row_start;
+    int row_count;
+};
+
+__global__ void repack_iq4xs_kernel(const uint8_t* __restrict__ raw,
+                                    uint8_t* __restrict__ codes,
+                                    uint8_t* __restrict__ headers, int npos,
+                                    int num_experts) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)num_experts * (long long)npos;
+    if (idx >= total) return;
+    const int e = (int)(idx / npos);
+    const int p = (int)(idx % npos);
+    const uint8_t* block = raw + (long long)p * 136;
+    if (e == 0) {
+        uint8_t* h = headers + (long long)p * 8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) h[j] = block[j];
+    }
+    const int w = e / 32; /* sub-window 0..7 */
+    const int k = e % 32; /* nibble index within the sub-window */
+    const uint8_t* qs = block + 8 + w * 16;
+    const uint8_t nib = (k < 16) ? (uint8_t)(qs[k] & 0x0F)
+                                 : (uint8_t)(qs[k - 16] >> 4);
+    codes[(long long)e * npos + p] = nib;
+}
+
+__global__ void gemm_iq4xs_kernel(const uint8_t* __restrict__ codes,
+                                  const uint8_t* __restrict__ headers,
+                                  const __nv_bfloat16* __restrict__ x,
+                                  __nv_bfloat16* __restrict__ y,
+                                  const GemmTask* __restrict__ tasks,
+                                  int num_tasks, int dim_in, int dim_out,
+                                  int npos) {
+    const int task = blockIdx.x;
+    if (task >= num_tasks) return;
+    const int expert = tasks[task].expert;
+    const int row_start = tasks[task].row_start;
+    const int row_count = tasks[task].row_count;
+    const int w = expert / 32;
+    const uint8_t* codes_e = codes + (long long)expert * (long long)npos;
+    const int total = row_count * dim_out;
+    for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const int r = idx / dim_out;
+        const int o = idx % dim_out;
+        const int row = row_start + r;
+        const __nv_bfloat16* xrow = x + (long long)row * dim_in;
+        __nv_bfloat16* yrow = y + (long long)row * dim_out;
+        float acc = 0.0f;
+        for (int i = 0; i < dim_in; ++i) {
+            const long long p = (long long)i * dim_out + o;
+            const uint8_t* h = headers + p * 8;
+            const float d = f16_to_f32((unsigned)h[0] | ((unsigned)h[1] << 8));
+            const unsigned scales_h = (unsigned)h[2] | ((unsigned)h[3] << 8);
+            const unsigned scales_l =
+                (unsigned)h[4] | ((unsigned)h[5] << 8) |
+                ((unsigned)h[6] << 16) | ((unsigned)h[7] << 24);
+            const unsigned lo = (scales_l >> (4 * w)) & 0xFu;
+            const unsigned hi = ((scales_h >> (2 * w)) & 3u) << 4;
+            const float dl = d * (float)((int)(lo | hi) - 32);
+            const float val = iq4nl_value((int)codes_e[p]) * dl;
+            acc += __bfloat162float(xrow[i]) * val;
+        }
+        yrow[o] = __float2bfloat16_rn(acc);
+    }
+}
+
+}  // namespace
+
+int ek_moe_repack_iq4xs(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
+                        int npos, int num_experts) {
+    if (raw == nullptr || codes == nullptr || headers == nullptr)
+        return ENGINE_BAD_ARG;
+    if (npos <= 0 || num_experts <= 0) return ENGINE_BAD_ARG;
+    const int threads = 256;
+    const long long total = (long long)num_experts * (long long)npos;
+    const long long blocks = (total + threads - 1) / threads;
+    if (blocks > 2147483647LL) return ENGINE_BAD_ARG;
+    repack_iq4xs_kernel<<<(unsigned)blocks, threads>>>(raw, codes, headers,
+                                                       npos, num_experts);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+int ek_moe_grouped_gemm_iq4xs(const uint8_t* codes, const uint8_t* headers,
+                              const void* x, void* y, const void* tasks,
+                              int num_tasks, int dim_in, int dim_out,
+                              int npos) {
+    if (codes == nullptr || headers == nullptr || x == nullptr || y == nullptr ||
+        tasks == nullptr)
+        return ENGINE_BAD_ARG;
+    if (num_tasks <= 0) return ENGINE_OK;
+    gemm_iq4xs_kernel<<<num_tasks, 128>>>(
+        codes, headers, (const __nv_bfloat16*)x, (__nv_bfloat16*)y,
+        (const GemmTask*)tasks, num_tasks, dim_in, dim_out, npos);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}

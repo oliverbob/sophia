@@ -188,6 +188,66 @@ pub fn moe_grouped_gemm(
     }
 }
 
+/// Exact-repack (path A): interleaved IQ4_XS experts -> expert-contiguous
+/// codes (unpacked 4-bit) + per-position 8-byte headers.
+pub fn moe_repack_iq4xs(
+    raw: &DeviceBuf,
+    codes: &DeviceBuf,
+    headers: &DeviceBuf,
+    npos: i32,
+    num_experts: i32,
+) -> Result<(), i32> {
+    // SAFETY: raw spans npos*136 bytes; codes spans num_experts*npos;
+    // headers spans npos*8.
+    let rc = unsafe {
+        ek_moe_repack_iq4xs(
+            raw.ptr() as *const u8,
+            codes.ptr() as *mut u8,
+            headers.ptr() as *mut u8,
+            npos,
+            num_experts,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Fused-dequant grouped GEMM over repacked IQ4_XS codes + headers.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_gemm_iq4xs(
+    codes: &DeviceBuf,
+    headers: &DeviceBuf,
+    x: &DeviceBuf,
+    y: &DeviceBuf,
+    tasks: &[GemmTask],
+    dim_in: i32,
+    dim_out: i32,
+    npos: i32,
+) -> Result<(), i32> {
+    // SAFETY: codes/headers/x/y span their declared ranges; tasks outlives call.
+    let rc = unsafe {
+        ek_moe_grouped_gemm_iq4xs(
+            codes.ptr() as *const u8,
+            headers.ptr() as *const u8,
+            x.ptr() as *const c_void,
+            y.ptr() as *mut c_void,
+            tasks.as_ptr() as *const c_void,
+            tasks.len() as i32,
+            dim_in,
+            dim_out,
+            npos,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 /// Elementwise `act = silu(gate) * up` over `count` bf16 elements.
 pub fn moe_silu_mul(
     gate: &DeviceBuf,
@@ -690,6 +750,24 @@ extern "C" {
         num_tasks: i32,
         dim_in: i32,
         dim_out: i32,
+    ) -> i32;
+    fn ek_moe_repack_iq4xs(
+        raw: *const u8,
+        codes: *mut u8,
+        headers: *mut u8,
+        npos: i32,
+        num_experts: i32,
+    ) -> i32;
+    fn ek_moe_grouped_gemm_iq4xs(
+        codes: *const u8,
+        headers: *const u8,
+        x: *const c_void,
+        y: *mut c_void,
+        tasks: *const c_void,
+        num_tasks: i32,
+        dim_in: i32,
+        dim_out: i32,
+        npos: i32,
     ) -> i32;
     fn ek_moe_silu_mul(
         gate: *const c_void,
