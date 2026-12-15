@@ -32,6 +32,7 @@ pub struct Qwen4Layer {
 /// Recurrent state for one decoder layer.
 pub struct Qwen4LayerState {
     pub deltanet: Option<deltanet::DeltaNetState>,
+    pub qsa: Option<attention::QsaState>,
 }
 
 impl Qwen4LayerState {
@@ -39,6 +40,7 @@ impl Qwen4LayerState {
         Self {
             deltanet: (layer_type == LayerType::Linear)
                 .then(|| deltanet::DeltaNetState::new(cfg)),
+            qsa: (layer_type == LayerType::Full).then(attention::QsaState::new),
         }
     }
 }
@@ -54,11 +56,6 @@ impl Qwen4Layer {
     ) {
         let hidden = cfg.hidden_size;
         debug_assert_eq!(stream.len(), cfg.hc_width());
-        debug_assert_eq!(
-            self.layer_type,
-            LayerType::Linear,
-            "QSA layer forward lands with the attention wave"
-        );
 
         let mut mixed = vec![0.0f32; hidden];
         let mut inject = vec![0.0f32; cfg.hc_count];
@@ -74,12 +71,17 @@ impl Qwen4Layer {
             &mut mixed,
             &mut inject,
         );
-        let dn = self.deltanet.as_ref().expect("linear layer has weights");
-        let dn_state = state
-            .deltanet
-            .as_mut()
-            .expect("linear layer has state");
-        deltanet::step(dn, dn_state, &mixed, cfg, &mut mixer_out);
+        match (&self.deltanet, &self.qsa) {
+            (Some(dn), None) => {
+                let st = state.deltanet.as_mut().expect("deltanet state");
+                deltanet::step(dn, st, &mixed, cfg, &mut mixer_out);
+            }
+            (None, Some(qsa)) => {
+                let qs = state.qsa.as_mut().expect("qsa state");
+                attention::decode_step(qsa, cfg, qs, &mixed, &mut mixer_out);
+            }
+            _ => unreachable!("exactly one mixer per layer"),
+        }
         inject_streams(stream, &mixer_out, &inject, hidden, cfg.hc_count);
 
         // --- FFN sublayer.
@@ -145,7 +147,10 @@ impl Qwen4Layer {
                     );
                 }
             }
-            (None, Some(qsa)) => attention::prefill(qsa, cfg, &mixed, &mut mixer_out),
+            (None, Some(qsa)) => {
+                let qs = state.qsa.as_mut().expect("qsa state");
+                attention::prefill(qsa, cfg, &mixed, qs, &mut mixer_out)
+            }
             _ => unreachable!("exactly one mixer per layer"),
         }
         for token in 0..t {

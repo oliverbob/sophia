@@ -266,7 +266,14 @@ fn dump_layer3_for_crossval() {
             );
         }
         let mut mixer_out = vec![0.0f32; T * hidden];
-        attention::prefill(layer.qsa.as_ref().unwrap(), &cfg, &mixed, &mut mixer_out);
+        let mut qsa_state = engine_forward::qwen4::attention::QsaState::new();
+        attention::prefill(
+            layer.qsa.as_ref().unwrap(),
+            &cfg,
+            &mixed,
+            &mut qsa_state,
+            &mut mixer_out,
+        );
         dump("dbg.mixed", vec![T, hidden], &mixed);
         dump("dbg.inject", vec![T, cfg.hc_count], &inject);
         dump("dbg.mixer_out", vec![T, hidden], &mixer_out);
@@ -278,4 +285,81 @@ fn dump_layer3_for_crossval() {
     )
     .unwrap();
     eprintln!("dumped layer-3 cross-val artifacts to {}", out_dir.display());
+}
+
+/// Prefill and per-token decode must agree: run the same initial streams
+/// through (a) batched prefill and (b) decode-from-scratch, and compare
+/// the final residual streams. Catches KV-cache / incremental-state bugs
+/// that prefill-only validation cannot see.
+fn assert_prefill_decode_equivalent(layer_idx: usize, seed: u64) {
+    let path = shard1();
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+    let model = GgufModel::open(&[path.as_path()]).expect("open shard 1");
+    let embd = model.find("token_embd.weight").expect("token_embd");
+    let vocab = *embd.dims.last().expect("dims") as usize;
+    let cfg = Qwen4Config::from_metadata(model.metadata(), vocab).expect("config");
+    let layer = weights::load_layer(&model, &cfg, layer_idx).expect("load layer");
+
+    const T: usize = 12;
+    let hw = cfg.hc_width();
+    let mut rng = Rng(seed);
+    let mut init = vec![0.0f32; T * hw];
+    for v in init.iter_mut() {
+        *v = rng.next_f32() * 0.1;
+    }
+
+    // (a) Batched prefill.
+    let mut state_a = Qwen4LayerState::new(&cfg, layer.layer_type);
+    let mut streams_a = init.clone();
+    layer.prefill(&cfg, &mut state_a, &mut streams_a);
+
+    // (b) Token-by-token decode from the same initial streams.
+    let mut state_b = Qwen4LayerState::new(&cfg, layer.layer_type);
+    let mut streams_b = init.clone();
+    for t in 0..T {
+        layer.forward(
+            &cfg,
+            &mut state_b,
+            &mut streams_b[t * hw..(t + 1) * hw],
+        );
+    }
+
+    assert!(
+        streams_a.iter().chain(streams_b.iter()).all(|v| v.is_finite()),
+        "layer {layer_idx}: non-finite output"
+    );
+    let mut max_diff = 0.0f32;
+    for (a, b) in streams_a.iter().zip(&streams_b) {
+        max_diff = max_diff.max((a - b).abs());
+    }
+    assert!(
+        max_diff < 1e-4,
+        "layer {layer_idx}: prefill vs decode diverged (max {max_diff:.3e})"
+    );
+    eprintln!(
+        "layer {layer_idx}: prefill == decode (max diff {max_diff:.3e})"
+    );
+}
+
+#[test]
+fn prefill_decode_equivalence_deltanet_layer0() {
+    let path = shard1();
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+    assert_prefill_decode_equivalent(0, 0x5EED01);
+}
+
+#[test]
+fn prefill_decode_equivalence_qsa_layer3() {
+    let path = shard1();
+    if !path.exists() {
+        eprintln!("SKIP: {} not found", path.display());
+        return;
+    }
+    assert_prefill_decode_equivalent(3, 0x5EED03);
 }

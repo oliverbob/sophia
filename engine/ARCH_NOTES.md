@@ -95,9 +95,12 @@ implementation wave; open questions are listed at the end.
    64 dims, 32 frequencies, theta 1e7; xval-verified. Text-only M-RoPE
    grids coincide with the token index.
 
-**New open item — decode path:** `attention::prefill` covers prompt
-processing; per-token decode with a KV cache for QSA layers (and conv/
-recurrent state carry for DeltaNet layers) lands with the serving wave.
+**Decode path — RESOLVED:** `attention::decode_step` + `QsaState`
+(KV cache + incremental indexer compression: compressed group keys +
+current unfinished group's raw keys) implement per-token QSA decode;
+`Qwen4Layer::forward` dispatches DeltaNet vs QSA. Prefill populates the
+decode state for handoff. Equivalence tests prove prefill ≡ decode:
+layer 0 bit-exact (0.0), layer 3 max diff 7.2e-6 (fp ordering).
 
 ## Cross-validation harness (the correctness gate for this wave)
 

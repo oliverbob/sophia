@@ -101,8 +101,15 @@ fn select_groups(scores: &[f32], budget: usize) -> Vec<usize> {
 }
 
 /// QSA prefill forward: `xs` (`[T × hidden]`) → `out` (`[T × hidden]`).
-/// No KV cache — the cached decode path lands with the serving wave.
-pub fn prefill(w: &QsaWeights, cfg: &Qwen4Config, xs: &[f32], out: &mut [f32]) {
+/// Populates `state` with the KV cache and indexer compression state so
+/// decoding can continue from the prompt boundary.
+pub fn prefill(
+    w: &QsaWeights,
+    cfg: &Qwen4Config,
+    xs: &[f32],
+    state: &mut QsaState,
+    out: &mut [f32],
+) {
     let hidden = cfg.hidden_size;
     let t = xs.len() / hidden;
     debug_assert_eq!(xs.len(), t * hidden);
@@ -311,4 +318,261 @@ pub fn prefill(w: &QsaWeights, cfg: &Qwen4Config, xs: &[f32], out: &mut [f32]) {
             &mut out[token * hidden..(token + 1) * hidden],
         );
     }
+
+    // Hand off to decode: move the computed caches into the state.
+    state.k = k_all;
+    state.v = v_all;
+    state.len = t;
+    state.compressed = k_comp;
+    state.tail = ki_all[n_groups * group_size..].to_vec();
+}
+
+/// Per-layer decode state: KV cache plus the incremental indexer
+/// compression state (compressed group keys + the current unfinished
+/// group's raw keys).
+pub struct QsaState {
+    /// KV cache, `[cap × kv_dim]` each; `len` entries valid.
+    pub k: Vec<f32>,
+    pub v: Vec<f32>,
+    /// Number of valid cache entries (= next position).
+    pub len: usize,
+    /// Compressed indexer keys, `[n_groups × idx_dim]`, rope'd at each
+    /// group's first position.
+    pub compressed: Vec<f32>,
+    /// Raw indexer keys of the current unfinished group (≤ group_size − 1
+    /// entries, oldest first).
+    pub tail: Vec<f32>,
+}
+
+impl QsaState {
+    pub fn new() -> Self {
+        Self {
+            k: Vec::new(),
+            v: Vec::new(),
+            len: 0,
+            compressed: Vec::new(),
+            tail: Vec::new(),
+        }
+    }
+}
+
+impl Default for QsaState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One decode step: reads `x` (`[hidden]`) at position `state.len`,
+/// updates the caches, writes the layer output to `out` (`[hidden]`).
+pub fn decode_step(
+    w: &QsaWeights,
+    cfg: &Qwen4Config,
+    state: &mut QsaState,
+    x: &[f32],
+    out: &mut [f32],
+) {
+    let hidden = cfg.hidden_size;
+    let pos = state.len;
+    let heads = cfg.num_attention_heads;
+    let head_dim = cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * head_dim;
+    let q_dim = heads * head_dim;
+    let idx_q_dim = cfg.indexer_heads * cfg.indexer_head_dim;
+    let group_size = cfg.indexer_compress_ratio;
+    let group_budget = cfg.indexer_budget / cfg.indexer_compress_ratio;
+    let inv_freq = inv_freqs(cfg);
+    let half = cfg.rope_dim / 2;
+    let idx_scale = 1.0 / (cfg.indexer_head_dim as f32).sqrt();
+    let scale = 1.0 / (head_dim as f32).sqrt();
+
+    debug_assert_eq!(x.len(), hidden);
+    debug_assert_eq!(out.len(), hidden);
+
+    // Projections.
+    let mut qg = vec![0.0f32; q_dim * 2];
+    proj_row(&w.q, hidden, x, &mut qg);
+    let mut k_buf = vec![0.0f32; kv_dim];
+    proj_row(&w.k, hidden, x, &mut k_buf);
+    let mut v_buf = vec![0.0f32; kv_dim];
+    proj_row(&w.v, hidden, x, &mut v_buf);
+    let mut qi = vec![0.0f32; idx_q_dim];
+    proj_row(&w.indexer_q, hidden, x, &mut qi);
+    let mut ki = vec![0.0f32; cfg.indexer_head_dim];
+    proj_row(&w.indexer_k, hidden, x, &mut ki);
+
+    // cos/sin at the current position.
+    let mut cos = vec![0.0f32; half];
+    let mut sin = vec![0.0f32; half];
+    for i in 0..half {
+        let angle = pos as f32 * inv_freq[i];
+        cos[i] = angle.cos();
+        sin[i] = angle.sin();
+    }
+
+    // Query: per-head norm + rope.
+    let mut q_normed = vec![0.0f32; q_dim];
+    for h in 0..heads {
+        let head = &qg[h * head_dim * 2..(h + 1) * head_dim * 2];
+        rmsnorm_1pw(
+            &head[..head_dim],
+            &w.q_norm,
+            cfg.rms_norm_eps,
+            &mut q_normed[h * head_dim..(h + 1) * head_dim],
+        );
+    }
+    rope_rows(&mut q_normed, head_dim, cfg.rope_dim, &cos, &sin);
+
+    // Key: per-head norm + rope; append K/V to the cache.
+    let mut k_normed = vec![0.0f32; kv_dim];
+    for hk in 0..cfg.num_key_value_heads {
+        rmsnorm_1pw(
+            &k_buf[hk * head_dim..(hk + 1) * head_dim],
+            &w.k_norm,
+            cfg.rms_norm_eps,
+            &mut k_normed[hk * head_dim..(hk + 1) * head_dim],
+        );
+    }
+    rope_rows(&mut k_normed, head_dim, cfg.rope_dim, &cos, &sin);
+
+    let need = (pos + 1) * kv_dim;
+    if state.k.len() < need {
+        let mut cap = state.k.len().max(kv_dim);
+        while cap < need {
+            cap *= 2;
+        }
+        state.k.resize(cap, 0.0);
+        state.v.resize(cap, 0.0);
+    }
+    state.k[pos * kv_dim..need].copy_from_slice(&k_normed);
+    state.v[pos * kv_dim..need].copy_from_slice(&v_buf);
+    state.len = pos + 1;
+
+    // Indexer query: norm + rope.
+    let mut qi_normed = vec![0.0f32; idx_q_dim];
+    for h in 0..cfg.indexer_heads {
+        rmsnorm_1pw(
+            &qi[h * cfg.indexer_head_dim..(h + 1) * cfg.indexer_head_dim],
+            &w.indexer_q_norm,
+            cfg.rms_norm_eps,
+            &mut qi_normed[h * cfg.indexer_head_dim..(h + 1) * cfg.indexer_head_dim],
+        );
+    }
+    rope_rows(
+        &mut qi_normed,
+        cfg.indexer_head_dim,
+        cfg.rope_dim,
+        &cos,
+        &sin,
+    );
+
+    // Indexer key: complete the group when it fills, else accumulate tail.
+    if pos % group_size == group_size - 1 {
+        let g = pos / group_size;
+        let mut mean = vec![0.0f32; cfg.indexer_head_dim];
+        for s in 0..group_size - 1 {
+            let src = &state.tail[s * cfg.indexer_head_dim..(s + 1) * cfg.indexer_head_dim];
+            for (m, &kv) in mean.iter_mut().zip(src) {
+                *m += kv;
+            }
+        }
+        for (m, &kv) in mean.iter_mut().zip(&ki) {
+            *m += kv;
+        }
+        for m in mean.iter_mut() {
+            *m /= group_size as f32;
+        }
+        let mut mean_normed = vec![0.0f32; cfg.indexer_head_dim];
+        rmsnorm_1pw(
+            &mean,
+            &w.indexer_k_norm,
+            cfg.rms_norm_eps,
+            &mut mean_normed,
+        );
+        // Rope at the group's first position.
+        let base = g * group_size;
+        let mut cos_g = vec![0.0f32; half];
+        let mut sin_g = vec![0.0f32; half];
+        for i in 0..half {
+            let angle = base as f32 * inv_freq[i];
+            cos_g[i] = angle.cos();
+            sin_g[i] = angle.sin();
+        }
+        rope_rows(&mut mean_normed, cfg.indexer_head_dim, cfg.rope_dim, &cos_g, &sin_g);
+        state.compressed.extend_from_slice(&mean_normed);
+        state.tail.clear();
+    } else {
+        state.tail.extend_from_slice(&ki);
+    }
+
+    // Selection: score compressed groups, take top-k, add tail positions.
+    let n_groups = state.compressed.len() / cfg.indexer_head_dim;
+    let mut scores = vec![0.0f32; n_groups];
+    for g in 0..n_groups {
+        let mut s = 0.0f32;
+        for h in 0..cfg.indexer_heads {
+            let mut dot = 0.0f32;
+            for d in 0..cfg.indexer_head_dim {
+                let qv = qi_normed[h * cfg.indexer_head_dim + d];
+                let kv = state.compressed[g * cfg.indexer_head_dim + d];
+                dot += qv * kv;
+            }
+            s += dot.max(0.0);
+        }
+        scores[g] = s * idx_scale;
+    }
+    let groups = select_groups(&scores, group_budget);
+    let mut selected: Vec<usize> = Vec::new();
+    for &g in &groups {
+        for s in 0..group_size {
+            selected.push(g * group_size + s);
+        }
+    }
+    for p in n_groups * group_size..=pos {
+        selected.push(p);
+    }
+
+    // Attention over selected cache positions.
+    let group_ratio = heads / cfg.num_key_value_heads;
+    let mut acc = vec![0.0f32; q_dim];
+    for h in 0..heads {
+        let kv_head = h / group_ratio;
+        let mut row: Vec<f32> = Vec::with_capacity(selected.len());
+        let mut max_score = f32::NEG_INFINITY;
+        for &p in &selected {
+            let mut dot = 0.0f32;
+            for d in 0..head_dim {
+                let qv = q_normed[h * head_dim + d];
+                let kv = state.k[p * kv_dim + kv_head * head_dim + d];
+                dot += qv * kv;
+            }
+            let s = dot * scale;
+            row.push(s);
+            if s > max_score {
+                max_score = s;
+            }
+        }
+        let mut sum = 0.0f32;
+        for s in row.iter_mut() {
+            *s = (*s - max_score).exp();
+            sum += *s;
+        }
+        for (i, &p) in selected.iter().enumerate() {
+            let prob = row[i] / sum;
+            for d in 0..head_dim {
+                let vv = state.v[p * kv_dim + kv_head * head_dim + d];
+                acc[h * head_dim + d] += prob * vv;
+            }
+        }
+    }
+
+    // Gate + output projection.
+    let mut gated = vec![0.0f32; q_dim];
+    for h in 0..heads {
+        for d in 0..head_dim {
+            let gate = qg[h * head_dim * 2 + head_dim + d];
+            let g = 1.0 / (1.0 + (-gate).exp());
+            gated[h * head_dim + d] = acc[h * head_dim + d] * g;
+        }
+    }
+    proj_row(&w.o, q_dim, &gated, out);
 }
