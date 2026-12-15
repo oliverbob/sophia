@@ -91,6 +91,73 @@ __global__ void gemm_iq4xs_kernel(const uint8_t* __restrict__ codes,
     }
 }
 
+__global__ void repack_q4k_kernel(const uint8_t* __restrict__ raw,
+                                  uint8_t* __restrict__ codes,
+                                  uint8_t* __restrict__ headers, int npos,
+                                  int num_experts) {
+    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    const long long total = (long long)num_experts * (long long)npos;
+    if (idx >= total) return;
+    const int e = (int)(idx / npos);
+    const int p = (int)(idx % npos);
+    const uint8_t* block = raw + (long long)p * 144;
+    if (e == 0) {
+        uint8_t* h = headers + (long long)p * 16;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) h[j] = block[j];
+    }
+    const int w = e / 32;
+    const int k = e % 32;
+    const int sk = w * 32 + (k / 8) * 8;
+    const int chunk64 = sk >> 6;
+    const int half32 = (sk >> 5) & 1;
+    const int qbase = 16 + chunk64 * 32 + (sk & 31);
+    const uint8_t byte = block[qbase + (k % 8)];
+    const uint8_t nib = half32 ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
+    codes[(long long)e * npos + p] = nib;
+}
+
+__global__ void gemm_q4k_kernel(const uint8_t* __restrict__ codes,
+                                  const uint8_t* __restrict__ headers,
+                                  const __nv_bfloat16* __restrict__ x,
+                                  __nv_bfloat16* __restrict__ y,
+                                  const GemmTask* __restrict__ tasks,
+                                  int num_tasks, int dim_in, int dim_out,
+                                  int npos) {
+    const int task = blockIdx.x;
+    if (task >= num_tasks) return;
+    const int expert = tasks[task].expert;
+    const int row_start = tasks[task].row_start;
+    const int row_count = tasks[task].row_count;
+    const int w = expert / 32;
+    const int k = expert % 32;
+    const int sk = w * 32 + (k / 8) * 8;
+    const int scale_idx = (sk >> 6) * 2 + ((sk >> 5) & 1);
+    const uint8_t* codes_e = codes + (long long)expert * (long long)npos;
+    const int total = row_count * dim_out;
+    for (int t = threadIdx.x; t < total; t += blockDim.x) {
+        const int r = t / dim_out;
+        const int o = t % dim_out;
+        const int row = row_start + r;
+        const __nv_bfloat16* xrow = x + (long long)row * dim_in;
+        __nv_bfloat16* yrow = y + (long long)row * dim_out;
+        float acc = 0.0f;
+        for (int i = 0; i < dim_in; ++i) {
+            const long long p = (long long)i * dim_out + o;
+            const uint8_t* h = headers + (long long)p * 16;
+            const float d = f16_to_f32((unsigned)h[0] | ((unsigned)h[1] << 8));
+            const float dmin = f16_to_f32((unsigned)h[2] | ((unsigned)h[3] << 8));
+            int sc, mn;
+            k4_scale_min(scale_idx, h + 4, sc, mn);
+            const float ds = d * (float)sc;
+            const float ms = dmin * (float)mn;
+            const float nib = (float)codes_e[p];
+            acc += __bfloat162float(xrow[i]) * (ds * (float)nib - ms);
+        }
+        yrow[o] = __float2bfloat16_rn(acc);
+    }
+}
+
 }  // namespace
 
 int ek_moe_repack_iq4xs(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
@@ -118,6 +185,37 @@ int ek_moe_grouped_gemm_iq4xs(const uint8_t* codes, const uint8_t* headers,
         return ENGINE_BAD_ARG;
     if (num_tasks <= 0) return ENGINE_OK;
     gemm_iq4xs_kernel<<<num_tasks, 128>>>(
+        codes, headers, (const __nv_bfloat16*)x, (__nv_bfloat16*)y,
+        (const GemmTask*)tasks, num_tasks, dim_in, dim_out, npos);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+int ek_moe_repack_q4k(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
+                      int npos, int num_experts) {
+    if (raw == nullptr || codes == nullptr || headers == nullptr)
+        return ENGINE_BAD_ARG;
+    if (npos <= 0 || num_experts <= 0) return ENGINE_BAD_ARG;
+    const int threads = 256;
+    const long long total = (long long)num_experts * (long long)npos;
+    const long long blocks = (total + threads - 1) / threads;
+    if (blocks > 2147483647LL) return ENGINE_BAD_ARG;
+    repack_q4k_kernel<<<(unsigned)blocks, threads>>>(raw, codes, headers,
+                                                    npos, num_experts);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return ENGINE_OOM;
+    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+int ek_moe_grouped_gemm_q4k(const uint8_t* codes, const uint8_t* headers,
+                             const void* x, void* y, const void* tasks,
+                             int num_tasks, int dim_in, int dim_out, int npos) {
+    if (codes == nullptr || headers == nullptr || x == nullptr || y == nullptr ||
+        tasks == nullptr)
+        return ENGINE_BAD_ARG;
+    if (num_tasks <= 0) return ENGINE_OK;
+    gemm_q4k_kernel<<<num_tasks, 128>>>(
         codes, headers, (const __nv_bfloat16*)x, (__nv_bfloat16*)y,
         (const GemmTask*)tasks, num_tasks, dim_in, dim_out, npos);
     cudaError_t err = cudaGetLastError();

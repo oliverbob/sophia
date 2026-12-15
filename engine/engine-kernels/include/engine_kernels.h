@@ -137,6 +137,12 @@ int ek_moe_repack_iq4xs(const uint8_t *raw, uint8_t *codes, uint8_t *headers,
 int ek_moe_grouped_gemm_iq4xs(const uint8_t *codes, const uint8_t *headers,
                               const void *x, void *y, const void *tasks,
                               int num_tasks, int dim_in, int dim_out, int npos);
+/* Q4_K (down-projection) analogues: 144-byte blocks, 16-byte headers. */
+int ek_moe_repack_q4k(const uint8_t *raw, uint8_t *codes, uint8_t *headers,
+                      int npos, int num_experts);
+int ek_moe_grouped_gemm_q4k(const uint8_t *codes, const uint8_t *headers,
+                            const void *x, void *y, const void *tasks,
+                            int num_tasks, int dim_in, int dim_out, int npos);
 
 #ifdef __cplusplus
 }

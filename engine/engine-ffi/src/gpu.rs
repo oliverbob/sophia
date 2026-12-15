@@ -248,6 +248,65 @@ pub fn moe_grouped_gemm_iq4xs(
     }
 }
 
+/// Exact-repack (path A): interleaved Q4_K experts -> expert-contiguous codes
+/// + per-position 16-byte headers (d, dmin, scale/min array).
+pub fn moe_repack_q4k(
+    raw: &DeviceBuf,
+    codes: &DeviceBuf,
+    headers: &DeviceBuf,
+    npos: i32,
+    num_experts: i32,
+) -> Result<(), i32> {
+    // SAFETY: raw spans npos*144; codes spans num_experts*npos; headers npos*16.
+    let rc = unsafe {
+        ek_moe_repack_q4k(
+            raw.ptr() as *const u8,
+            codes.ptr() as *mut u8,
+            headers.ptr() as *mut u8,
+            npos,
+            num_experts,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// Fused-dequant grouped GEMM over repacked Q4_K codes + headers.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_gemm_q4k(
+    codes: &DeviceBuf,
+    headers: &DeviceBuf,
+    x: &DeviceBuf,
+    y: &DeviceBuf,
+    tasks: &[GemmTask],
+    dim_in: i32,
+    dim_out: i32,
+    npos: i32,
+) -> Result<(), i32> {
+    // SAFETY: codes/headers/x/y span their declared ranges; tasks outlives call.
+    let rc = unsafe {
+        ek_moe_grouped_gemm_q4k(
+            codes.ptr() as *const u8,
+            headers.ptr() as *const u8,
+            x.ptr() as *const c_void,
+            y.ptr() as *mut c_void,
+            tasks.as_ptr() as *const c_void,
+            tasks.len() as i32,
+            dim_in,
+            dim_out,
+            npos,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 /// Elementwise `act = silu(gate) * up` over `count` bf16 elements.
 pub fn moe_silu_mul(
     gate: &DeviceBuf,
@@ -759,6 +818,24 @@ extern "C" {
         num_experts: i32,
     ) -> i32;
     fn ek_moe_grouped_gemm_iq4xs(
+        codes: *const u8,
+        headers: *const u8,
+        x: *const c_void,
+        y: *mut c_void,
+        tasks: *const c_void,
+        num_tasks: i32,
+        dim_in: i32,
+        dim_out: i32,
+        npos: i32,
+    ) -> i32;
+    fn ek_moe_repack_q4k(
+        raw: *const u8,
+        codes: *mut u8,
+        headers: *mut u8,
+        npos: i32,
+        num_experts: i32,
+    ) -> i32;
+    fn ek_moe_grouped_gemm_q4k(
         codes: *const u8,
         headers: *const u8,
         x: *const c_void,
