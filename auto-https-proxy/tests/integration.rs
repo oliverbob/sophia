@@ -107,6 +107,7 @@ fn test_config(upstream: &str) -> Config {
             https_port: 0,
         },
         compression: CompressionSection::default(),
+        tunnel: Default::default(),
         routes: vec![Route {
             domain: DOMAIN.into(),
             upstream: upstream.into(),
@@ -329,6 +330,92 @@ async fn websocket_upgrade_not_compressed() {
     .await;
     assert_eq!(r.status, 101);
     assert_eq!(r.header("content-encoding"), None);
+}
+
+#[tokio::test]
+async fn tunnel_end_to_end() {
+    let _ = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_test_writer()
+        .try_init();
+    // Proxy with a tunnel token configured.
+    let mut cfg = test_config("http://127.0.0.1:1");
+    cfg.tunnel = auto_https_proxy::config::TunnelSection {
+        token: "secret".into(),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = listener.local_addr().unwrap().port();
+    let state = auto_https_proxy::proxy::build_state(cfg);
+    tokio::spawn(auto_https_proxy::proxy::serve_plain(listener, state));
+
+    // Simulated agent: connect, register, answer one request.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut ready_tx = Some(ready_tx);
+    let agent = tokio::spawn(async move {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+            "ws://127.0.0.1:{proxy_port}/_tunnel/agent"
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            serde_json::json!({"type": "register", "name": "testapp", "token": "secret"})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+        let mut channel = None;
+        let mut request = Vec::new();
+        let mut ready = false;
+        while let Some(Ok(msg)) = ws.next().await {
+            match msg {
+                Message::Text(t) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+                    if v["type"] == "registered" && !ready {
+                        ready = true;
+                        if let Some(tx) = ready_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    if v["type"] == "open" {
+                        channel = v["channel"].as_u64();
+                    }
+                }
+                Message::Binary(b) => {
+                    request.extend_from_slice(&b[8..]);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(ready, "agent never got registered");
+        assert!(request.starts_with(b"GET /hello "), "got: {:?}", request);
+        assert!(channel.is_some());
+        let ch = channel.unwrap().to_be_bytes().to_vec();
+        let mut frame = ch.clone();
+        frame.extend_from_slice(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\n\r\nhello tunnel");
+        ws.send(Message::Binary(frame.into())).await.unwrap();
+        ws.send(Message::Text(
+            serde_json::json!({"type": "eof", "channel": channel.unwrap()})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+        // Hold the connection open until the test finishes.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    });
+
+    // Wait until the agent is registered before firing the request.
+    ready_rx.await.unwrap();
+
+    let r = timeout(get(proxy_port, "anything.example", "/t/testapp/hello", &[])).await;
+    assert_eq!(r.status, 200);
+    assert_eq!(&r.body, b"hello tunnel");
+    agent.abort();
 }
 
 #[tokio::test]

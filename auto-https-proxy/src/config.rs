@@ -18,7 +18,25 @@ pub struct Config {
     pub server: ServerSection,
     #[serde(default)]
     pub compression: CompressionSection,
+    #[serde(default)]
+    pub tunnel: TunnelSection,
     pub routes: Vec<Route>,
+}
+
+/// frp-style reverse tunnels. Agents authenticate with `token`; empty
+/// token disables tunnel registration entirely.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TunnelSection {
+    #[serde(default)]
+    pub token: String,
+}
+
+impl Default for TunnelSection {
+    fn default() -> Self {
+        Self {
+            token: std::env::var("AHP_TUNNEL_TOKEN").unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

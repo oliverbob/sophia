@@ -46,6 +46,7 @@ pub struct ProxyState {
     pub cfg: Arc<Config>,
     pub client: hyper_util::client::legacy::Client<HttpConnector, Incoming>,
     pub stats: Arc<ProxyStats>,
+    pub tunnels: Arc<crate::tunnel::TunnelRegistry>,
 }
 
 pub fn build_state(cfg: Config) -> Arc<ProxyState> {
@@ -57,6 +58,7 @@ pub fn build_state(cfg: Config) -> Arc<ProxyState> {
         cfg: Arc::new(cfg),
         client,
         stats: Arc::new(ProxyStats::new()),
+        tunnels: Arc::new(crate::tunnel::TunnelRegistry::new()),
     })
 }
 /// Serve plain HTTP (integration tests, local dev without certs).
@@ -81,7 +83,7 @@ pub async fn serve_plain(listener: TcpListener, state: Arc<ProxyState>) {
             if let Err(e) = hyper_util::server::conn::auto::Builder::new(
                 hyper_util::rt::TokioExecutor::new(),
             )
-            .serve_connection(TokioIo::new(stream), svc)
+            .serve_connection_with_upgrades(TokioIo::new(stream), svc)
             .await
             {
                 debug!(%e, "plain connection ended");
@@ -126,7 +128,7 @@ pub async fn serve_tls(
             if let Err(e) = hyper_util::server::conn::auto::Builder::new(
                 hyper_util::rt::TokioExecutor::new(),
             )
-            .serve_connection(TokioIo::new(tls), svc)
+            .serve_connection_with_upgrades(TokioIo::new(tls), svc)
             .await
             {
                 debug!(%e, %peer, "tls connection ended");
@@ -226,6 +228,12 @@ pub struct OnceBody {
     sent: bool,
 }
 
+impl OnceBody {
+    pub fn new(bytes: Bytes) -> Self {
+        Self { bytes, sent: false }
+    }
+}
+
 impl http_body::Body for OnceBody {
     type Data = Bytes;
     type Error = std::io::Error;
@@ -248,6 +256,33 @@ async fn handle_request(
     proto: &'static str,
     req: Request<Incoming>,
 ) -> Response<ProxyBody> {
+    // Tunnel routes (/t/<name>/...) and the agent endpoint bypass host routing.
+    let path = req.uri().path().to_string();
+    if let Some(rest) = rest_of(&path, "/t/") {
+        let (name, remainder) = match rest.find('/') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, "/"),
+        };
+        return match crate::tunnel::handle_tunnel_request(
+            &state.tunnels,
+            name,
+            remainder,
+            req,
+        )
+        .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!(%e, name, "tunnel request failed");
+                state.stats.error_5xx(name);
+                static_response(StatusCode::BAD_GATEWAY, "tunnel error")
+            }
+        };
+    }
+    if path == "/_tunnel/agent" && is_upgrade_request(&req) {
+        return handle_agent_ws(state, req).await;
+    }
+
     let host = req
         .headers()
         .get(HOST)
@@ -271,6 +306,64 @@ async fn handle_request(
             static_response(StatusCode::BAD_GATEWAY, "upstream request failed")
         }
     }
+}
+
+/// If `path` starts with `prefix`, return the remainder; else `None`.
+fn rest_of<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    path.strip_prefix(prefix)
+}
+
+/// Accept an agent WebSocket at `/_tunnel/agent` and hand it to the tunnel
+/// runner. The HTTP response is a formality: the connection is upgraded.
+async fn handle_agent_ws(state: Arc<ProxyState>, req: Request<Incoming>) -> Response<ProxyBody> {
+    tracing::debug!("agent ws upgrade requested");
+    // The WS handshake must complete at the HTTP layer: hyper sends the 101
+    // (with Sec-WebSocket-Accept), then the raw IO is handed off and the
+    // tungstenite stream starts at from_raw_socket (no second handshake).
+    let Some(key) = req
+        .headers()
+        .get(http::header::SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return static_response(StatusCode::BAD_REQUEST, "missing sec-websocket-key");
+    };
+    let upgraded = hyper::upgrade::on(req);
+    let accept =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let registry = state.tunnels.clone();
+    let token = state.cfg.tunnel.token.clone();
+    tokio::spawn(async move {
+        let upgraded = match upgraded.await {
+            Ok(u) => u,
+            Err(e) => {
+                tracing::warn!(%e, "agent ws upgrade failed");
+                return;
+            }
+        };
+        let io = TokioIo::new(upgraded);
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            io,
+            tokio_tungstenite::tungstenite::protocol::Role::Server,
+            None,
+        )
+        .await;
+        crate::tunnel::run_agent_socket(ws, registry, &token).await;
+    });
+    let mut resp = Response::new(ProxyBody::Static(OnceBody::new(Bytes::new())));
+    *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+    resp.headers_mut()
+        .insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
+    resp.headers_mut()
+        .insert(http::header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    match HeaderValue::from_str(&accept) {
+        Ok(v) => {
+            resp.headers_mut()
+                .insert(http::header::SEC_WEBSOCKET_ACCEPT, v);
+        }
+        Err(_) => return static_response(StatusCode::BAD_REQUEST, "bad accept key"),
+    }
+    resp
 }
 
 /// WebSocket-style upgrade: HTTP/1.1 + `Upgrade` + `Connection: upgrade`.
