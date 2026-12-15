@@ -2929,7 +2929,9 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
     for (const json& m : st.history)
         transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
     std::string ask = "Summarize this conversation for continuation. "
-                      "Keep goals, decisions, file paths, and open questions.\n";
+                      "Keep goals, decisions, file paths, and open questions. "
+                      "Write only the summary content itself — do not announce "
+                      "or describe the compaction.\n";
     if (st.cfg.compact_out > 0)
         ask += "Keep the recap under " + std::to_string(st.cfg.compact_out) + " characters.\n";
     const json cbody = {{"messages", {json{{"role", "user"}, {"content", ask + transcript}}}},
@@ -2937,6 +2939,30 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
     std::string recap;
     const std::size_t before = st.history.size();
     if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
+        // The divider already says "Compacted"; drop a leading meta line the
+        // model echoes back ("Compacted session history (6 -> 4 messages)")
+        // so the recap starts with real content, not a restatement.
+        {
+            std::istringstream is(recap);
+            std::vector<std::string> kept;
+            std::string ln;
+            while (std::getline(is, ln)) {
+                if (kept.empty()) {
+                    const std::size_t start = ln.find_first_not_of(" \t");
+                    if (start == std::string::npos) continue;  // skip leading blanks
+                    std::string core = ln.substr(start, 7);
+                    for (char& c : core) c = (char)std::tolower((unsigned char)c);
+                    if (core.rfind("compact", 0) == 0) continue;  // restates the divider
+                }
+                kept.push_back(ln);
+            }
+            std::string out;
+            for (std::size_t i = 0; i < kept.size(); ++i) {
+                if (i) out += '\n';
+                out += kept[i];
+            }
+            recap.swap(out);
+        }
         if (st.cfg.compact_out > 0 && (long)recap.size() > st.cfg.compact_out)
             recap.resize((std::size_t)st.cfg.compact_out);
         // The recap must ride back to the server as conversation history, but
