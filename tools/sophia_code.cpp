@@ -1583,6 +1583,7 @@ struct TuiRef {
     int& hist_idx;
     std::string& hist_draft;
     Size& sz;
+    std::function<void()>& redraw;  // repaint hook for the extracted stream/command helpers
 };
 
     const std::vector<std::pair<std::string, std::string>> pal_cmds = {
@@ -2605,6 +2606,159 @@ void draw_screen(TuiRef& r) {
         write(STDOUT_FILENO, o.data(), o.size());
     }
 
+// --- streaming pipeline (stream worker thread -> UI thread) ----------------
+// The worker pushes normalized events onto strm::queue; the UI thread drains
+// them each tick via stream_drain(). Esc/shutdown call stream_cancel().
+
+// Interrupt the in-flight stream: set the cancel flag AND kill curl so the
+// blocking fgets inside stream_sse unblocks (the flag alone cannot wake it).
+void stream_cancel() {
+    strm::cancel.store(true);
+    const long pid = strm::pid.load();
+    if (pid > 0) kill(pid, SIGTERM);
+}
+
+// Apply one normalized stream event to the assistant message being streamed.
+// Runs only on the UI thread (drained from the worker's queue), so st.log is
+// never touched concurrently with draw().
+void stream_apply_event(TuiRef& r, const std::string& ev, const json& obj) {
+    auto& st = r.st;
+    if (st.log.empty()) st.log.push_back(Msg{"assistant", "", ""});  // log cleared mid-stream
+    if (ev == "delta") {
+        const std::string rc = obj.value("reasoning", std::string());
+        if (!rc.empty()) {
+            st.log.back().reasoning += rc;
+            r.busy_status = "Thinking…";
+        }
+        const std::string content = obj.value("content", std::string());
+        if (!content.empty()) {
+            r.busy_status = "Writing…";
+            st.log.back().text += content;
+        }
+    } else if (ev == "tool_call") {
+        r.busy_status = "Processing…";
+        const std::string tname = obj.value("name", std::string("?"));
+        const std::string targs = obj.value("arguments", std::string());
+        const int start_line = obj.value("start_line", 0);
+        const json parsed = json::parse(targs, nullptr, false);
+        if ((tname == "edit" || tname == "edit_file") && parsed.is_object() &&
+            parsed.contains("old_string") && parsed.contains("new_string")) {
+            st.log.back().text +=
+                "\n" + format_edit_diff(parsed.value("path", std::string("?")),
+                                        parsed.value("old_string", std::string()),
+                                        parsed.value("new_string", std::string()),
+                                        start_line);
+        }
+        st.log.back().tools.push_back(ToolUse{tname, tool_note(parsed, targs),
+                                              tool_stats(tname, parsed), false, false});
+    } else if (ev == "tool_result") {
+        if (!st.log.back().tools.empty()) {
+            st.log.back().tools.back().ok = obj.value("ok", false);
+            st.log.back().tools.back().done = true;
+        }
+    } else if (ev == "error") {
+        st.log.back().text += "\nerror: " + obj.value("message", std::string("?")) + "\n";
+    } else if (ev == "usage") {
+        st.ctx_tokens = obj.value("total_tokens", st.ctx_tokens);
+    } else if (ev == "workspace_changed") {
+        // the agent called set_workspace: reflect the new root in the sidebar
+        // and welcome screen (both read st.cwd) and in later requests
+        std::string ws = obj.value("workspace", std::string());
+        if (!ws.empty()) {
+            const std::string h = home_dir();
+            if (!h.empty() && ws.rfind(h, 0) == 0) ws = "~" + ws.substr(h.size());
+            st.cwd = ws;
+        }
+    }
+}
+
+// Finalize the streamed message once the worker signals completion.
+void stream_finalize(TuiRef& r, bool ok) {
+    auto& st = r.st;
+    if (st.log.empty()) { r.redraw(); return; }  // nothing to finalize (log cleared mid-stream)
+    const std::chrono::duration<double> el = std::chrono::steady_clock::now() - r.stream_t0;
+    const long gen = (long)st.log.back().text.size() / 4;
+    const std::string model_disp =
+        "Sophia " + (st.cfg.model.empty() ? "qwen4-dflash" : st.cfg.model);
+    char tail[96];
+    snprintf(tail, sizeof(tail), " · %s · %.0fs · %.1f tok/s",
+             model_disp.c_str(), el.count(),
+             el.count() > 0 ? (double)gen / el.count() : 0.0);
+    if (r.stream_agent) {
+        st.log.back().meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
+                                 C::reset + std::string(C::muted) + tail + C::reset;
+        if (!st.log.back().text.empty()) {
+            st.ctx_tokens +=
+                (long)(r.stream_expanded.size() / 4) + (long)st.log.back().text.size() / 4;
+            st.history.push_back({{"role", "assistant"}, {"content", st.log.back().text}});
+        }
+        if (st.log.back().text.empty())
+            st.log.back().text =
+                ok ? "(no response - is the server running with --agent ?)" : "(interrupted)";
+    } else {
+        st.log.back().meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
+                             C::reset + std::string(C::muted) + tail + C::reset;
+        if (gen > 0) {
+            st.ctx_tokens += (long)(r.stream_expanded.size() / 4) + gen;
+            st.history.push_back({{"role", "assistant"}, {"content", st.log.back().text}});
+        }
+        if (!ok) {
+            if (st.log.back().text.empty())
+                st.log.back().text = "could not reach server (is the sophia server running?)";
+            else
+                st.log.push_back(Msg{"error", "(interrupted)", ""});
+        }
+    }
+    r.redraw();
+}
+
+// Drain events queued by the stream worker into the conversation. Called
+// every main-loop tick so the UI stays live while the agent is busy.
+void stream_drain(TuiRef& r) {
+    // if the tab that owns the stream was closed, stop the orphaned request
+    if (!r.stream_tab_id.empty()) {
+        bool owns = false;
+        for (const auto& t : r.tabs)
+            if (t.id == r.stream_tab_id) { owns = true; break; }
+        if (!owns) {
+            strm::cancel.store(true);
+            const long pid = strm::pid.load();
+            if (pid > 0) kill(pid, SIGTERM);
+            if (r.stream_worker.joinable()) r.stream_worker.join();
+            strm::running.store(false);
+            r.stream_tab_id.clear();
+            r.busy_status.clear();
+            return;
+        }
+    }
+    // only apply events while the user is viewing the tab that owns the stream;
+    // otherwise they queue up and apply on return, so switching tabs is safe
+    if (r.stream_tab_id.empty() || r.active_tab < 0 || r.active_tab >= (int)r.tabs.size() ||
+        r.tabs[(size_t)r.active_tab].id != r.stream_tab_id)
+        return;
+    std::deque<strm::StreamEv> local;
+    {
+        std::lock_guard<std::mutex> lk(strm::mtx);
+        local.swap(strm::queue);
+    }
+    bool done = false;
+    bool ok = false;
+    for (const auto& e : local) {
+        if (e.ev == "__done__") {
+            done = true;
+            ok = e.obj.value("ok", false);
+            continue;
+        }
+        stream_apply_event(r, e.ev, e.obj);
+    }
+    if (done) {
+        r.busy_status.clear();
+        r.stream_tab_id.clear();
+        stream_finalize(r, ok);
+        if (r.stream_worker.joinable()) r.stream_worker.join();
+    }
+}
+
 int run(const Config& cfg, const std::string& resume_path) {
     struct sigaction sa_winch;
     sigemptyset(&sa_winch.sa_mask);
@@ -2919,7 +3073,12 @@ int run(const Config& cfg, const std::string& resume_path) {
     std::string hist_draft;                // unsent draft saved while navigating
     auto last_draw = std::chrono::steady_clock::now();
     Size sz = term_size();
-    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz};
+    std::function<void()> redraw_fn;  // repaint hook; assigned just after ref so it can capture it
+    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .redraw = redraw_fn};
+    redraw_fn = [&last_draw, &ref]() {
+        last_draw = std::chrono::steady_clock::now();
+        draw_screen(ref);
+    };
 
 
 
@@ -3103,11 +3262,7 @@ int run(const Config& cfg, const std::string& resume_path) {
 
 
     auto draw = [&]() { draw_screen(ref); };
-
-    auto redraw = [&]() {
-        last_draw = std::chrono::steady_clock::now();
-        draw();
-    };
+    auto& redraw = redraw_fn;  // timestamp + repaint, shared with the extracted stream helpers
 
     // write the current conversation to the sessions dir so it is not lost
     auto persist_session = [&]() {
@@ -3422,153 +3577,6 @@ int run(const Config& cfg, const std::string& resume_path) {
         }
     };
 
-    // Interrupt the in-flight stream: set the cancel flag AND kill curl so the
-    // blocking fgets inside stream_sse unblocks (the flag alone cannot wake it).
-    auto cancel_stream = [&]() {
-        strm::cancel.store(true);
-        const long pid = strm::pid.load();
-        if (pid > 0) kill(pid, SIGTERM);
-    };
-
-    // Apply one normalized stream event to the assistant message being streamed.
-    // Runs only on the UI thread (drained from the worker's queue), so st.log is
-    // never touched concurrently with draw().
-    auto apply_stream_event = [&](const std::string& ev, const json& obj) {
-        if (st.log.empty()) st.log.push_back(Msg{"assistant", "", ""});  // log cleared mid-stream
-        if (ev == "delta") {
-            const std::string rc = obj.value("reasoning", std::string());
-            if (!rc.empty()) {
-                st.log.back().reasoning += rc;
-                busy_status = "Thinking…";
-            }
-            const std::string content = obj.value("content", std::string());
-            if (!content.empty()) {
-                busy_status = "Writing…";
-                st.log.back().text += content;
-            }
-        } else if (ev == "tool_call") {
-            busy_status = "Processing…";
-            const std::string tname = obj.value("name", std::string("?"));
-            const std::string targs = obj.value("arguments", std::string());
-            const int start_line = obj.value("start_line", 0);
-            const json parsed = json::parse(targs, nullptr, false);
-            if ((tname == "edit" || tname == "edit_file") && parsed.is_object() &&
-                parsed.contains("old_string") && parsed.contains("new_string")) {
-                st.log.back().text +=
-                    "\n" + format_edit_diff(parsed.value("path", std::string("?")),
-                                              parsed.value("old_string", std::string()),
-                                              parsed.value("new_string", std::string()),
-                                              start_line);
-            }
-            st.log.back().tools.push_back(ToolUse{tname, tool_note(parsed, targs),
-                                                  tool_stats(tname, parsed), false, false});
-        } else if (ev == "tool_result") {
-            if (!st.log.back().tools.empty()) {
-                st.log.back().tools.back().ok = obj.value("ok", false);
-                st.log.back().tools.back().done = true;
-            }
-        } else if (ev == "error") {
-            st.log.back().text += "\nerror: " + obj.value("message", std::string("?")) + "\n";
-        } else if (ev == "usage") {
-            st.ctx_tokens = obj.value("total_tokens", st.ctx_tokens);
-        } else if (ev == "workspace_changed") {
-            // the agent called set_workspace: reflect the new root in the sidebar
-            // and welcome screen (both read st.cwd) and in later requests
-            std::string ws = obj.value("workspace", std::string());
-            if (!ws.empty()) {
-                const std::string h = home_dir();
-                if (!h.empty() && ws.rfind(h, 0) == 0) ws = "~" + ws.substr(h.size());
-                st.cwd = ws;
-            }
-        }
-    };
-
-    // Finalize the streamed message once the worker signals completion.
-    auto finalize_stream = [&](bool ok) {
-        if (st.log.empty()) { redraw(); return; }  // nothing to finalize (log cleared mid-stream)
-        const std::chrono::duration<double> el = std::chrono::steady_clock::now() - stream_t0;
-        const long gen = (long)st.log.back().text.size() / 4;
-        const std::string model_disp =
-            "Sophia " + (st.cfg.model.empty() ? "qwen4-dflash" : st.cfg.model);
-        char tail[96];
-        snprintf(tail, sizeof(tail), " · %s · %.0fs · %.1f tok/s",
-                 model_disp.c_str(), el.count(),
-                 el.count() > 0 ? (double)gen / el.count() : 0.0);
-        if (stream_agent) {
-            st.log.back().meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
-                                     C::reset + std::string(C::muted) + tail + C::reset;
-            if (!st.log.back().text.empty()) {
-                st.ctx_tokens +=
-                    (long)(stream_expanded.size() / 4) + (long)st.log.back().text.size() / 4;
-                st.history.push_back({{"role", "assistant"}, {"content", st.log.back().text}});
-            }
-            if (st.log.back().text.empty())
-                st.log.back().text =
-                    ok ? "(no response - is the server running with --agent ?)" : "(interrupted)";
-        } else {
-            st.log.back().meta = std::string(C::orange) + (st.plan_mode ? "Plan" : "Build") +
-                                 C::reset + std::string(C::muted) + tail + C::reset;
-            if (gen > 0) {
-                st.ctx_tokens += (long)(stream_expanded.size() / 4) + gen;
-                st.history.push_back({{"role", "assistant"}, {"content", st.log.back().text}});
-            }
-            if (!ok) {
-                if (st.log.back().text.empty())
-                    st.log.back().text = "could not reach server (is the sophia server running?)";
-                else
-                    st.log.push_back(Msg{"error", "(interrupted)", ""});
-            }
-        }
-        redraw();
-    };
-
-    // Drain events queued by the stream worker into the conversation. Called
-    // every main-loop tick so the UI stays live while the agent is busy.
-    auto drain_stream = [&]() {
-        // if the tab that owns the stream was closed, stop the orphaned request
-        if (!stream_tab_id.empty()) {
-            bool owns = false;
-            for (const auto& t : tabs)
-                if (t.id == stream_tab_id) { owns = true; break; }
-            if (!owns) {
-                strm::cancel.store(true);
-                const long pid = strm::pid.load();
-                if (pid > 0) kill(pid, SIGTERM);
-                if (stream_worker.joinable()) stream_worker.join();
-                strm::running.store(false);
-                stream_tab_id.clear();
-                busy_status.clear();
-                return;
-            }
-        }
-        // only apply events while the user is viewing the tab that owns the stream;
-        // otherwise they queue up and apply on return, so switching tabs is safe
-        if (stream_tab_id.empty() || active_tab < 0 || active_tab >= (int)tabs.size() ||
-            tabs[(size_t)active_tab].id != stream_tab_id)
-            return;
-        std::deque<strm::StreamEv> local;
-        {
-            std::lock_guard<std::mutex> lk(strm::mtx);
-            local.swap(strm::queue);
-        }
-        bool done = false;
-        bool ok = false;
-        for (const auto& e : local) {
-            if (e.ev == "__done__") {
-                done = true;
-                ok = e.obj.value("ok", false);
-                continue;
-            }
-            apply_stream_event(e.ev, e.obj);
-        }
-        if (done) {
-            busy_status.clear();
-            stream_tab_id.clear();
-            finalize_stream(ok);
-            if (stream_worker.joinable()) stream_worker.join();
-        }
-    };
-
     auto submit = [&]() {
         if (strm::running.load()) return;  // one stream at a time; Esc/Ctrl-C cancels it
         std::string raw = expand_pastes(st.input, st.pastes);  // chips → full payload
@@ -3758,7 +3766,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         }
         sync_slash();    // refresh the '/' menu from the current composer contents
         sync_mention();  // refresh the '@' file picker from the current composer contents
-        drain_stream();  // apply queued stream events; finalize when the worker is done
+        stream_drain(ref);  // apply queued stream events; finalize when the worker is done
         draw();
         Key k;
         if (!read_key(k)) break;
@@ -4017,7 +4025,7 @@ int run(const Config& cfg, const std::string& resume_path) {
             continue;
         }
         if (k.code == Key::Esc && strm::running.load()) {  // esc interrupts generation, like opencode
-            cancel_stream();
+            stream_cancel();
             continue;
         }
         if (k.code == Key::Char && k.ch == 4) {  // ctrl+d
@@ -4305,7 +4313,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     }
     // if we quit mid-stream, cancel the in-flight request and reap the worker
     if (stream_worker.joinable()) {
-        cancel_stream();
+        stream_cancel();
         stream_worker.join();
     }
     // save all tabs; also keep a timestamped backup so --resume still works
