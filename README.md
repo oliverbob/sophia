@@ -472,10 +472,10 @@ Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [Seal
 
 This repository carries two licenses. The **Sophia license is the primary one** — it covers the vibe-coding tools (harness + terminal client) that are the point of this fork; the engine keeps the upstream **seppia** license.
 
-- **[Sophia License (BUSL-1.1)](LICENSE-SOPHIA)** — *primary.* The Sophia CLI tools: the `sophia` terminal client (`tools/sophia_code.cpp`) and the `sophia_harness` proxy (`tools/harness.cpp`). Released by **Bob Reyes | Datu Gyud** under the Business Source License 1.1, with the same **$1M** Total-Finances threshold for free production use and automatic conversion to **Apache-2.0** after four years.
+- **[Sophia Business License 1.0 (SBL-1.0)](LICENSE-SOPHIA)** — *primary.* The Sophia CLI tools: the `sophia` terminal client (`tools/sophia_code.cpp`) and the `sophia_harness` proxy (`tools/harness.cpp`). Released by **Bob Reyes | Datu Gyud** as an original license, with the same **$1M** Total-Finances threshold for free production use and automatic conversion to **Apache-2.0** after four years.
 - **[seppia License (BUSL-1.1)](LICENSE)** — the `seppia` inference engine, licensed by **ScrapeGraphAI Inc. (Sfumato AI)** under the Business Source License 1.1, converting automatically to **Apache-2.0** four years after each version's release.
 
-Both are BUSL-1.1 and share the same terms:
+Both share the same terms (the Sophia license is an original license with the same structure as BUSL-1.1):
 
 - **Free for personal, academic, non-production, and small-business use:** individuals, accredited academic/non-profit researchers, non-production evaluation/benchmarking (for any organization), and solo operators or companies with **Total Finances < USD $1,000,000** (consolidated TTM/FY gross revenue, cumulative external funding, or annual operating budget) may use the software in production free of charge — including embedded inside their own applications — with a **60-day grace period** if they grow past $1M.
 - **Commercial license required for:** organizations with **Total Finances >= USD $1,000,000** using the software in production, white-label/managed hosting on behalf of `>= $1M` entities, or standalone general-purpose hosted inference APIs competing with Sfumato AI.
