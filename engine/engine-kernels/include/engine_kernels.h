@@ -120,6 +120,11 @@ int ek_qsa_attend(const float *q_normed, const float *qg,
                   int heads, int kv_heads, int head_dim, int kv_dim, float scale,
                   int max_selected);
 
+/* Wave G3: embedding lookup. `embed` is [hidden, vocab] f32 row-major;
+ * writes the token's embedding column to `out` [hidden]. */
+int ek_embed_gather(const float *embed, int vocab, int token, float *out,
+                    int hidden);
+
 #ifdef __cplusplus
 }
 #endif

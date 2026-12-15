@@ -638,6 +638,26 @@ pub fn qsa_attend(
     }
 }
 
+/// Embedding lookup: `out[h] = embed[h * vocab + token]`.
+pub fn embed_gather(
+    embed: &DeviceBuf,
+    vocab: i32,
+    token: i32,
+    out: &DeviceBuf,
+    hidden: i32,
+) -> Result<(), i32> {
+    // SAFETY: embed spans hidden*vocab, out spans hidden f32.
+    let rc = unsafe {
+        ek_embed_gather(embed.ptr() as *const f32, vocab, token,
+                        out.ptr() as *mut f32, hidden)
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 extern "C" {
     fn ek_device_count() -> i32;
     fn ek_smoke(out: *mut i32) -> i32;
@@ -817,4 +837,6 @@ extern "C" {
         scale: f32,
         max_selected: i32,
     ) -> i32;
+    fn ek_embed_gather(embed: *const f32, vocab: i32, token: i32,
+                       out: *mut f32, hidden: i32) -> i32;
 }
