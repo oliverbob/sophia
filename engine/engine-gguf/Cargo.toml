@@ -7,3 +7,4 @@ edition.workspace = true
 memmap2 = "0.9"
 
 [dev-dependencies]
+engine-quant = { path = "../engine-quant" }

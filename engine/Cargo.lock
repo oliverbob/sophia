@@ -23,6 +23,7 @@ version = "0.1.0"
 name = "engine-gguf"
 version = "0.1.0"
 dependencies = [
+ "engine-quant",
  "memmap2",
 ]
 
@@ -59,6 +60,10 @@ dependencies = [
  "engine-gguf",
  "serde_json",
 ]
+
+[[package]]
+name = "engine-quant"
+version = "0.1.0"
 
 [[package]]
 name = "engine-sampling"
