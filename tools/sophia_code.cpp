@@ -1583,6 +1583,7 @@ struct TuiRef {
     int& hist_idx;
     std::string& hist_draft;
     Size& sz;
+    const std::string& launch_cwd;  // fallback workspace for tabs with no saved cwd
     std::function<void()>& redraw;  // repaint hook for the extracted stream/command helpers
 };
 
@@ -2759,6 +2760,409 @@ void stream_drain(TuiRef& r) {
     }
 }
 
+// --- tab + command actions (operate on TuiRef state; called from the event loop) ---
+
+void composer_reset(TuiRef& r) {
+    r.cundo.clear();
+    r.credoo.clear();
+}
+
+void tab_stash(TuiRef& r) {
+    Tab& t = r.tabs[r.active_tab];
+    t.title = r.title;
+    t.history = r.st.history;
+    t.log = r.st.log;
+    t.contexts = r.st.contexts;
+    t.input = r.st.input;
+    t.caret = r.st.caret;
+    t.pastes = r.st.pastes;
+    t.scroll = r.scroll;
+    t.plan_mode = r.st.plan_mode;
+    t.ctx_tokens = r.st.ctx_tokens;
+    t.cwd = r.st.cwd;
+}
+
+void tab_load(TuiRef& r) {
+    auto& st = r.st;
+    const Tab& t = r.tabs[r.active_tab];
+    r.title = t.title;
+    st.history = t.history;
+    st.log = t.log;
+    st.contexts = t.contexts;
+    st.input = t.input;
+    st.caret = t.caret;
+    st.pastes = t.pastes;
+    r.scroll = t.scroll;
+    st.plan_mode = t.plan_mode;
+    st.ctx_tokens = t.ctx_tokens;
+    st.cwd = t.cwd.empty() ? r.launch_cwd : t.cwd;
+    composer_reset(r);  // fresh composer undo history for the newly-loaded tab
+}
+
+void tab_switch(TuiRef& r, int i) {
+    if (i == r.active_tab || i < 0 || i >= (int)r.tabs.size()) return;
+    tab_stash(r);
+    r.active_tab = i;
+    tab_load(r);
+    r.undo_stack.clear();
+    r.redo_stack.clear();
+}
+
+void tab_new(TuiRef& r) {
+    tab_stash(r);
+    Tab t;
+    t.session_num = r.session_seq++;
+    t.session_tag = rand_tag();
+    r.tabs.push_back(t);
+    r.active_tab = (int)r.tabs.size() - 1;
+    tab_load(r);
+    r.undo_stack.clear();
+    r.redo_stack.clear();
+    g_session_epoch.fetch_add(1);
+}
+
+void tab_close(TuiRef& r, int i) {
+    if (i < 0 || i >= (int)r.tabs.size()) return;
+    r.tabs.erase(r.tabs.begin() + i);
+    if (r.tabs.empty()) {
+        Tab t;
+        t.session_num = r.session_seq++;
+        t.session_tag = rand_tag();
+        r.tabs.push_back(t);
+        r.active_tab = 0;
+    } else if (i == r.active_tab) {
+        if (r.active_tab >= (int)r.tabs.size()) r.active_tab = (int)r.tabs.size() - 1;
+    } else if (i < r.active_tab) {
+        --r.active_tab;
+    }
+    tab_load(r);
+    g_session_epoch.fetch_add(1);
+}
+
+// Rebuild the model-picker rows from recents + server models, filtered by mp_query.
+void rebuild_model_rows(TuiRef& r) {
+    auto& st = r.st;
+    std::string q = r.mp_query;
+    for (char& c : q) c = (char)std::tolower((unsigned char)c);
+    auto match = [&q](const std::string& s) {
+        if (q.empty()) return true;
+        std::string h = s;
+        for (char& c : h) c = (char)std::tolower((unsigned char)c);
+        return h.find(q) != std::string::npos;
+    };
+    r.mp_ids.clear();
+    r.mp_ids_recent.clear();
+    std::vector<std::string> seen;
+    auto add = [&](const std::string& id, bool recent) {
+        if (id.empty()) return;
+        for (const auto& s : seen)
+            if (s == id) return;
+        if (!match(id)) return;
+        seen.push_back(id);
+        r.mp_ids.push_back(id);
+        r.mp_ids_recent.push_back(recent);
+    };
+    for (const auto& id : r.st.cfg.recent_models) add(id, true);
+    for (const auto& id : r.mp_available) add(id, false);
+    r.mp_rows.clear();
+    r.mp_row_idx.clear();
+    bool hdr_recent = false, hdr_avail = false;
+    for (std::size_t i = 0; i < r.mp_ids.size(); ++i) {
+        if (r.mp_ids_recent[i] && !hdr_recent) {
+            r.mp_rows.push_back("H:Recent");
+            r.mp_row_idx.push_back(-1);
+            hdr_recent = true;
+        }
+        if (!r.mp_ids_recent[i] && !hdr_avail) {
+            r.mp_rows.push_back("H:Models");
+            r.mp_row_idx.push_back(-1);
+            hdr_avail = true;
+        }
+        r.mp_rows.push_back("M:" + r.mp_ids[i]);
+        r.mp_row_idx.push_back((int)i);
+    }
+    if (r.mp_sel >= (int)r.mp_ids.size()) r.mp_sel = r.mp_ids.empty() ? 0 : (int)r.mp_ids.size() - 1;
+    if (r.mp_sel < 0) r.mp_sel = 0;
+}
+
+// Summarize the history into one system recap; returns a status string for logging.
+std::string do_compact(TuiRef& r, const std::string& why = "") {
+    auto& st = r.st;
+    if (st.history.empty()) return "nothing to compact";
+    std::string transcript;
+    for (const json& m : st.history)
+        transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
+    std::string ask = "Summarize this conversation for continuation. "
+                      "Keep goals, decisions, file paths, and open questions.\n";
+    if (st.cfg.compact_out > 0)
+        ask += "Keep the recap under " + std::to_string(st.cfg.compact_out) + " characters.\n";
+    const json cbody = {{"messages", {json{{"role", "user"}, {"content", ask + transcript}}}},
+                        {"stream", false}};
+    std::string recap;
+    const std::size_t before = st.history.size();
+    if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
+        if (st.cfg.compact_out > 0 && (long)recap.size() > st.cfg.compact_out)
+            recap.resize((std::size_t)st.cfg.compact_out);
+        // The recap must ride back to the server as conversation history, but
+        // the agent endpoint only accepts user|assistant history entries (it
+        // 400-rejects "system"), and the send path filters to those too. Store
+        // it as a user message tagged as a recap: it becomes the compressed
+        // context for every following turn.
+        st.history = {json{{"role", "user"}, {"content", "[compact recap]\n" + recap}}};
+        st.ctx_tokens = (long)recap.size() / 4;  // rough estimate; corrected next round-trip
+        st.log.push_back(Msg{"system",
+                             "compacted " + std::to_string(before) + " messages into a recap" +
+                                 (why.empty() ? std::string() : " (" + why + ")"),
+                             ""});
+        return "compacted";
+    }
+    return "compaction failed";
+}
+
+// Execute a context-menu item for ctx_tab.
+void ctx_run_item(TuiRef& r, int idx) {
+    if (idx == 0) {
+        tab_new(r);
+    } else if (idx == 1) {
+        if (r.ctx_tab >= 0 && r.ctx_tab < (int)r.tabs.size()) {
+            r.renaming = true;
+            r.rename_idx = r.ctx_tab;
+            r.rename_buf = r.tabs[(size_t)r.ctx_tab].title;
+        }
+    } else if (idx == 2) {
+        if (r.ctx_tab >= 0 && r.ctx_tab < (int)r.tabs.size())
+            copy_to_clipboard(r.tabs[(size_t)r.ctx_tab].id);
+    } else if (idx == 3) {
+        if (r.ctx_tab >= 0) tab_close(r, r.ctx_tab);
+    }
+}
+
+// Run a slash/command by name; returns true when the command opened an overlay
+// (and the caller should skip appending a system line), false otherwise.
+bool run_command(TuiRef& r, const std::string& name, const std::string& arg) {
+    auto& st = r.st;
+    if (name == "exit" || name == "quit" || name == "q") { r.quit = true; return true; }
+    std::string out;
+    if (name == "help")
+        out = "commands: /help /clear /model /models /connect /webui /settings /status /mode "
+              "/compact /undo /redo /rename /share /editor /history /sidebar /skills /save "
+              "/add /exit  (type / for the menu)";
+    else if (name == "clear") { st.history.clear(); st.log.clear(); st.contexts.clear(); r.undo_stack.clear(); r.redo_stack.clear(); out = "history cleared"; }
+    else if (name == "model") { st.cfg.model = arg; save_config(st.cfg); out = "model: " + (arg.empty() ? "(server default)" : arg); }
+    else if (name == "models") {
+        r.mp_available.clear();
+        const json j = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
+        if (j.is_discarded()) {
+            out = "could not reach server";
+        } else {
+            for (const json& m : j.value("data", json::array())) {
+                const std::string id = m.value("id", std::string());
+                if (!id.empty()) r.mp_available.push_back(id);
+            }
+            // offer the current selection too, in case the server didn't echo it
+            if (!st.cfg.model.empty()) r.mp_available.push_back(st.cfg.model);
+            r.mp_query.clear();
+            r.mp_sel = 0;
+            rebuild_model_rows(r);
+            r.model_picker_open = true;
+        }
+    } else if (name == "connect") {
+        if (!arg.empty()) {
+            st.cfg.url = arg;
+            save_config(st.cfg);
+        }
+        const json cj = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
+        out = cj.is_discarded() ? "not reachable: " + st.cfg.url
+                                : "connected to " + st.cfg.url;
+    } else if (name == "webui") {
+        // the server embeds web/index.html and serves it at GET /; 0.0.0.0 is
+        // the bind address, so point the browser at localhost instead
+        std::string url = st.cfg.url;
+        if (url.rfind("http://0.0.0.0", 0) == 0) url = "http://localhost" + url.substr(15);
+        bool safe = !url.empty();
+        for (char c : url)
+            if (!isalnum((unsigned char)c) && c != '.' && c != ':' && c != '/' && c != '-')
+                safe = false;
+        if (!safe) {
+            out = "server URL has unsupported characters: " + st.cfg.url;
+        } else if (json::parse(fetch_text(url + "/health"), nullptr, false).is_discarded()) {
+            out = "server not reachable at " + url + " — start it with ./run.sh";
+        } else {
+            const std::string cmd =
+                "xdg-open '" + url + "' >/dev/null 2>&1 || open '" + url + "' >/dev/null 2>&1";
+            const int rc = std::system(cmd.c_str());
+            out = "opening " + url +
+                  (rc == 0 ? "" : " — no browser launcher found, open it manually");
+        }
+    } else if (name == "rename") {
+        if (arg.empty()) {
+            r.renaming = true;
+            r.rename_idx = r.active_tab;
+            r.rename_buf = r.title;
+            out = "type a new title, Enter to confirm";
+        } else {
+            r.title = arg;
+            if (r.active_tab >= 0 && r.active_tab < (int)r.tabs.size())
+                r.tabs[(size_t)r.active_tab].title = arg;
+            out = "session renamed: " + arg;
+        }
+    } else if (name == "undo" || name == "redo") {
+        if (strm::running.load()) {
+            out = "wait for the current response (esc interrupts)";
+        } else if (name == "undo" && r.undo_stack.empty()) {
+            out = "nothing to undo";
+        } else if (name == "redo" && r.redo_stack.empty()) {
+            out = "nothing to redo";
+        } else {
+            auto& from = (name == "undo") ? r.undo_stack : r.redo_stack;
+            auto& to = (name == "undo") ? r.redo_stack : r.undo_stack;
+            if (from.empty()) out = "nothing to " + name;
+            else {
+                to.push_back(Snap{st.log, st.history});
+                st.log = from.back().log;
+                st.history = from.back().history;
+                from.pop_back();
+                out = (name == "undo") ? "undid the last exchange" : "redone";
+            }
+        }
+    } else if (name == "share") {
+        if (st.log.empty()) {
+            out = "nothing to share";
+        } else {
+            std::string tr;
+            for (const auto& m : st.log)
+                if (m.role == "user" || m.role == "assistant")
+                    tr += m.role + ": " + m.text + "\n\n";
+            copy_to_clipboard(tr);
+            out = "transcript copied to clipboard";
+        }
+    } else if (name == "editor") {
+        const char* ed = std::getenv("EDITOR");
+        const std::string path = (std::filesystem::temp_directory_path() /
+                                  ("sophia-input-" + std::to_string((long)getpid()) + ".txt"))
+                                     .string();
+        {
+            std::ofstream f(path);
+            f << expand_pastes(st.input, st.pastes);
+        }
+        const int rc =
+            std::system(((ed && *ed ? std::string(ed) : std::string("vi")) + " '" + path + "'").c_str());
+        std::string edited;
+        {
+            std::ifstream f(path);
+            edited.assign(std::istreambuf_iterator<char>(f),
+                         std::istreambuf_iterator<char>());
+        }
+        std::remove(path.c_str());
+        if (rc != 0) {
+            out = "editor exited with " + std::to_string(rc);
+        } else {
+            if (!edited.empty() && edited.back() == '\n') edited.pop_back();
+            st.input = edited;
+            st.caret = st.input.size();
+            st.pastes.clear();
+            out = "input updated from the editor";
+        }
+    } else if (name == "history") {
+        std::vector<std::pair<std::filesystem::file_time_type, std::string>> files;
+        std::error_code ec;
+        for (const auto& e : std::filesystem::directory_iterator(sessions_dir(), ec)) {
+            if (e.path().extension() == ".json")
+                files.push_back({e.last_write_time(ec), e.path().filename().string()});
+        }
+        if (files.empty()) {
+            out = "no saved sessions yet";
+        } else {
+            std::sort(files.begin(), files.end(),
+                      [](const auto& a, const auto& b) { return a.first > b.first; });
+            int n = 0;
+            for (const auto& f : files) {
+                if (n++ >= 10) break;
+                out += "  " + f.second + "\n";
+            }
+            out += "resume one with: sophia --resume <file>";
+        }
+    } else if (name == "sidebar") {
+        r.sidebar_on = !r.sidebar_on;
+        out = r.sidebar_on ? "sidebar shown" : "sidebar hidden";
+    } else if (name == "status") {
+        const json j = json::parse(fetch_text(st.cfg.url + "/v1/stats"), nullptr, false);
+        if (j.is_discarded()) out = "could not reach server";
+        else out = "  model: " + j.value("model", "?") + "\n  ctx: " +
+                   std::to_string(j.value("kv", json::object()).value("used_tokens", 0)) + " / " +
+                   std::to_string(j.value("kv", json::object()).value("max_tokens", 0));
+    } else if (name == "mode") {
+        st.plan_mode = (arg == "plan") ? true : (arg == "build" ? false : !st.plan_mode);
+        out = std::string("mode: ") + (st.plan_mode ? "plan" : "build");
+    } else if (name == "skills") {
+        const auto found = seppia::skills::load_skills(
+            seppia::skills::default_dirs(std::filesystem::current_path()));
+        if (found.empty()) out = "no skills found";
+        else for (const auto& s : found) out += "  " + s.name + "  " + s.description + "\n";
+    } else if (name == "save") {
+        const std::string dir = sessions_dir();
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        const std::string path = arg.empty()
+            ? dir + "/" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".json"
+            : arg;
+        std::ofstream f(path);
+        if (f) f << json{{"url", st.cfg.url}, {"messages", st.history}}.dump(2);
+        out = f ? "saved " + path : "could not write " + path;
+    } else if (name == "add") {
+        std::string block;
+        std::size_t total = 0;
+        add_path(arg, block, total, 0);
+        if (total > 0) { st.contexts.push_back(block); out = "added " + arg + " (" + std::to_string(total) + " bytes)"; }
+        else out = "nothing added for " + arg;
+    } else if (name == "compact") {
+        out = do_compact(r, "");
+    } else if (name == "settings") {
+        r.settings_open = true;
+        r.settings_sel = 0;
+        return true;
+    } else out = "unknown command: /" + name;
+    st.log.push_back(Msg{"system", out, ""});
+    return false;
+}
+
+// Actions for the per-message menu (click a sent user message).
+void run_msg_menu(TuiRef& r) {
+    auto& st = r.st;
+    if (r.msg_menu_msg < 0 || r.msg_menu_msg >= (int)st.log.size()) return;
+    if (r.msg_menu_sel == 0) {
+        copy_to_clipboard(st.log[(size_t)r.msg_menu_msg].text);
+    } else if (r.msg_menu_sel == 1) {
+        // revert: restore the snapshot taken right before this message
+        int k = -1;
+        for (int j = 0; k < 0 && j < (int)r.undo_stack.size(); ++j)
+            if (r.undo_stack[(size_t)j].before == r.msg_menu_msg) k = j;
+        if (k < 0) {
+            st.log.push_back(
+                Msg{"system", "cannot revert: no snapshot for this message", ""});
+        } else {
+            r.redo_stack.push_back(Snap{st.log, st.history, (int)st.log.size()});
+            st.log = r.undo_stack[(size_t)k].log;
+            st.history = r.undo_stack[(size_t)k].history;
+            r.undo_stack.erase(r.undo_stack.begin() + k, r.undo_stack.end());
+            st.log.push_back(Msg{"system", "reverted to before this message", ""});
+        }
+    } else {
+        // fork: new session seeded with the conversation up to this message
+        std::vector<Msg> keep_log(st.log.begin(),
+                                  st.log.begin() + (std::size_t)(r.msg_menu_msg + 1));
+        std::size_t nuser = 0;
+        for (const auto& m : keep_log)
+            if (m.role == "user") ++nuser;
+        std::vector<json> keep_hist(
+            st.history.begin(),
+            st.history.begin() + std::min(2 * nuser, st.history.size()));
+        tab_new(r);
+        st.log = keep_log;
+        st.history = keep_hist;
+    }
+}
+
 int run(const Config& cfg, const std::string& resume_path) {
     struct sigaction sa_winch;
     sigemptyset(&sa_winch.sa_mask);
@@ -2848,10 +3252,6 @@ int run(const Config& cfg, const std::string& resume_path) {
         st.caret = s.caret;
         st.pastes = s.pastes;
     };
-    auto composer_reset = [&]() {
-        cundo.clear();
-        credoo.clear();
-    };
     // --- voice input (STT): mic toggle records, whisper transcribes, result lands at the caret ---
     MicMode mic_mode = MicMode::Idle;
     long mic_pid = 0;
@@ -2924,72 +3324,6 @@ int run(const Config& cfg, const std::string& resume_path) {
         st.ctx_tokens = t.ctx_tokens;
         st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
     }
-    auto stash_current = [&]() {
-        Tab& t = tabs[active_tab];
-        t.title = title;
-        t.history = st.history;
-        t.log = st.log;
-        t.contexts = st.contexts;
-        t.input = st.input;
-        t.caret = st.caret;
-        t.pastes = st.pastes;
-        t.scroll = scroll;
-        t.plan_mode = st.plan_mode;
-        t.ctx_tokens = st.ctx_tokens;
-        t.cwd = st.cwd;
-    };
-    auto load_active = [&]() {
-        const Tab& t = tabs[active_tab];
-        title = t.title;
-        st.history = t.history;
-        st.log = t.log;
-        st.contexts = t.contexts;
-        st.input = t.input;
-        st.caret = t.caret;
-        st.pastes = t.pastes;
-        scroll = t.scroll;
-        st.plan_mode = t.plan_mode;
-        st.ctx_tokens = t.ctx_tokens;
-        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
-        composer_reset();  // fresh composer undo history for the newly-loaded tab
-    };
-    auto switch_tab = [&](int i) {
-        if (i == active_tab || i < 0 || i >= (int)tabs.size()) return;
-        stash_current();
-        active_tab = i;
-        load_active();
-        undo_stack.clear();
-        redo_stack.clear();
-    };
-    auto new_tab = [&]() {
-        stash_current();
-        Tab t;
-        t.session_num = session_seq++;
-        t.session_tag = rand_tag();
-        tabs.push_back(t);
-        active_tab = (int)tabs.size() - 1;
-        load_active();
-        undo_stack.clear();
-        redo_stack.clear();
-        g_session_epoch.fetch_add(1);
-    };
-    auto close_tab = [&](int i) {
-        if (i < 0 || i >= (int)tabs.size()) return;
-        tabs.erase(tabs.begin() + i);
-        if (tabs.empty()) {
-            Tab t;
-            t.session_num = session_seq++;
-            t.session_tag = rand_tag();
-            tabs.push_back(t);
-            active_tab = 0;
-        } else if (i == active_tab) {
-            if (active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
-        } else if (i < active_tab) {
-            --active_tab;
-        }
-        load_active();
-        g_session_epoch.fetch_add(1);
-    };
     std::vector<std::array<int, 3>> tab_hits;   // (start col, end col, tab idx) on the tab bar
     std::vector<std::array<int, 3>> close_hits; // (start col, end col, tab idx) for × close buttons
     int plus_col = 0;                           // visible column of the "+" new-tab button
@@ -3001,23 +3335,6 @@ int run(const Config& cfg, const std::string& resume_path) {
     int rename_idx = -1;                      // tab being renamed
     int ctx_menu_x = 1;                       // left column of the context menu
     int ctx_menu_w = 17;                      // width of the context menu
-    // Execute a context-menu item for ctx_tab.
-    auto run_ctx_item = [&](int idx) {
-        if (idx == 0) {
-            new_tab();
-        } else if (idx == 1) {
-            if (ctx_tab >= 0 && ctx_tab < (int)tabs.size()) {
-                renaming = true;
-                rename_idx = ctx_tab;
-                rename_buf = tabs[(size_t)ctx_tab].title;
-            }
-        } else if (idx == 2) {
-            if (ctx_tab >= 0 && ctx_tab < (int)tabs.size())
-                copy_to_clipboard(tabs[(size_t)ctx_tab].id);
-        } else if (idx == 3) {
-            if (ctx_tab >= 0) close_tab(ctx_tab);
-        }
-    };
     std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
     std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
     std::vector<std::pair<int, int>> user_rows;     // (screen row, msg idx) of sent user messages
@@ -3074,7 +3391,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     auto last_draw = std::chrono::steady_clock::now();
     Size sz = term_size();
     std::function<void()> redraw_fn;  // repaint hook; assigned just after ref so it can capture it
-    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .redraw = redraw_fn};
+    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .launch_cwd = launch_cwd, .redraw = redraw_fn};
     redraw_fn = [&last_draw, &ref]() {
         last_draw = std::chrono::steady_clock::now();
         draw_screen(ref);
@@ -3277,306 +3594,6 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (f) f << json{{"url", st.cfg.url}, {"messages", st.history}}.dump(2);
     };
 
-    // Summarize the history into one system recap; returns a status string for logging
-    auto do_compact = [&](const std::string& why = "") -> std::string {
-        if (st.history.empty()) return "nothing to compact";
-        std::string transcript;
-        for (const json& m : st.history)
-            transcript += m.value("role", "?") + ": " + m.value("content", std::string()) + "\n";
-        std::string ask = "Summarize this conversation for continuation. "
-                          "Keep goals, decisions, file paths, and open questions.\n";
-        if (st.cfg.compact_out > 0)
-            ask += "Keep the recap under " + std::to_string(st.cfg.compact_out) + " characters.\n";
-        const json cbody = {{"messages", {json{{"role", "user"}, {"content", ask + transcript}}}},
-                            {"stream", false}};
-        std::string recap;
-        const std::size_t before = st.history.size();
-        if (chat_oneshot(st.cfg, cbody, recap) && !recap.empty()) {
-            if (st.cfg.compact_out > 0 && (long)recap.size() > st.cfg.compact_out)
-                recap.resize((std::size_t)st.cfg.compact_out);
-            // The recap must ride back to the server as conversation history, but
-            // the agent endpoint only accepts user|assistant history entries (it
-            // 400-rejects "system"), and the send path filters to those too. Store
-            // it as a user message tagged as a recap: it becomes the compressed
-            // context for every following turn.
-            st.history = {json{{"role", "user"}, {"content", "[compact recap]\n" + recap}}};
-            st.ctx_tokens = (long)recap.size() / 4;  // rough estimate; corrected next round-trip
-            st.log.push_back(Msg{"system",
-                                 "compacted " + std::to_string(before) + " messages into a recap" +
-                                     (why.empty() ? std::string() : " (" + why + ")"),
-                                 ""});
-            return "compacted";
-        }
-        return "compaction failed";
-    };
-
-    // Rebuild the model-picker rows from recents + server models, filtered by mp_query.
-    auto rebuild_model_rows = [&]() {
-        std::string q = mp_query;
-        for (char& c : q) c = (char)std::tolower((unsigned char)c);
-        auto match = [&q](const std::string& s) {
-            if (q.empty()) return true;
-            std::string h = s;
-            for (char& c : h) c = (char)std::tolower((unsigned char)c);
-            return h.find(q) != std::string::npos;
-        };
-        mp_ids.clear();
-        mp_ids_recent.clear();
-        std::vector<std::string> seen;
-        auto add = [&](const std::string& id, bool recent) {
-            if (id.empty()) return;
-            for (const auto& s : seen)
-                if (s == id) return;
-            if (!match(id)) return;
-            seen.push_back(id);
-            mp_ids.push_back(id);
-            mp_ids_recent.push_back(recent);
-        };
-        for (const auto& id : st.cfg.recent_models) add(id, true);
-        for (const auto& id : mp_available) add(id, false);
-        mp_rows.clear();
-        mp_row_idx.clear();
-        bool hdr_recent = false, hdr_avail = false;
-        for (std::size_t i = 0; i < mp_ids.size(); ++i) {
-            if (mp_ids_recent[i] && !hdr_recent) {
-                mp_rows.push_back("H:Recent");
-                mp_row_idx.push_back(-1);
-                hdr_recent = true;
-            }
-            if (!mp_ids_recent[i] && !hdr_avail) {
-                mp_rows.push_back("H:Models");
-                mp_row_idx.push_back(-1);
-                hdr_avail = true;
-            }
-            mp_rows.push_back("M:" + mp_ids[i]);
-            mp_row_idx.push_back((int)i);
-        }
-        if (mp_sel >= (int)mp_ids.size()) mp_sel = mp_ids.empty() ? 0 : (int)mp_ids.size() - 1;
-        if (mp_sel < 0) mp_sel = 0;
-    };
-
-    // slash-command handling shared with palette
-    auto run_command = [&](const std::string& name, const std::string& arg) -> bool {
-        if (name == "exit" || name == "quit" || name == "q") { quit = true; return true; }
-        std::string out;
-        if (name == "help")
-            out = "commands: /help /clear /model /models /connect /webui /settings /status /mode "
-                  "/compact /undo /redo /rename /share /editor /history /sidebar /skills /save "
-                  "/add /exit  (type / for the menu)";
-        else if (name == "clear") { st.history.clear(); st.log.clear(); st.contexts.clear(); undo_stack.clear(); redo_stack.clear(); out = "history cleared"; }
-        else if (name == "model") { st.cfg.model = arg; save_config(st.cfg); out = "model: " + (arg.empty() ? "(server default)" : arg); }
-        else if (name == "models") {
-            mp_available.clear();
-            const json j = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
-            if (j.is_discarded()) {
-                out = "could not reach server";
-            } else {
-                for (const json& m : j.value("data", json::array())) {
-                    const std::string id = m.value("id", std::string());
-                    if (!id.empty()) mp_available.push_back(id);
-                }
-                // offer the current selection too, in case the server didn't echo it
-                if (!st.cfg.model.empty()) mp_available.push_back(st.cfg.model);
-                mp_query.clear();
-                mp_sel = 0;
-                rebuild_model_rows();
-                model_picker_open = true;
-            }
-        } else if (name == "connect") {
-            if (!arg.empty()) {
-                st.cfg.url = arg;
-                save_config(st.cfg);
-            }
-            const json cj = json::parse(fetch_text(st.cfg.url + "/v1/models"), nullptr, false);
-            out = cj.is_discarded() ? "not reachable: " + st.cfg.url
-                                    : "connected to " + st.cfg.url;
-        } else if (name == "webui") {
-            // the server embeds web/index.html and serves it at GET /; 0.0.0.0 is
-            // the bind address, so point the browser at localhost instead
-            std::string url = st.cfg.url;
-            if (url.rfind("http://0.0.0.0", 0) == 0) url = "http://localhost" + url.substr(15);
-            bool safe = !url.empty();
-            for (char c : url)
-                if (!isalnum((unsigned char)c) && c != '.' && c != ':' && c != '/' && c != '-')
-                    safe = false;
-            if (!safe) {
-                out = "server URL has unsupported characters: " + st.cfg.url;
-            } else if (json::parse(fetch_text(url + "/health"), nullptr, false).is_discarded()) {
-                out = "server not reachable at " + url + " — start it with ./run.sh";
-            } else {
-                const std::string cmd =
-                    "xdg-open '" + url + "' >/dev/null 2>&1 || open '" + url + "' >/dev/null 2>&1";
-                const int rc = std::system(cmd.c_str());
-                out = "opening " + url +
-                      (rc == 0 ? "" : " — no browser launcher found, open it manually");
-            }
-        } else if (name == "rename") {
-            if (arg.empty()) {
-                renaming = true;
-                rename_idx = active_tab;
-                rename_buf = title;
-                out = "type a new title, Enter to confirm";
-            } else {
-                title = arg;
-                if (active_tab >= 0 && active_tab < (int)tabs.size())
-                    tabs[(size_t)active_tab].title = arg;
-                out = "session renamed: " + arg;
-            }
-        } else if (name == "undo" || name == "redo") {
-            if (strm::running.load()) {
-                out = "wait for the current response (esc interrupts)";
-            } else if (name == "undo" && undo_stack.empty()) {
-                out = "nothing to undo";
-            } else if (name == "redo" && redo_stack.empty()) {
-                out = "nothing to redo";
-            } else {
-                auto& from = (name == "undo") ? undo_stack : redo_stack;
-                auto& to = (name == "undo") ? redo_stack : undo_stack;
-                if (from.empty()) out = "nothing to " + name;
-                else {
-                    to.push_back(Snap{st.log, st.history});
-                    st.log = from.back().log;
-                    st.history = from.back().history;
-                    from.pop_back();
-                    out = (name == "undo") ? "undid the last exchange" : "redone";
-                }
-            }
-        } else if (name == "share") {
-            if (st.log.empty()) {
-                out = "nothing to share";
-            } else {
-                std::string tr;
-                for (const auto& m : st.log)
-                    if (m.role == "user" || m.role == "assistant")
-                        tr += m.role + ": " + m.text + "\n\n";
-                copy_to_clipboard(tr);
-                out = "transcript copied to clipboard";
-            }
-        } else if (name == "editor") {
-            const char* ed = std::getenv("EDITOR");
-            const std::string path = (std::filesystem::temp_directory_path() /
-                                      ("sophia-input-" + std::to_string((long)getpid()) + ".txt"))
-                                         .string();
-            {
-                std::ofstream f(path);
-                f << expand_pastes(st.input, st.pastes);
-            }
-            const int rc =
-                std::system(((ed && *ed ? std::string(ed) : std::string("vi")) + " '" + path + "'").c_str());
-            std::string edited;
-            {
-                std::ifstream f(path);
-                edited.assign(std::istreambuf_iterator<char>(f),
-                             std::istreambuf_iterator<char>());
-            }
-            std::remove(path.c_str());
-            if (rc != 0) {
-                out = "editor exited with " + std::to_string(rc);
-            } else {
-                if (!edited.empty() && edited.back() == '\n') edited.pop_back();
-                st.input = edited;
-                st.caret = st.input.size();
-                st.pastes.clear();
-                out = "input updated from the editor";
-            }
-        } else if (name == "history") {
-            std::vector<std::pair<std::filesystem::file_time_type, std::string>> files;
-            std::error_code ec;
-            for (const auto& e : std::filesystem::directory_iterator(sessions_dir(), ec)) {
-                if (e.path().extension() == ".json")
-                    files.push_back({e.last_write_time(ec), e.path().filename().string()});
-            }
-            if (files.empty()) {
-                out = "no saved sessions yet";
-            } else {
-                std::sort(files.begin(), files.end(),
-                          [](const auto& a, const auto& b) { return a.first > b.first; });
-                int n = 0;
-                for (const auto& f : files) {
-                    if (n++ >= 10) break;
-                    out += "  " + f.second + "\n";
-                }
-                out += "resume one with: sophia --resume <file>";
-            }
-        } else if (name == "sidebar") {
-            sidebar_on = !sidebar_on;
-            out = sidebar_on ? "sidebar shown" : "sidebar hidden";
-        } else if (name == "status") {
-            const json j = json::parse(fetch_text(st.cfg.url + "/v1/stats"), nullptr, false);
-            if (j.is_discarded()) out = "could not reach server";
-            else out = "  model: " + j.value("model", "?") + "\n  ctx: " +
-                       std::to_string(j.value("kv", json::object()).value("used_tokens", 0)) + " / " +
-                       std::to_string(j.value("kv", json::object()).value("max_tokens", 0));
-        } else if (name == "mode") {
-            st.plan_mode = (arg == "plan") ? true : (arg == "build" ? false : !st.plan_mode);
-            out = std::string("mode: ") + (st.plan_mode ? "plan" : "build");
-        } else if (name == "skills") {
-            const auto found = seppia::skills::load_skills(
-                seppia::skills::default_dirs(std::filesystem::current_path()));
-            if (found.empty()) out = "no skills found";
-            else for (const auto& s : found) out += "  " + s.name + "  " + s.description + "\n";
-        } else if (name == "save") {
-            const std::string dir = sessions_dir();
-            std::filesystem::create_directories(dir, ec);
-            const std::string path = arg.empty()
-                ? dir + "/" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()) + ".json"
-                : arg;
-            std::ofstream f(path);
-            if (f) f << json{{"url", st.cfg.url}, {"messages", st.history}}.dump(2);
-            out = f ? "saved " + path : "could not write " + path;
-        } else if (name == "add") {
-            std::string block;
-            std::size_t total = 0;
-            add_path(arg, block, total, 0);
-            if (total > 0) { st.contexts.push_back(block); out = "added " + arg + " (" + std::to_string(total) + " bytes)"; }
-            else out = "nothing added for " + arg;
-        } else if (name == "compact") {
-            out = do_compact();
-        } else if (name == "settings") {
-            settings_open = true;
-            settings_sel = 0;
-            return true;
-        } else out = "unknown command: /" + name;
-        st.log.push_back(Msg{"system", out, ""});
-        return false;
-    };
-
-    // actions for the per-message menu (click a sent user message)
-    auto run_msg_menu = [&]() {
-        if (msg_menu_msg < 0 || msg_menu_msg >= (int)st.log.size()) return;
-        if (msg_menu_sel == 0) {
-            copy_to_clipboard(st.log[(size_t)msg_menu_msg].text);
-        } else if (msg_menu_sel == 1) {
-            // revert: restore the snapshot taken right before this message
-            int k = -1;
-            for (int j = 0; k < 0 && j < (int)undo_stack.size(); ++j)
-                if (undo_stack[(size_t)j].before == msg_menu_msg) k = j;
-            if (k < 0) {
-                st.log.push_back(
-                    Msg{"system", "cannot revert: no snapshot for this message", ""});
-            } else {
-                redo_stack.push_back(Snap{st.log, st.history, (int)st.log.size()});
-                st.log = undo_stack[(size_t)k].log;
-                st.history = undo_stack[(size_t)k].history;
-                undo_stack.erase(undo_stack.begin() + k, undo_stack.end());
-                st.log.push_back(Msg{"system", "reverted to before this message", ""});
-            }
-        } else {
-            // fork: new session seeded with the conversation up to this message
-            std::vector<Msg> keep_log(st.log.begin(),
-                                      st.log.begin() + (std::size_t)(msg_menu_msg + 1));
-            std::size_t nuser = 0;
-            for (const auto& m : keep_log)
-                if (m.role == "user") ++nuser;
-            std::vector<json> keep_hist(
-                st.history.begin(),
-                st.history.begin() + std::min(2 * nuser, st.history.size()));
-            new_tab();
-            st.log = keep_log;
-            st.history = keep_hist;
-        }
-    };
-
     auto submit = [&]() {
         if (strm::running.load()) return;  // one stream at a time; Esc/Ctrl-C cancels it
         std::string raw = expand_pastes(st.input, st.pastes);  // chips → full payload
@@ -3625,7 +3642,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         st.input.clear();
         st.pastes.clear();
         st.caret = 0;
-        composer_reset();  // message sent — start the composer undo history fresh
+        composer_reset(ref);  // message sent — start the composer undo history fresh
         scroll = 0;
         if (raw.empty()) return;
         prompt_hist.push_back(raw);
@@ -3635,8 +3652,8 @@ int run(const Config& cfg, const std::string& resume_path) {
             const std::size_t sp = cmd.find(' ');
             const std::string name = sp == std::string::npos ? cmd : cmd.substr(0, sp);
             const std::string arg = sp == std::string::npos ? "" : trim(cmd.substr(sp + 1));
-            if (name == "new") { new_tab(); }
-            else run_command(name, arg);
+            if (name == "new") { tab_new(ref); }
+            else run_command(ref, name, arg);
             redraw();
             return;
         }
@@ -3645,7 +3662,7 @@ int run(const Config& cfg, const std::string& resume_path) {
             request_ai_title(st.cfg, raw, g_session_epoch.load());
         }
         if (st.cfg.compact_in > 0 && st.ctx_tokens > st.cfg.compact_in)
-            do_compact("auto: over the " + std::to_string(st.cfg.compact_in) + " token limit");
+            do_compact(ref, "auto: over the " + std::to_string(st.cfg.compact_in) + " token limit");
         undo_stack.push_back(Snap{st.log, st.history, (int)st.log.size()});
         if (undo_stack.size() > 25) undo_stack.erase(undo_stack.begin());
         redo_stack.clear();
@@ -3777,9 +3794,9 @@ int run(const Config& cfg, const std::string& resume_path) {
             else if (k.code == Key::Enter) {
                 const std::string cmd = pal_cmds[pal_sel].second;
                 palette = false;
-                if (cmd == "new") { new_tab(); }
+                if (cmd == "new") { tab_new(ref); }
                 else if (cmd == "exit") quit = true;
-                else run_command(cmd, "");
+                else run_command(ref, cmd, "");
             }
             continue;
         }
@@ -3805,8 +3822,8 @@ int run(const Config& cfg, const std::string& resume_path) {
                     const std::string cmd = slash_matches[(size_t)slash_sel].first;
                     st.input.clear();
                     st.caret = 0;
-                    if (cmd == "new") new_tab();
-                    else run_command(cmd, "");
+                    if (cmd == "new") tab_new(ref);
+                    else run_command(ref, cmd, "");
                     redraw();
                     continue;
                 }
@@ -3880,13 +3897,13 @@ int run(const Config& cfg, const std::string& resume_path) {
             }
             if (k.code == Key::Backspace) {
                 if (!mp_query.empty()) mp_query.pop_back();
-                rebuild_model_rows();
+                rebuild_model_rows(ref);
                 redraw();
                 continue;
             }
             if (k.code == Key::Char && (unsigned char)k.ch >= 32) {
                 mp_query += k.ch;
-                rebuild_model_rows();
+                rebuild_model_rows(ref);
                 redraw();
                 continue;
             }
@@ -3979,7 +3996,7 @@ int run(const Config& cfg, const std::string& resume_path) {
             } else if (k.code == Key::Down) {
                 msg_menu_sel = (msg_menu_sel + 1) % 3;
             } else if (k.code == Key::Enter) {
-                run_msg_menu();
+                run_msg_menu(ref);
                 msg_menu_open = false;
             }
             redraw();
@@ -4010,11 +4027,11 @@ int run(const Config& cfg, const std::string& resume_path) {
             } else if (k.code == Key::Down) {
                 ctx_sel = (ctx_sel + 1) % 4;
             } else if (k.code == Key::Enter) {
-                run_ctx_item(ctx_sel);
+                ctx_run_item(ref, ctx_sel);
                 ctx_open = false;
             } else if (k.code == Key::MouseDown) {
                 if (k.my >= 2 && k.my < 6 && k.mx >= ctx_menu_x && k.mx < ctx_menu_x + ctx_menu_w)
-                    run_ctx_item(k.my - 2);
+                    ctx_run_item(ref, k.my - 2);
                 ctx_open = false;
             }
             continue;
@@ -4093,7 +4110,7 @@ int run(const Config& cfg, const std::string& resume_path) {
                     const int item = k.my - msg_menu_y - 2;  // row 0 border, 1 title, 2-4 items
                     if (item >= 0 && item < 3) {
                         msg_menu_sel = item;
-                        run_msg_menu();
+                        run_msg_menu(ref);
                     }
                 }
                 msg_menu_open = false;
@@ -4222,16 +4239,16 @@ int run(const Config& cfg, const std::string& resume_path) {
             // tab bar (row 1): × closes, label switches, "+" opens a new session
             if (k.my == 1) {
                 if (k.mx >= plus_col - 1 && k.mx <= plus_col + 1) {
-                    new_tab();
+                    tab_new(ref);
                 } else {
                     bool closed = false;
                     for (const auto& ch : close_hits) {
-                        if (k.mx >= ch[0] && k.mx < ch[1]) { close_tab(ch[2]); closed = true; break; }
+                        if (k.mx >= ch[0] && k.mx < ch[1]) { tab_close(ref, ch[2]); closed = true; break; }
                     }
                     if (!closed) {
                         for (const auto& th : tab_hits) {
                             if (k.mx >= th[0] && k.mx < th[1]) {
-                                switch_tab(th[2]);
+                                tab_switch(ref, th[2]);
                                 break;
                             }
                         }
@@ -4317,7 +4334,7 @@ int run(const Config& cfg, const std::string& resume_path) {
         stream_worker.join();
     }
     // save all tabs; also keep a timestamped backup so --resume still works
-    stash_current();
+    tab_stash(ref);
     // only non-empty sessions persist across restarts; empty ones are dropped
     std::vector<Tab> keep;
     int keep_active = -1;
