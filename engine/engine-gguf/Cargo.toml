@@ -1,0 +1,9 @@
+[package]
+name = "engine-gguf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+memmap2 = "0.9"
+
+[dev-dependencies]
