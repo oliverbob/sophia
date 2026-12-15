@@ -4,8 +4,8 @@
 // OpenAI-compatible API. Build mode reuses the server-side agent loop
 // (tools + workspace) via /v1/agent; Plan mode is plain chat completions.
 //
-// Copyright © 2026 Bob Reyes | Datu Gyud. Licensed under the Business Source
-// License 1.1 (see LICENSE-SOPHIA): free for personal, academic, and
+// Copyright © 2026 Bob Reyes | Datu Gyud. Licensed under the Sophia Business
+// License 1.0 (SBL-1.0, see LICENSE-SOPHIA): free for personal, academic, and
 // sub-$1M-total-finance production use; converts to Apache-2.0 after 4 years.
 #include <nlohmann/json.hpp>
 
@@ -1531,6 +1531,7 @@ struct TuiRef {
     int& ctx_menu_x;
     int& ctx_menu_w;
     std::vector<std::pair<int, int>>& thought_rows;
+    std::vector<std::pair<int, int>>& slash_rows;  // (screen row, slash-match idx) clickable '/' menu rows
     std::vector<std::pair<int, int>>& activity_rows;
     std::vector<std::pair<int, int>>& user_rows;
     std::vector<std::pair<int, std::string>>& code_rows;
@@ -1627,6 +1628,7 @@ void draw_screen(TuiRef& r) {
     auto& ctx_menu_x = r.ctx_menu_x;
     auto& ctx_menu_w = r.ctx_menu_w;
     auto& thought_rows = r.thought_rows;
+    auto& slash_rows = r.slash_rows;
     auto& activity_rows = r.activity_rows;
     auto& user_rows = r.user_rows;
     auto& code_rows = r.code_rows;
@@ -1680,6 +1682,7 @@ void draw_screen(TuiRef& r) {
     auto& hist_draft = r.hist_draft;
     auto& sz = r.sz;
     auto draw_slash_menu = [&](std::string& o, int bottom, int left, int width) {
+        slash_rows.clear();
         if (!slash_open || width < 6) return;
         int rows = slash_matches.empty() ? 1 : (int)slash_matches.size();
         int top = bottom - rows - 1;  // borders at `top` and `top + rows + 1` == bottom
@@ -1712,6 +1715,7 @@ void draw_screen(TuiRef& r) {
                  std::string(C::dim) + "║" + C::reset + C::panel + "  " + row +
                  std::string(C::panel) + std::string((size_t)pad, ' ') +
                  std::string(C::dim) + "║" + C::reset;
+            if (i < (int)slash_matches.size()) slash_rows.push_back({top + 1 + i, i});
         }
         o += "\033[" + std::to_string(bottom) + ";" + std::to_string(left) + "H" + bar;
     };
@@ -2318,7 +2322,7 @@ void draw_screen(TuiRef& r) {
         std::vector<std::string> lic;
         if (side_w > 0) {
             static const std::string k_license =
-                "Sophia Code is BUSL-1.1 Licensed by Bob Reyes @oliverbob on github. "
+                "Sophia Code is Sophia Business License 1.0 (SBL-1.0) by Bob Reyes @oliverbob on github. "
                 "Non-commercial or small business use only for companies not exceeding "
                 "$1M capital. For usage beyond $1M business, requires an enterprise license.";
             for (const auto& l : wrap(std::string(k_license), side_w - 4))
@@ -2914,6 +2918,8 @@ std::string do_compact(TuiRef& r, const std::string& why = "") {
                              "compacted " + std::to_string(before) + " messages into a recap" +
                                  (why.empty() ? std::string() : " (" + why + ")"),
                              ""});
+        // surface the recap itself on screen so the user can see what was kept
+        st.log.push_back(Msg{"system", recap, ""});
         return "compacted";
     }
     return "compaction failed";
@@ -3336,6 +3342,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     int ctx_menu_x = 1;                       // left column of the context menu
     int ctx_menu_w = 17;                      // width of the context menu
     std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
+    std::vector<std::pair<int, int>> slash_rows;    // (screen row, slash-match idx) clickable '/' menu rows
     std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
     std::vector<std::pair<int, int>> user_rows;     // (screen row, msg idx) of sent user messages
     std::vector<std::pair<int, std::string>> code_rows;  // (screen row, block key) of code-view toggles
@@ -3391,7 +3398,7 @@ int run(const Config& cfg, const std::string& resume_path) {
     auto last_draw = std::chrono::steady_clock::now();
     Size sz = term_size();
     std::function<void()> redraw_fn;  // repaint hook; assigned just after ref so it can capture it
-    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .launch_cwd = launch_cwd, .redraw = redraw_fn};
+    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .slash_rows = slash_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz, .launch_cwd = launch_cwd, .redraw = redraw_fn};
     redraw_fn = [&last_draw, &ref]() {
         last_draw = std::chrono::steady_clock::now();
         draw_screen(ref);
@@ -3661,8 +3668,13 @@ int run(const Config& cfg, const std::string& resume_path) {
             g_title_req_epoch.store(g_session_epoch.load());
             request_ai_title(st.cfg, raw, g_session_epoch.load());
         }
-        if (st.cfg.compact_in > 0 && st.ctx_tokens > st.cfg.compact_in)
-            do_compact(ref, "auto: over the " + std::to_string(st.cfg.compact_in) + " token limit");
+        // Auto-compact near the context ceiling: use the explicit compact_in
+        // threshold when set, otherwise default to 90% of the model's context
+        // window so long sessions compact on their own (opencode-style).
+        const long auto_limit =
+            st.cfg.compact_in > 0 ? st.cfg.compact_in : (long)(st.ctx_max * 9 / 10);
+        if (st.ctx_tokens > auto_limit)
+            do_compact(ref, "auto: over the " + std::to_string(auto_limit) + " token limit");
         undo_stack.push_back(Snap{st.log, st.history, (int)st.log.size()});
         if (undo_stack.size() > 25) undo_stack.erase(undo_stack.begin());
         redo_stack.clear();
@@ -4097,6 +4109,21 @@ int run(const Config& cfg, const std::string& resume_path) {
         if (k.code == Key::WheelUp) { scroll = std::min(scroll + 3, 1000); continue; }
         if (k.code == Key::WheelDown) { scroll = std::max(scroll - 3, 0); continue; }
         if (k.code == Key::MouseDown) {
+            // clicking a '/' menu row runs that command
+            if (slash_open) {
+                int hit = -1;
+                for (const auto& sr : slash_rows)
+                    if (sr.first == k.my) { hit = sr.second; break; }
+                if (hit >= 0 && hit < (int)slash_matches.size()) {
+                    const std::string cmd = slash_matches[(size_t)hit].first;
+                    st.input.clear();
+                    st.caret = 0;
+                    if (cmd == "new") tab_new(ref);
+                    else run_command(ref, cmd, "");
+                    redraw();
+                    continue;
+                }
+            }
             // mic toggle (composer meta row, right side)
             if (mic_hit_row >= 0 && k.my == mic_hit_row && k.mx >= mic_col0 && k.mx < mic_hit_col1) {
                 mic_toggle();
