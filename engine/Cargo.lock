@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "engine-api",
  "engine-ffi",
+ "engine-forward",
  "engine-sampling",
  "engine-tokenizer",
  "serde_json",
