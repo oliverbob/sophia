@@ -203,7 +203,7 @@ int serve(int argc, char** argv) {
             }
             if (roots.empty()) roots.push_back(std::filesystem::current_path());
             std::vector<std::filesystem::path> skill_dirs =
-                skills::default_dirs(roots.front());
+                skills::default_dirs(roots.front(), env::str("HOME"));
 #ifdef _WIN32
             if (const std::string appdata = env::str("APPDATA"); !appdata.empty()) {
                 skill_dirs.push_back(std::filesystem::path(appdata) / "seppia" / "skills");

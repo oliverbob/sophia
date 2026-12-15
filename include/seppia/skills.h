@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstdlib>
 #include <fstream>
 #include <filesystem>
 #include <string>
@@ -58,11 +57,12 @@ inline std::vector<Skill> load_skills(const std::vector<std::filesystem::path>& 
     return skills;
 }
 
-inline std::vector<std::filesystem::path> default_dirs(const std::filesystem::path& workspace) {
+inline std::vector<std::filesystem::path> default_dirs(
+    const std::filesystem::path& workspace, const std::filesystem::path& home = {}) {
     std::vector<std::filesystem::path> dirs;
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        dirs.push_back(std::filesystem::path(home) / ".config" / "sophia-code" / "skills");
-        dirs.push_back(std::filesystem::path{home} / ".config" / "seppia" / "skills");
+    if (!home.empty()) {
+        dirs.push_back(home / ".config" / "sophia-code" / "skills");
+        dirs.push_back(home / ".config" / "seppia" / "skills");
     }
     dirs.push_back(workspace / ".sophia" / "skills");
     dirs.push_back(workspace / ".seppia" / "skills");

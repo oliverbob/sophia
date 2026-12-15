@@ -855,7 +855,9 @@ int main(int argc, char** argv) {
         int max_turns = body.value("max_turns", k_agent_max_turns_default);
         if (max_turns < 1) max_turns = 1;
         if (max_turns > 64) max_turns = 64;
-        const auto skills = seppia::skills::load_skills(seppia::skills::default_dirs(ws));
+        const char* home_env = std::getenv("HOME");
+        const auto skills = seppia::skills::load_skills(seppia::skills::default_dirs(
+            ws, home_env ? std::filesystem::path(home_env) : std::filesystem::path{}));
         g_skill_roots.clear();
         std::string sys = std::string("You are a local coding agent. Tools run on the machine "
                                       "hosting you; the workspace is ") +
