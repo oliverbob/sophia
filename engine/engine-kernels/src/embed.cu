@@ -5,6 +5,7 @@
  * for h in 0..hidden. One thread per hidden row. */
 
 #include "engine_kernels.h"
+#include "stream.cuh"
 #include <cuda_runtime.h>
 
 namespace {
@@ -28,8 +29,10 @@ int ek_embed_gather(const float* embed, int vocab, int token, float* out,
     }
     const int threads = 256;
     const int blocks = (hidden + threads - 1) / threads;
-    embed_gather_kernel<<<blocks, threads>>>(embed, vocab, token, out, hidden);
+    embed_gather_kernel<<<blocks, threads, 0, ek::stream()>>>(embed, vocab,
+                                                              token, out,
+                                                              hidden);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }

@@ -17,6 +17,7 @@
  */
 
 #include "engine_kernels.h"
+#include "stream.cuh"
 #include <cuda_runtime.h>
 
 namespace {
@@ -218,10 +219,11 @@ int ek_gemv_inout(const float* w, const float* x, float* y, int in_dim,
     if (in_dim <= 0 || out_dim <= 0 || isplit < 1) return ENGINE_BAD_ARG;
     const int threads = 256;
     dim3 grid((out_dim + threads - 1) / threads, isplit);
-    gemv_inout_kernel<<<grid, threads>>>(w, x, y, in_dim, out_dim, isplit);
+    gemv_inout_kernel<<<grid, threads, 0, ek::stream()>>>(w, x, y, in_dim,
+                                                          out_dim, isplit);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_gdn_conv(const float* qkv, const float* conv_w, float* hist,
@@ -238,12 +240,14 @@ int ek_gdn_conv(const float* qkv, const float* conv_w, float* hist,
     }
     const int threads = 256;
     const int blocks = (conv_dim + threads - 1) / threads;
-    gdn_conv_kernel<<<blocks, threads>>>(qkv, conv_w, hist, conv_out, ba,
-                                         a_log, dt_bias, beta_out, d_exp_out,
-                                         conv_dim, kernel, num_v_heads);
+    gdn_conv_kernel<<<blocks, threads, 0, ek::stream()>>>(qkv, conv_w, hist,
+                                                           conv_out, ba, a_log,
+                                                           dt_bias, beta_out,
+                                                           d_exp_out, conv_dim,
+                                                           kernel, num_v_heads);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_gdn_recur(const float* conv_out, const float* beta,
@@ -267,17 +271,19 @@ int ek_gdn_recur(const float* conv_out, const float* beta,
     }
     /* shared: q, k, v, delta, red[threads], warp sums[8] */
     const int sh_floats = 2 * k_head_dim + 2 * v_head_dim + threads + 8;
-    gdn_recur_kernel<<<num_v_heads, threads, sh_floats * (int)sizeof(float)>>>(
-        conv_out, beta, d_exp, norm_w, qkv, state, core_out, z_offset, key_dim,
-        k_head_dim, v_head_dim, ratio, qk_scale, eps);
+    gdn_recur_kernel<<<num_v_heads, threads, sh_floats * (int)sizeof(float),
+                       ek::stream()>>>(conv_out, beta, d_exp, norm_w, qkv,
+                                       state, core_out, z_offset, key_dim,
+                                       k_head_dim, v_head_dim, ratio, qk_scale,
+                                       eps);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_memset_f32(float* ptr, long long count) {
     if (ptr == nullptr || count < 0) return ENGINE_BAD_ARG;
-    return cudaMemset(ptr, 0, (size_t)count * sizeof(float)) == cudaSuccess
-               ? ENGINE_OK
-               : ENGINE_OOM;
+    cudaError_t err = cudaMemsetAsync(ptr, 0, (size_t)count * sizeof(float),
+                                      ek::stream());
+    return err == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
 }

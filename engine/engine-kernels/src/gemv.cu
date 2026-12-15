@@ -11,6 +11,7 @@
 
 #include "dequant.cuh"
 #include "engine_kernels.h"
+#include "stream.cuh"
 
 namespace {
 
@@ -279,8 +280,9 @@ int launch_gemv(const uint8_t* w, const float* x, float* y, int out_dim,
     if (in_dim % wpb != 0) return ENGINE_BAD_ARG;
     const int bytes_per_row = (in_dim / wpb) * bb;
     const int wins_per_blk = wpb / 32;
-    gemv_kernel<FMT><<<out_dim, 128>>>(w, x, y, in_dim, bytes_per_row, bb,
-                                       wins_per_blk);
+    gemv_kernel<FMT><<<out_dim, 128, 0, ek::stream()>>>(w, x, y, in_dim,
+                                                        bytes_per_row, bb,
+                                                        wins_per_blk);
     return cudaGetLastError() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
 }
 
@@ -293,7 +295,8 @@ int launch_dequant(const uint8_t* w, float* out, long long numel) {
     const int wins_per_blk = wpb / 32;
     const int threads = 256;
     const long long blocks = (nwin + threads - 1) / threads;
-    dequant_kernel<FMT><<<blocks, threads>>>(w, out, nwin, bb, wins_per_blk);
+    dequant_kernel<FMT><<<blocks, threads, 0, ek::stream()>>>(w, out, nwin, bb,
+                                                             wins_per_blk);
     return cudaGetLastError() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
 }
 
@@ -395,8 +398,10 @@ int launch_gemv_inout_q(const uint8_t* w, const float* x, float* y, int in_dim,
     if (out_dim % dequant_block_weights(FMT) != 0) return ENGINE_BAD_ARG;
     const int threads = 256;
     dim3 grid((out_dim + threads - 1) / threads, isplit);
-    gemv_inout_q_kernel<FMT><<<grid, threads>>>(w, x, y, in_dim, out_dim,
-                                                isplit);
+    gemv_inout_q_kernel<FMT><<<grid, threads, 0, ek::stream()>>>(w, x, y,
+                                                                in_dim,
+                                                                out_dim,
+                                                                isplit);
     return cudaGetLastError() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
 }
 
@@ -422,7 +427,7 @@ int ek_gemv(int type_id, const void* w, const float* x, float* y, int out_dim,
         default: return ENGINE_UNSUPPORTED;
     }
     if (rc != ENGINE_OK) return rc;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_gemv_inout_q(int type_id, const void* w, const float* x, float* y,
@@ -443,7 +448,7 @@ int ek_gemv_inout_q(int type_id, const void* w, const float* x, float* y,
             return ENGINE_UNSUPPORTED;
     }
     if (rc != ENGINE_OK) return rc;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_dequant(int type_id, const void* w, float* out, long long numel) {
@@ -462,17 +467,30 @@ int ek_dequant(int type_id, const void* w, float* out, long long numel) {
         default: return ENGINE_UNSUPPORTED;
     }
     if (rc != ENGINE_OK) return rc;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_copy_h_to_d(void* dst, const void* h, size_t bytes) {
-    return cudaMemcpy(dst, h, bytes, cudaMemcpyHostToDevice) == cudaSuccess
-               ? ENGINE_OK
-               : ENGINE_OOM;
+    // Async on the thread stream, then sync so the caller's host buffer is
+    // safe to reuse/free once this returns (ordered ahead of later kernels).
+    cudaError_t err = cudaMemcpyAsync(dst, h, bytes, cudaMemcpyHostToDevice,
+                                      ek::stream());
+    if (err != cudaSuccess) return ENGINE_OOM;
+    err = cudaStreamSynchronize(ek::stream());
+    return err == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
 }
 
 int ek_copy_d_to_h(void* dst, const void* src, size_t bytes) {
-    return cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost) == cudaSuccess
-               ? ENGINE_OK
-               : ENGINE_OOM;
+    // Async on the thread stream, then sync so the host buffer holds the
+    // result (and all prior kernels on the stream) once this returns.
+    cudaError_t err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToHost,
+                                      ek::stream());
+    if (err != cudaSuccess) return ENGINE_OOM;
+    err = cudaStreamSynchronize(ek::stream());
+    return err == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+}
+
+int ek_sync(void) {
+    return cudaStreamSynchronize(ek::stream()) == cudaSuccess ? ENGINE_OK
+                                                              : ENGINE_OOM;
 }

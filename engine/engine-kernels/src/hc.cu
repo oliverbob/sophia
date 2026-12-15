@@ -16,6 +16,7 @@
  */
 
 #include "engine_kernels.h"
+#include "stream.cuh"
 #include <cuda_runtime.h>
 
 namespace {
@@ -181,12 +182,14 @@ int ek_hc_norm_down(const float* x, const float* norm_w, const float* down_w,
         return ENGINE_BAD_ARG;
     }
     const int hc_width = hc_count * hidden;
-    hc_norm_down_kernel<<<nblocks, 256, hc_width * (int)sizeof(float)>>>(
-        x, norm_w, down_w, inject_w, normed_out, low_out, inject_out, hidden,
-        hc_count, lowrank, eps, nblocks);
+    hc_norm_down_kernel<<<nblocks, 256, hc_width * (int)sizeof(float),
+                          ek::stream()>>>(x, norm_w, down_w, inject_w,
+                                          normed_out, low_out, inject_out,
+                                          hidden, hc_count, lowrank, eps,
+                                          nblocks);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_hc_up_mix(const float* normed, const float* low, const float* up_w,
@@ -201,9 +204,10 @@ int ek_hc_up_mix(const float* normed, const float* low, const float* up_w,
     const int warps = 8;
     const int h_per_block = warps * 8;
     const int blocks = (hidden + h_per_block - 1) / h_per_block;
-    hc_up_mix_kernel<<<blocks, warps * 32, lowrank * (int)sizeof(float)>>>(
-        normed, low, up_w, mixed_out, hidden, hc_count, lowrank);
+    hc_up_mix_kernel<<<blocks, warps * 32, lowrank * (int)sizeof(float),
+                        ek::stream()>>>(normed, low, up_w, mixed_out, hidden,
+                                        hc_count, lowrank);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }

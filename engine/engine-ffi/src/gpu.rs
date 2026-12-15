@@ -81,6 +81,18 @@ pub fn copy_d_to_h(dst: &mut [u8], src: &DeviceBuf) -> Result<(), i32> {
     }
 }
 
+/// Drain the calling thread's stream. The copy helpers above already sync, so
+/// this is only needed to force a drain explicitly (e.g. before a graph
+/// capture or between replays).
+pub fn sync() -> Result<(), i32> {
+    let rc = unsafe { ek_sync() };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 /// Dequantize `numel` elements on the device (quantized `w` -> f32 `out`).
 pub fn dequant(type_id: i32, dev_w: &DeviceBuf, dev_out: &DeviceBuf, numel: i64) -> Result<(), i32> {
     // SAFETY: device buffers span the requested ranges (caller-sized).
@@ -817,6 +829,7 @@ extern "C" {
     fn ek_mem_free(p: u64);
     fn ek_copy_h_to_d(dst: *mut c_void, h: *const u8, bytes: usize) -> i32;
     fn ek_copy_d_to_h(dst: *mut u8, src: *const c_void, bytes: usize) -> i32;
+    fn ek_sync() -> i32;
     fn ek_dequant(type_id: i32, w: *const c_void, out: *mut f32, numel: i64) -> i32;
     fn ek_gemv(
         type_id: i32,

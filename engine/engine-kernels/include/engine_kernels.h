@@ -41,6 +41,10 @@ int ek_gemv_inout_q(int type_id, const void *w, const float *x, float *y,
 int ek_dequant(int type_id, const void *w, float *out, long long numel);
 int ek_copy_h_to_d(void *dst, const void *h, size_t bytes);
 int ek_copy_d_to_h(void *dst, const void *src, size_t bytes);
+/* Synchronize the calling thread's stream (kernels launch async on it; the
+ * copy entry points above already sync, so this is only needed to force a
+ * drain, e.g. before tearing down or between graph replays). */
+int ek_sync(void);
 
 /* Wave G2: MoE (expert-contiguous transpose + grouped GEMM).
  * ek_moe_transpose: dequantize expert-interleaved quantized weights

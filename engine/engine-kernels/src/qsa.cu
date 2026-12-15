@@ -17,6 +17,7 @@
  */
 
 #include "engine_kernels.h"
+#include "stream.cuh"
 #include <cuda_runtime.h>
 
 namespace {
@@ -297,13 +298,15 @@ int ek_qsa_norm_rope(const float* qg, const float* k_buf, const float* qi,
     if (threads < idx_dim || threads > 1024) return ENGINE_BAD_ARG;
     const int blocks = heads + kv_heads + idx_heads;
     const int sh_floats = head_dim + 8;
-    qsa_norm_rope_kernel<<<blocks, threads, sh_floats * (int)sizeof(float)>>>(
-        qg, k_buf, qi, q_norm_w, k_norm_w, iq_norm_w, inv_freq, pos, q_out,
-        k_out, qi_out, heads, kv_heads, idx_heads, head_dim, idx_dim, rope_half,
-        eps);
+    qsa_norm_rope_kernel<<<blocks, threads, sh_floats * (int)sizeof(float),
+                           ek::stream()>>>(qg, k_buf, qi, q_norm_w, k_norm_w,
+                                           iq_norm_w, inv_freq, pos, q_out,
+                                           k_out, qi_out, heads, kv_heads,
+                                           idx_heads, head_dim, idx_dim,
+                                           rope_half, eps);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_qsa_cache_idx(const float* k_normed, const float* v_buf,
@@ -322,12 +325,15 @@ int ek_qsa_cache_idx(const float* k_normed, const float* v_buf,
     }
     const int threads = 256;
     const int sh_floats = idx_dim + 8;
-    qsa_cache_idx_kernel<<<1, threads, sh_floats * (int)sizeof(float)>>>(
-        k_normed, v_buf, ki, ik_norm_w, inv_freq, k_cache, v_cache, compressed,
-        tail_buf, pos, group_size, kv_dim, idx_dim, rope_half, eps);
+    qsa_cache_idx_kernel<<<1, threads, sh_floats * (int)sizeof(float),
+                           ek::stream()>>>(k_normed, v_buf, ki, ik_norm_w,
+                                           inv_freq, k_cache, v_cache,
+                                           compressed, tail_buf, pos,
+                                           group_size, kv_dim, idx_dim,
+                                           rope_half, eps);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_qsa_score(const float* qi_normed, const float* compressed,
@@ -338,11 +344,13 @@ int ek_qsa_score(const float* qi_normed, const float* compressed,
     }
     if (n_groups <= 0 || idx_heads <= 0 || idx_dim <= 0) return ENGINE_BAD_ARG;
     const int threads = 256;
-    qsa_score_kernel<<<n_groups, threads>>>(qi_normed, compressed, scores,
-                                            idx_heads, idx_dim, idx_scale);
+    qsa_score_kernel<<<n_groups, threads, 0, ek::stream()>>>(qi_normed,
+                                                             compressed, scores,
+                                                             idx_heads, idx_dim,
+                                                             idx_scale);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_qsa_select(const float* scores, int n_groups, int group_budget,
@@ -354,11 +362,12 @@ int ek_qsa_select(const float* scores, int n_groups, int group_budget,
         group_size <= 0 || pos < 0) {
         return ENGINE_BAD_ARG;
     }
-    qsa_select_kernel<<<1, 32>>>(scores, n_groups, group_budget, group_size,
-                                 pos, selected, count_out);
+    qsa_select_kernel<<<1, 32, 0, ek::stream()>>>(scores, n_groups,
+                                                  group_budget, group_size, pos,
+                                                  selected, count_out);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_qsa_attend(const float* q_normed, const float* qg,
@@ -376,10 +385,12 @@ int ek_qsa_attend(const float* q_normed, const float* qg,
         return ENGINE_BAD_ARG;
     }
     const int sh_floats = max_selected + 8;
-    qsa_attend_kernel<<<heads, head_dim, sh_floats * (int)sizeof(float)>>>(
-        q_normed, qg, k_cache, v_cache, selected, count_ptr, gated_out, heads,
-        kv_heads, head_dim, kv_dim, scale, max_selected);
+    qsa_attend_kernel<<<heads, head_dim, sh_floats * (int)sizeof(float),
+                        ek::stream()>>>(q_normed, qg, k_cache, v_cache,
+                                        selected, count_ptr, gated_out, heads,
+                                        kv_heads, head_dim, kv_dim, scale,
+                                        max_selected);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }

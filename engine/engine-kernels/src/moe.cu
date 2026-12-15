@@ -23,6 +23,7 @@
 
 #include "dequant.cuh"
 #include "engine_kernels.h"
+#include "stream.cuh"
 
 namespace {
 
@@ -175,27 +176,27 @@ int ek_moe_transpose(int type_id, const void* quant_w, float* f32_w,
 
     switch (type_id) {
         case 23:
-            transpose_to_expert_contiguous<23><<<blocks, threads>>>(
+            transpose_to_expert_contiguous<23><<<blocks, threads, 0, ek::stream()>>>(
                 static_cast<const uint8_t*>(quant_w), f32_w,
                 dim_in, dim_out, num_experts, block_bytes);
             break;
         case 14:
-            transpose_to_expert_contiguous<14><<<blocks, threads>>>(
+            transpose_to_expert_contiguous<14><<<blocks, threads, 0, ek::stream()>>>(
                 static_cast<const uint8_t*>(quant_w), f32_w,
                 dim_in, dim_out, num_experts, block_bytes);
             break;
         case 12:
-            transpose_to_expert_contiguous<12><<<blocks, threads>>>(
+            transpose_to_expert_contiguous<12><<<blocks, threads, 0, ek::stream()>>>(
                 static_cast<const uint8_t*>(quant_w), f32_w,
                 dim_in, dim_out, num_experts, block_bytes);
             break;
         case 13:
-            transpose_to_expert_contiguous<13><<<blocks, threads>>>(
+            transpose_to_expert_contiguous<13><<<blocks, threads, 0, ek::stream()>>>(
                 static_cast<const uint8_t*>(quant_w), f32_w,
                 dim_in, dim_out, num_experts, block_bytes);
             break;
         case 8:
-            transpose_to_expert_contiguous<8><<<blocks, threads>>>(
+            transpose_to_expert_contiguous<8><<<blocks, threads, 0, ek::stream()>>>(
                 static_cast<const uint8_t*>(quant_w), f32_w,
                 dim_in, dim_out, num_experts, block_bytes);
             break;
@@ -208,15 +209,13 @@ int ek_moe_transpose(int type_id, const void* quant_w, float* f32_w,
 int ek_moe_grouped_gemm(const float* w_contig, const void* x, void* y,
                         const void* tasks, int num_tasks,
                         int dim_in, int dim_out) {
-    grouped_moe_gemm_kernel<<<num_tasks, 128>>>(
+    grouped_moe_gemm_kernel<<<num_tasks, 128, 0, ek::stream()>>>(
         static_cast<const float*>(w_contig),
         static_cast<const __nv_bfloat16*>(x),
         static_cast<__nv_bfloat16*>(y),
         static_cast<const GemmTask*>(tasks), num_tasks,
         dim_in, dim_out);
     cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return ENGINE_OOM;
-    err = cudaDeviceSynchronize();
     if (err != cudaSuccess) return ENGINE_OOM;
     return ENGINE_OK;
 }
@@ -225,14 +224,13 @@ int ek_moe_silu_mul(const void* gate, const void* up, void* act, int count) {
     if (count <= 0) return ENGINE_OK;
     const int threads = 256;
     const int blocks = (count + threads - 1) / threads;
-    silu_mul_kernel<<<blocks, threads>>>(
+    silu_mul_kernel<<<blocks, threads, 0, ek::stream()>>>(
         static_cast<const __nv_bfloat16*>(gate),
         static_cast<const __nv_bfloat16*>(up),
         static_cast<__nv_bfloat16*>(act), count);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    err = cudaDeviceSynchronize();
-    return err == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_moe_accum_weighted(const void* src, const float* weights, void* out,
@@ -240,12 +238,10 @@ int ek_moe_accum_weighted(const void* src, const float* weights, void* out,
     if (hidden <= 0) return ENGINE_OK;
     const int threads = 256;
     const int blocks = (hidden + threads - 1) / threads;
-    accum_weighted_kernel<<<blocks, threads>>>(
+    accum_weighted_kernel<<<blocks, threads, 0, ek::stream()>>>(
         static_cast<const __nv_bfloat16*>(src), weights,
         static_cast<__nv_bfloat16*>(out), slots, hidden);
     cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) return ENGINE_OOM;
-    err = cudaDeviceSynchronize();
     if (err != cudaSuccess) return ENGINE_OOM;
     return ENGINE_OK;
 }

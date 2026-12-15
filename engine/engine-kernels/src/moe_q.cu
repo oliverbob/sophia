@@ -15,6 +15,7 @@
 
 #include "engine_kernels.h"
 #include "dequant.cuh"
+#include "stream.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 
@@ -207,11 +208,14 @@ int ek_moe_repack_iq4xs(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
     const long long total = (long long)num_experts * ((long long)npos >> 1);
     const long long blocks = (total + threads - 1) / threads;
     if (blocks > 2147483647LL) return ENGINE_BAD_ARG;
-    repack_iq4xs_kernel<<<(unsigned)blocks, threads>>>(raw, codes, headers,
-                                                       npos, num_experts);
+    repack_iq4xs_kernel<<<(unsigned)blocks, threads, 0, ek::stream()>>>(raw,
+                                                                         codes,
+                                                                         headers,
+                                                                         npos,
+                                                                         num_experts);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_moe_grouped_gemm_iq4xs(const uint8_t* codes, const uint8_t* headers,
@@ -222,12 +226,12 @@ int ek_moe_grouped_gemm_iq4xs(const uint8_t* codes, const uint8_t* headers,
         tasks == nullptr)
         return ENGINE_BAD_ARG;
     if (num_tasks <= 0) return ENGINE_OK;
-    gemm_iq4xs_kernel<<<num_tasks, 128>>>(
+    gemm_iq4xs_kernel<<<num_tasks, 128, 0, ek::stream()>>>(
         codes, headers, (const __nv_bfloat16*)x, (__nv_bfloat16*)y,
         (const GemmTask*)tasks, num_tasks, dim_in, dim_out, npos);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_moe_repack_q4k(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
@@ -239,11 +243,14 @@ int ek_moe_repack_q4k(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
     const long long total = (long long)num_experts * ((long long)npos >> 1);
     const long long blocks = (total + threads - 1) / threads;
     if (blocks > 2147483647LL) return ENGINE_BAD_ARG;
-    repack_q4k_kernel<<<(unsigned)blocks, threads>>>(raw, codes, headers,
-                                                    npos, num_experts);
+    repack_q4k_kernel<<<(unsigned)blocks, threads, 0, ek::stream()>>>(raw,
+                                                                      codes,
+                                                                      headers,
+                                                                      npos,
+                                                                      num_experts);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
 
 int ek_moe_grouped_gemm_q4k(const uint8_t* codes, const uint8_t* headers,
@@ -253,10 +260,10 @@ int ek_moe_grouped_gemm_q4k(const uint8_t* codes, const uint8_t* headers,
         tasks == nullptr)
         return ENGINE_BAD_ARG;
     if (num_tasks <= 0) return ENGINE_OK;
-    gemm_q4k_kernel<<<num_tasks, 128>>>(
+    gemm_q4k_kernel<<<num_tasks, 128, 0, ek::stream()>>>(
         codes, headers, (const __nv_bfloat16*)x, (__nv_bfloat16*)y,
         (const GemmTask*)tasks, num_tasks, dim_in, dim_out, npos);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return ENGINE_OOM;
-    return cudaDeviceSynchronize() == cudaSuccess ? ENGINE_OK : ENGINE_OOM;
+    return ENGINE_OK;
 }
