@@ -103,3 +103,28 @@ fn two_shards_combine() {
     // Metadata still comes from shard 1.
     assert_eq!(model.metadata().string("general.name"), Some("Qwen4-35B-A3B"));
 }
+
+#[test]
+fn shard2_contributes_distinct_tensors() {
+    let s1 = shard1();
+    let s2 = shard2();
+    if !s1.exists() || !s2.exists() {
+        eprintln!("SKIP: shards not found");
+        return;
+    }
+    let one = GgufModel::open(&[&s1]).expect("open shard 1");
+    let both = GgufModel::open(&[&s1, &s2]).expect("open both shards");
+    eprintln!(
+        "shard1={} combined={}",
+        one.tensor_count(),
+        both.tensor_count()
+    );
+    let extra: Vec<&str> = both.tensor_names().filter(|n| one.find(n).is_none()).collect();
+    eprintln!("shard2-only tensors: {extra:?}");
+    // Shard 2 must add tensors the first shard lacks; a pure replica would
+    // make combined == shard1 count.
+    assert!(
+        both.tensor_count() > one.tensor_count(),
+        "shard 2 contributed no distinct tensors"
+    );
+}

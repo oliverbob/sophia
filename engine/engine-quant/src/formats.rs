@@ -50,48 +50,76 @@ fn require(data: &[u8], numel: usize, block_k: usize, block_bytes: usize) -> Res
 
 // ---------------------------------------------------------------- float
 
+/// Little-endian f32 passthrough (allocating).
 pub fn dequant_f32(data: &[u8], numel: usize) -> Result<Vec<f32>> {
-    if data.len() < numel * 4 {
-        return Err(QuantError::BadLength);
-    }
-    let mut out = Vec::with_capacity(numel);
-    for i in 0..numel {
-        let mut b = [0u8; 4];
-        b.copy_from_slice(&data[i * 4..i * 4 + 4]);
-        out.push(f32::from_le_bytes(b));
-    }
+    let mut out = vec![0.0f32; numel];
+    dequant_f32_into(data, &mut out)?;
     Ok(out)
 }
 
+/// Little-endian f32 passthrough into a caller buffer.
+pub fn dequant_f32_into(data: &[u8], out: &mut [f32]) -> Result<()> {
+    if data.len() < out.len() * 4 {
+        return Err(QuantError::BadLength);
+    }
+    let (chunks, _) = data.as_chunks::<4>();
+    for (slot, chunk) in out.iter_mut().zip(chunks) {
+        *slot = f32::from_le_bytes(*chunk);
+    }
+    Ok(())
+}
+
+/// IEEE half -> f32 (allocating).
 pub fn dequant_f16(data: &[u8], numel: usize) -> Result<Vec<f32>> {
-    if data.len() < numel * 2 {
-        return Err(QuantError::BadLength);
-    }
-    let mut out = Vec::with_capacity(numel);
-    for i in 0..numel {
-        out.push(f16_to_f32(u16le(data, i * 2)));
-    }
+    let mut out = vec![0.0f32; numel];
+    dequant_f16_into(data, &mut out)?;
     Ok(out)
 }
 
-pub fn dequant_bf16(data: &[u8], numel: usize) -> Result<Vec<f32>> {
-    if data.len() < numel * 2 {
+/// IEEE half -> f32 into a caller buffer.
+pub fn dequant_f16_into(data: &[u8], out: &mut [f32]) -> Result<()> {
+    if data.len() < out.len() * 2 {
         return Err(QuantError::BadLength);
     }
-    let mut out = Vec::with_capacity(numel);
-    for i in 0..numel {
-        out.push(bf16_to_f32(u16le(data, i * 2)));
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = f16_to_f32(u16le(data, i * 2));
     }
+    Ok(())
+}
+
+/// bfloat16 -> f32 (allocating).
+pub fn dequant_bf16(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_bf16_into(data, &mut out)?;
     Ok(out)
+}
+
+/// bfloat16 -> f32 into a caller buffer.
+pub fn dequant_bf16_into(data: &[u8], out: &mut [f32]) -> Result<()> {
+    if data.len() < out.len() * 2 {
+        return Err(QuantError::BadLength);
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = bf16_to_f32(u16le(data, i * 2));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 8-bit
 
+/// Q8_0: 34-byte blocks — f16 scale `d`, then 32 signed bytes.
 pub fn dequant_q8_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_q8_0_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Q8_0 decode into a caller buffer.
+pub fn dequant_q8_0_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 32;
     const BB: usize = 34;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -99,16 +127,24 @@ pub fn dequant_q8_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             out[blk * BK + j] = (b[2 + j] as i8) as f32 * d;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- 4/5-bit
 
+/// Q4_0: 18-byte blocks — f16 scale, 16 packed-nibble bytes.
 pub fn dequant_q4_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_q4_0_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Q4_0 decode into a caller buffer.
+pub fn dequant_q4_0_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 32;
     const BB: usize = 18;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -118,14 +154,22 @@ pub fn dequant_q4_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             out[blk * BK + 16 + j] = ((byte >> 4) as i32 - 8) as f32 * d;
         }
     }
+    Ok(())
+}
+
+/// Q5_0: 22-byte blocks — f16 scale, 4-byte high-bit plane, 16 nibble bytes.
+pub fn dequant_q5_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_q5_0_into(data, &mut out)?;
     Ok(out)
 }
 
-pub fn dequant_q5_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+/// Q5_0 decode into a caller buffer.
+pub fn dequant_q5_0_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 32;
     const BB: usize = 22;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -139,16 +183,25 @@ pub fn dequant_q5_0(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             out[blk * BK + 16 + j] = (hi as i32 - 16) as f32 * d;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- K-quants
 
+/// Q4_K: 144-byte superblock — f16 d/dmin, 12 packed scale/min bytes,
+/// 128 nibble bytes.
 pub fn dequant_q4_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_q4_k_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// Q4_K decode into a caller buffer.
+pub fn dequant_q4_k_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 256;
     const BB: usize = 144;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -172,14 +225,22 @@ pub fn dequant_q4_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             }
         }
     }
+    Ok(())
+}
+
+/// Q5_K: 176-byte superblock — Q4_K plus a 32-byte 5th-bit plane.
+pub fn dequant_q5_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_q5_k_into(data, &mut out)?;
     Ok(out)
 }
 
-pub fn dequant_q5_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+/// Q5_K decode into a caller buffer.
+pub fn dequant_q5_k_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 256;
     const BB: usize = 176;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -205,14 +266,23 @@ pub fn dequant_q5_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             }
         }
     }
+    Ok(())
+}
+
+/// Q6_K: 210-byte superblock — 6-bit values (low nibble + 2-bit plane),
+/// per-16 int8 scales, f16 d at the end.
+pub fn dequant_q6_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_q6_k_into(data, &mut out)?;
     Ok(out)
 }
 
-pub fn dequant_q6_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+/// Q6_K decode into a caller buffer.
+pub fn dequant_q6_k_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 256;
     const BB: usize = 210;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 208));
@@ -234,16 +304,24 @@ pub fn dequant_q6_k(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- IQ4 / MX
 
+/// IQ4_NL: 18-byte blocks — f16 scale + 16 codebook-indexed nibble bytes.
 pub fn dequant_iq4_nl(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_iq4_nl_into(data, &mut out)?;
+    Ok(out)
+}
+
+/// IQ4_NL decode into a caller buffer.
+pub fn dequant_iq4_nl_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 32;
     const BB: usize = 18;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -257,14 +335,23 @@ pub fn dequant_iq4_nl(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             );
         }
     }
+    Ok(())
+}
+
+/// IQ4_XS: 136-byte superblock — f16 d, 6 bytes of 6-bit per-32 sub-block
+/// scales (4-bit low fields + 2-bit high fields), 128 codebook nibble bytes.
+pub fn dequant_iq4_xs(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_iq4_xs_into(data, &mut out)?;
     Ok(out)
 }
 
-pub fn dequant_iq4_xs(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+/// IQ4_XS decode into a caller buffer.
+pub fn dequant_iq4_xs_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 256;
     const BB: usize = 136;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = f16_to_f32(u16le(b, 0));
@@ -286,14 +373,22 @@ pub fn dequant_iq4_xs(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             );
         }
     }
+    Ok(())
+}
+
+/// MXFP4: 17-byte blocks — e8m0 scale byte + 16 nibble bytes.
+pub fn dequant_mxfp4(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_mxfp4_into(data, &mut out)?;
     Ok(out)
 }
 
-pub fn dequant_mxfp4(data: &[u8], numel: usize) -> Result<Vec<f32>> {
+/// MXFP4 decode into a caller buffer.
+pub fn dequant_mxfp4_into(data: &[u8], out: &mut [f32]) -> Result<()> {
     const BK: usize = 32;
     const BB: usize = 17;
+    let numel = out.len();
     let nblk = require(data, numel, BK, BB)?;
-    let mut out = vec![0.0f32; numel];
     for blk in 0..nblk {
         let b = &data[blk * BB..blk * BB + BB];
         let d = e8m0_to_f32(b[0]);
@@ -307,7 +402,7 @@ pub fn dequant_mxfp4(data: &[u8], numel: usize) -> Result<Vec<f32>> {
             );
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 // ---------------------------------------------------------------- dispatcher
@@ -315,19 +410,27 @@ pub fn dequant_mxfp4(data: &[u8], numel: usize) -> Result<Vec<f32>> {
 /// Dequantize a tensor. `type_id` is the GGUF ggml type id; `numel` is the
 /// element count. Returns f32 weights in logical order.
 pub fn dequant(type_id: u32, data: &[u8], numel: usize) -> Result<Vec<f32>> {
+    let mut out = vec![0.0f32; numel];
+    dequant_into(type_id, data, &mut out)?;
+    Ok(out)
+}
+
+/// Decode into a caller-provided buffer (zero extra allocation). The buffer
+/// length is the element count; `type_id` is the GGUF ggml type id.
+pub fn dequant_into(type_id: u32, data: &[u8], out: &mut [f32]) -> Result<()> {
     match type_id {
-        0 => dequant_f32(data, numel),
-        1 => dequant_f16(data, numel),
-        30 => dequant_bf16(data, numel),
-        8 => dequant_q8_0(data, numel),
-        2 => dequant_q4_0(data, numel),
-        6 => dequant_q5_0(data, numel),
-        12 => dequant_q4_k(data, numel),
-        13 => dequant_q5_k(data, numel),
-        14 => dequant_q6_k(data, numel),
-        20 => dequant_iq4_nl(data, numel),
-        23 => dequant_iq4_xs(data, numel),
-        39 => dequant_mxfp4(data, numel),
+        0 => dequant_f32_into(data, out),
+        1 => dequant_f16_into(data, out),
+        30 => dequant_bf16_into(data, out),
+        8 => dequant_q8_0_into(data, out),
+        2 => dequant_q4_0_into(data, out),
+        6 => dequant_q5_0_into(data, out),
+        12 => dequant_q4_k_into(data, out),
+        13 => dequant_q5_k_into(data, out),
+        14 => dequant_q6_k_into(data, out),
+        20 => dequant_iq4_nl_into(data, out),
+        23 => dequant_iq4_xs_into(data, out),
+        39 => dequant_mxfp4_into(data, out),
         other => Err(QuantError::UnsupportedType(other)),
     }
 }

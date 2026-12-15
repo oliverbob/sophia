@@ -159,10 +159,14 @@ DFlash2 drafter (safetensors, 81 tensors, BF16):
   encode/decode round-trips verified against the real 248k vocab.
 - **Wave 1c — PARTIAL:** forward-compute core (`engine-forward`) proven by
   property tests; DFlash2 BF16 real-weight layer-0 forward passing
-  determinism/finiteness/causality gates. Remaining: Qwen4 weight
-  dequant (see `QUANT_NOTES.md` — type-8 layout unresolved, five quant
-  types to implement from public format docs) + single-layer Qwen4
-  forward.
+  determinism/finiteness/causality gates. **DONE since:** Qwen4 weight
+  dequant — all five quant types plus floats implemented in `engine-quant`
+  (see `QUANT_NOTES.md` — RESOLVED, incl. type-8 = Q8_0), validated by
+  hand-built block tests, sampled real-tensor decodes, and a full
+  shard-1 sweep (911 tensors / 35.9B elements, all finite + sane);
+  `engine-model::gguf::GgufWeights` provides directory/raw/f32-decode
+  access with a budgeted LRU cache. Remaining: single-layer Qwen4 forward
+  (architecture inventory in `ARCH_NOTES.md`).
 - **Wave 2 — PARTIAL:** sampling pipeline (`engine-sampling`) and the
   OpenAI-compatible API surface (`engine-api`: types, SSE framing, decode
   loop) are done and tested; `engine-host` now serves `/healthz`,

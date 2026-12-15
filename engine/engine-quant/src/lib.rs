@@ -8,7 +8,7 @@ pub mod codebook;
 pub mod floats;
 pub mod formats;
 
-pub use formats::dequant;
+pub use formats::{dequant, dequant_into};
 
 /// Errors from dequantization.
 #[derive(Debug, Clone, PartialEq, Eq)]
