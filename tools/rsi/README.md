@@ -61,6 +61,34 @@ additions) worsens beyond its relative tolerance, **and** gates pass: `perf_lint
 - Benchmark identity (`bench_id`) hashes the full measurement config + corpus contents,
   so incomparable runs never share a benchmark row.
 
+## Taking a baseline
+
+`rsi measure` runs `seppia bench`, which opens **its own engine instance** — it needs the
+whole GPU. If `seppia serve` is running (it holds ~20 GiB of a 24 GiB card), stop it first
+and restore it afterwards:
+
+```bash
+# 0. confirm the GPU is actually free (and that nothing you care about is served from it —
+#    check `ss -tnp | grep :8003`; an active client means you'd interrupt it)
+nvidia-smi --query-gpu=memory.used,memory.utilization.gpu --format=csv,noheader
+
+# 1. stop serve (SIGTERM the `seppia serve` process), then:
+python3 tools/rsi/rsi.py measure     # bench (suite from config) + ppl gate + perf_lint
+
+# 2. restore serve with its original flags, e.g.:
+nohup ./build/sm89/seppia serve <model> --drafter dflash2 --quant kv=seal2,draft=int8 \
+  --embed-host --ctx 1048576 --host 0.0.0.0 --port 8003 --model-id qwen4-dflash \
+  --drafter-path <dflash2-dir> --suffix-corpus <suffix-bin> --kv-host-budget 4gb \
+  --kv-disk auto >> /tmp/seppia_serve.log 2>&1 &
+```
+
+Notes:
+- The first non-smoke run downloads the llm-serving-bench v3.3 suite (network required).
+- The suite in use is a config value (`rsi config suite`); the default `v3` includes the
+  long-context windows (4K→512K) and takes much longer. `short` is the quick baseline.
+- The PPL corpus path is also config (`rsi config ppl_corpus`); its sha256 is folded into
+  the benchmark identity, so changing the corpus starts a new benchmark row.
+
 ## Not in M0 (later milestones)
 
 Proposal agent, semantic/vector memory, auto-gating, global store + promotion
