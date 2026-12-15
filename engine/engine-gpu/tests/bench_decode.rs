@@ -57,10 +57,17 @@ fn bench_decode() {
         }
     };
     let num_layers = runner.config().num_layers;
-    let mut model = match GpuModel::new(runner, num_layers) {
+    let model = match GpuModel::new(runner, num_layers) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("SKIP: GpuModel::new failed (VRAM?): {e}");
+            return;
+        }
+    };
+    let mut state = match model.new_request() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIP: new_request failed (VRAM?): {e}");
             return;
         }
     };
@@ -68,7 +75,7 @@ fn bench_decode() {
     // Warmup (first steps pay lazy init / allocator costs).
     let mut token = 1000u32;
     for _ in 0..3 {
-        let logits = model.decode_step(token).expect("warmup decode");
+        let logits = model.decode_step(&mut state, token).expect("warmup decode");
         token = argmax(&logits);
     }
 
@@ -76,7 +83,7 @@ fn bench_decode() {
     const NSTEPS: usize = 32;
     let t0 = Instant::now();
     for _ in 0..NSTEPS {
-        let logits = model.decode_step(token).expect("decode");
+        let logits = model.decode_step(&mut state, token).expect("decode");
         token = argmax(&logits);
     }
     let elapsed = t0.elapsed().as_secs_f64();

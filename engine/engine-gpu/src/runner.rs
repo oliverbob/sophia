@@ -507,8 +507,10 @@ impl GpuRunner {
         Ok(())
     }
 
-    /// Load one Gated DeltaNet mixer (layer `idx`) with fresh zeroed state.
-    pub fn load_gdn(&self, idx: usize) -> Result<GdnLayer, GpuError> {
+    /// Load one Gated DeltaNet mixer's weights (layer `idx`). Per-request
+    /// state (conv history, recurrent matrix, workspaces) is allocated
+    /// separately via [`GdnWeights::alloc_state`].
+    pub fn load_gdn(&self, idx: usize) -> Result<GdnWeights, GpuError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
         let key_dim = cfg.linear_key_dim();
@@ -550,28 +552,7 @@ impl GpuRunner {
             v_head_dim,
         )?)?;
 
-        // Zeroed state + workspaces.
-        let conv_hist = DeviceBuf::new(conv_dim * (kernel - 1) * 4).ok_or(GpuError::Oom)?;
-        gpu::memset_f32(&conv_hist, (conv_dim * (kernel - 1)) as i64)
-            .map_err(GpuError::Cuda)?;
-        let recurrent =
-            DeviceBuf::new(num_v_heads * k_head_dim * v_head_dim * 4).ok_or(GpuError::Oom)?;
-        gpu::memset_f32(&recurrent, (num_v_heads * k_head_dim * v_head_dim) as i64)
-            .map_err(GpuError::Cuda)?;
-
-        let ws = |n: usize| -> Result<DeviceBuf, GpuError> {
-            DeviceBuf::new(n * 4).ok_or(GpuError::Oom)
-        };
-        let dev_x = ws(hidden)?;
-        let qkv_y = ws(conv_dim + value_dim)?;
-        let ba_y = ws(2 * num_v_heads)?;
-        let conv_out = ws(conv_dim)?;
-        let beta = ws(num_v_heads)?;
-        let d_exp = ws(num_v_heads)?;
-        let core = ws(value_dim)?;
-        let out_y = ws(hidden)?;
-
-        Ok(GdnLayer {
+        Ok(GdnWeights {
             qkv_w,
             ba_w,
             conv_w,
@@ -579,16 +560,6 @@ impl GpuRunner {
             dt_bias,
             norm_w,
             out_w,
-            conv_hist,
-            recurrent,
-            dev_x,
-            qkv_y,
-            ba_y,
-            conv_out,
-            beta,
-            d_exp,
-            core,
-            out_y,
             hidden,
             conv_dim,
             value_dim,
@@ -605,90 +576,96 @@ impl GpuRunner {
 
     /// Advance one token through a GDN layer: `x` `[hidden]` in, layer
     /// output `[hidden]` out. State updates in place.
-    pub fn gdn_step(&self, g: &mut GdnLayer, x: &[f32], out: &mut [f32]) -> Result<(), GpuError> {
-        debug_assert_eq!(x.len(), g.hidden);
-        debug_assert_eq!(out.len(), g.hidden);
+    pub fn gdn_step(
+        &self,
+        w: &GdnWeights,
+        s: &mut GdnState,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
+        debug_assert_eq!(x.len(), w.hidden);
+        debug_assert_eq!(out.len(), w.hidden);
 
-        let mut xbytes = Vec::with_capacity(g.hidden * 4);
+        let mut xbytes = Vec::with_capacity(w.hidden * 4);
         for &v in x {
             xbytes.extend_from_slice(&v.to_le_bytes());
         }
-        gpu::copy_h_to_d(&g.dev_x, &xbytes).map_err(GpuError::Cuda)?;
+        gpu::copy_h_to_d(&s.dev_x, &xbytes).map_err(GpuError::Cuda)?;
 
         // Fused qkv|z projection (input-split: zero y first).
-        gpu::memset_f32(&g.qkv_y, (g.conv_dim + g.value_dim) as i64)
+        gpu::memset_f32(&s.qkv_y, (w.conv_dim + w.value_dim) as i64)
             .map_err(GpuError::Cuda)?;
         gpu::gemv_inout_q(
-            g.qkv_w.type_id,
-            &g.qkv_w.buf,
-            &g.dev_x,
-            &g.qkv_y,
-            g.hidden as i32,
-            (g.conv_dim + g.value_dim) as i32,
+            w.qkv_w.type_id,
+            &w.qkv_w.buf,
+            &s.dev_x,
+            &s.qkv_y,
+            w.hidden as i32,
+            (w.conv_dim + w.value_dim) as i32,
             4,
         )
         .map_err(GpuError::Cuda)?;
         // beta|alpha projection.
         gpu::gemv_inout_q(
-            g.ba_w.type_id,
-            &g.ba_w.buf,
-            &g.dev_x,
-            &g.ba_y,
-            g.hidden as i32,
-            (2 * g.num_v_heads) as i32,
+            w.ba_w.type_id,
+            &w.ba_w.buf,
+            &s.dev_x,
+            &s.ba_y,
+            w.hidden as i32,
+            (2 * w.num_v_heads) as i32,
             1,
         )
         .map_err(GpuError::Cuda)?;
         // Conv + SiLU + history shift; head gates.
         gpu::gdn_conv(
-            &g.qkv_y,
-            &g.conv_w,
-            &g.conv_hist,
-            &g.conv_out,
-            &g.ba_y,
-            &g.a_log,
-            &g.dt_bias,
-            &g.beta,
-            &g.d_exp,
-            g.conv_dim as i32,
-            g.kernel as i32,
-            g.num_v_heads as i32,
+            &s.qkv_y,
+            &w.conv_w,
+            &s.conv_hist,
+            &s.conv_out,
+            &s.ba_y,
+            &w.a_log,
+            &w.dt_bias,
+            &s.beta,
+            &s.d_exp,
+            w.conv_dim as i32,
+            w.kernel as i32,
+            w.num_v_heads as i32,
         )
         .map_err(GpuError::Cuda)?;
         // Recurrence + gated RMS norm.
         gpu::gdn_recur(
-            &g.conv_out,
-            &g.beta,
-            &g.d_exp,
-            &g.norm_w,
-            &g.qkv_y,
-            &g.recurrent,
-            &g.core,
-            g.conv_dim as i32,
-            g.key_dim as i32,
-            g.num_v_heads as i32,
-            g.k_head_dim as i32,
-            g.v_head_dim as i32,
-            g.ratio as i32,
-            g.qk_scale,
-            g.eps,
+            &s.conv_out,
+            &s.beta,
+            &s.d_exp,
+            &w.norm_w,
+            &s.qkv_y,
+            &s.recurrent,
+            &s.core,
+            w.conv_dim as i32,
+            w.key_dim as i32,
+            w.num_v_heads as i32,
+            w.k_head_dim as i32,
+            w.v_head_dim as i32,
+            w.ratio as i32,
+            w.qk_scale,
+            w.eps,
         )
         .map_err(GpuError::Cuda)?;
         // Output projection (input-split: zero y first).
-        gpu::memset_f32(&g.out_y, g.hidden as i64).map_err(GpuError::Cuda)?;
+        gpu::memset_f32(&s.out_y, w.hidden as i64).map_err(GpuError::Cuda)?;
         gpu::gemv_inout_q(
-            g.out_w.type_id,
-            &g.out_w.buf,
-            &g.core,
-            &g.out_y,
-            g.value_dim as i32,
-            g.hidden as i32,
+            w.out_w.type_id,
+            &w.out_w.buf,
+            &s.core,
+            &s.out_y,
+            w.value_dim as i32,
+            w.hidden as i32,
             8,
         )
         .map_err(GpuError::Cuda)?;
 
-        let mut obytes = vec![0u8; g.hidden * 4];
-        gpu::copy_d_to_h(&mut obytes, &g.out_y).map_err(GpuError::Cuda)?;
+        let mut obytes = vec![0u8; w.hidden * 4];
+        gpu::copy_d_to_h(&mut obytes, &s.out_y).map_err(GpuError::Cuda)?;
         for (h, chunk) in obytes.chunks(4).enumerate() {
             out[h] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
@@ -696,14 +673,14 @@ impl GpuRunner {
     }
 
     /// Copy a device workspace buffer to the host (validation debugging).
-    pub fn gdn_read(&self, g: &GdnLayer, which: GdnBuf, out: &mut [f32]) {
+    pub fn gdn_read(&self, s: &GdnState, which: GdnBuf, out: &mut [f32]) {
         let buf = match which {
-            GdnBuf::QkvY => &g.qkv_y,
-            GdnBuf::ConvOut => &g.conv_out,
-            GdnBuf::Beta => &g.beta,
-            GdnBuf::DExp => &g.d_exp,
-            GdnBuf::Core => &g.core,
-            GdnBuf::OutY => &g.out_y,
+            GdnBuf::QkvY => &s.qkv_y,
+            GdnBuf::ConvOut => &s.conv_out,
+            GdnBuf::Beta => &s.beta,
+            GdnBuf::DExp => &s.d_exp,
+            GdnBuf::Core => &s.core,
+            GdnBuf::OutY => &s.out_y,
         };
         let mut bytes = vec![0u8; out.len() * 4];
         engine_ffi::gpu::copy_d_to_h(&mut bytes, buf).expect("copy_d_to_h");
@@ -713,10 +690,17 @@ impl GpuRunner {
     }
 
     /// Run one token mixer (GDN or QSA): `x` `[hidden]` -> `out` `[hidden]`.
-    pub fn mixer_step(&self, m: &mut Mixer, x: &[f32], out: &mut [f32]) -> Result<(), GpuError> {
-        match m {
-            Mixer::Gdn(g) => self.gdn_step(g, x, out),
-            Mixer::Qsa(q) => self.qsa_step(q, x, out),
+    pub fn mixer_step(
+        &self,
+        w: &MixerWeights,
+        s: &mut MixerState,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
+        match (w, s) {
+            (MixerWeights::Gdn(gw), MixerState::Gdn(gs)) => self.gdn_step(gw, gs, x, out),
+            (MixerWeights::Qsa(qw), MixerState::Qsa(qs)) => self.qsa_step(qw, qs, x, out),
+            _ => unreachable!("mixer weights/state variant mismatch"),
         }
     }
 
@@ -725,7 +709,8 @@ impl GpuRunner {
     pub fn attention_sublayer(
         &self,
         hc: &HcGpu,
-        mixer: &mut Mixer,
+        w: &MixerWeights,
+        s: &mut MixerState,
         stream: &mut [f32],
     ) -> Result<(), GpuError> {
         let hidden = hc.hidden;
@@ -734,37 +719,40 @@ impl GpuRunner {
         let mut inject = vec![0.0f32; hc_count];
         self.hc_mix(hc, stream, &mut mixed, &mut inject)?;
         let mut mixer_out = vec![0.0f32; hidden];
-        self.mixer_step(mixer, &mixed, &mut mixer_out)?;
+        self.mixer_step(w, s, &mixed, &mut mixer_out)?;
         inject_streams(stream, &mixer_out, &inject, hidden, hc_count);
         Ok(())
     }
 
     /// Full decoder layer: attention sublayer + FFN sublayer (hc -> MoE ->
-    /// inject). Mirrors `Qwen4Layer::forward`.
+    /// inject). Mirrors `Qwen4Layer::forward`. Weights are shared; state is
+    /// per-request.
     pub fn layer_forward(
         &self,
-        rt: &mut LayerRuntime,
+        w: &LayerWeights,
+        s: &mut LayerState,
         stream: &mut [f32],
     ) -> Result<(), GpuError> {
-        self.attention_sublayer(&rt.hc_attn, &mut rt.mixer, stream)?;
-        let mut mixed = vec![0.0f32; rt.hidden];
-        let mut inject = vec![0.0f32; rt.hc_count];
-        self.hc_mix(&rt.hc_ffn, stream, &mut mixed, &mut inject)?;
-        let routed = route_router(&rt.router, rt.hidden, &mixed, rt.top_k);
-        let mut ffn_out = vec![0.0f32; rt.hidden];
-        self.moe_forward_quantized(&rt.moe, &rt.shared, &mixed, &routed, &mut ffn_out)?;
-        inject_streams(stream, &ffn_out, &inject, rt.hidden, rt.hc_count);
+        self.attention_sublayer(&w.hc_attn, &w.mixer, &mut s.mixer, stream)?;
+        let mut mixed = vec![0.0f32; w.hidden];
+        let mut inject = vec![0.0f32; w.hc_count];
+        self.hc_mix(&w.hc_ffn, stream, &mut mixed, &mut inject)?;
+        let routed = route_router(&w.router, w.hidden, &mixed, w.top_k);
+        let mut ffn_out = vec![0.0f32; w.hidden];
+        self.moe_forward_quantized(&w.moe, &w.shared, &mixed, &routed, &mut ffn_out)?;
+        inject_streams(stream, &ffn_out, &inject, w.hidden, w.hc_count);
         Ok(())
     }
 
-    /// Load every per-layer weight/state for decoder layer `idx`: both
+    /// Load every read-only weight for decoder layer `idx`: both
     /// hyper-connection mixers, the token mixer (GDN or QSA per
     /// `layer_types`), the routed + shared MoE, and the host-side router.
-    pub fn load_layer_runtime(&self, idx: usize) -> Result<LayerRuntime, GpuError> {
+    /// Per-request state is allocated separately via [`LayerWeights::alloc_state`].
+    pub fn load_layer_weights(&self, idx: usize) -> Result<LayerWeights, GpuError> {
         use engine_forward::qwen4::config::LayerType;
         let mixer = match self.cfg.layer_types[idx] {
-            LayerType::Linear => Mixer::Gdn(self.load_gdn(idx)?),
-            LayerType::Full => Mixer::Qsa(self.load_qsa(idx, 4096)?),
+            LayerType::Linear => MixerWeights::Gdn(self.load_gdn(idx)?),
+            LayerType::Full => MixerWeights::Qsa(self.load_qsa(idx, 4096)?),
         };
         let hc_attn = self.load_hc(idx, "attn")?;
         let hc_ffn = self.load_hc(idx, "ffn")?;
@@ -785,7 +773,7 @@ impl GpuRunner {
                 router[e * hidden + h] = router_raw[h * nexp + e];
             }
         }
-        Ok(LayerRuntime {
+        Ok(LayerWeights {
             hc_attn,
             hc_ffn,
             mixer,
@@ -798,9 +786,10 @@ impl GpuRunner {
         })
     }
 
-    /// Load one QSA layer (full-attention mixer) with a fresh KV cache.
-    /// `cache_cap` is the maximum sequence length the caches hold.
-    pub fn load_qsa(&self, idx: usize, cache_cap: usize) -> Result<QsaLayer, GpuError> {
+    /// Load one QSA layer's (full-attention mixer) weights. Per-request KV /
+    /// indexer caches + workspaces are allocated via [`QsaWeights::alloc_state`].
+    /// `cache_cap` is the maximum sequence length the caches will hold.
+    pub fn load_qsa(&self, idx: usize, cache_cap: usize) -> Result<QsaWeights, GpuError> {
         let cfg = &self.cfg;
         let hidden = cfg.hidden_size;
         let heads = cfg.num_attention_heads;
@@ -853,39 +842,8 @@ impl GpuRunner {
             idx_dim,
         )?)?;
 
-        // State: KV cache + compressed indexer keys + current tail group.
-        let cap_groups = cache_cap / group_size + 2;
-        let k_cache =
-            DeviceBuf::new(cache_cap * kv_dim * 4).ok_or(GpuError::Oom)?;
-        let v_cache =
-            DeviceBuf::new(cache_cap * kv_dim * 4).ok_or(GpuError::Oom)?;
-        let compressed =
-            DeviceBuf::new(cap_groups * idx_dim * 4).ok_or(GpuError::Oom)?;
-        let tail_buf =
-            DeviceBuf::new(group_size * idx_dim * 4).ok_or(GpuError::Oom)?;
-
-        // Workspaces.
         let max_selected = group_budget * group_size + group_size;
-        let ws = |n: usize| -> Result<DeviceBuf, GpuError> {
-            DeviceBuf::new(n * 4).ok_or(GpuError::Oom)
-        };
-        let dev_x = ws(hidden)?;
-        let qg = ws(q_dim * 2)?;
-        let k_buf = ws(kv_dim)?;
-        let v_buf = ws(kv_dim)?;
-        let qi = ws(idx_q_dim)?;
-        let ki = ws(idx_dim)?;
-        let q_normed = ws(q_dim)?;
-        let k_normed = ws(kv_dim)?;
-        let qi_normed = ws(idx_q_dim)?;
-        let scores = ws(cap_groups)?;
-        let gated = ws(q_dim)?;
-        let out_y = ws(hidden)?;
-        let selected =
-            DeviceBuf::new(max_selected * 4).ok_or(GpuError::Oom)?;
-        let sel_count = DeviceBuf::new(4).ok_or(GpuError::Oom)?;
-
-        Ok(QsaLayer {
+        Ok(QsaWeights {
             wq,
             wk,
             wv,
@@ -897,25 +855,6 @@ impl GpuRunner {
             iq_norm,
             ik_norm,
             inv_freq,
-            k_cache,
-            v_cache,
-            compressed,
-            tail_buf,
-            dev_x,
-            qg,
-            k_buf,
-            v_buf,
-            qi,
-            ki,
-            q_normed,
-            k_normed,
-            qi_normed,
-            scores,
-            selected,
-            sel_count,
-            gated,
-            out_y,
-            pos: 0,
             hidden,
             heads,
             kv_heads,
@@ -940,106 +879,107 @@ impl GpuRunner {
     /// layer output `[hidden]` out; caches advance in place.
     pub fn qsa_step(
         &self,
-        q: &mut QsaLayer,
+        w: &QsaWeights,
+        s: &mut QsaState,
         x: &[f32],
         out: &mut [f32],
     ) -> Result<(), GpuError> {
-        let pos = q.pos;
-        if pos >= q.cache_cap {
+        let pos = s.pos;
+        if pos >= w.cache_cap {
             return Err(GpuError::Unknown("qsa cache exhausted".into()));
         }
-        debug_assert_eq!(x.len(), q.hidden);
-        debug_assert_eq!(out.len(), q.hidden);
+        debug_assert_eq!(x.len(), w.hidden);
+        debug_assert_eq!(out.len(), w.hidden);
 
-        let mut xbytes = Vec::with_capacity(q.hidden * 4);
+        let mut xbytes = Vec::with_capacity(w.hidden * 4);
         for &v in x {
             xbytes.extend_from_slice(&v.to_le_bytes());
         }
-        gpu::copy_h_to_d(&q.dev_x, &xbytes).map_err(GpuError::Cuda)?;
+        gpu::copy_h_to_d(&s.dev_x, &xbytes).map_err(GpuError::Cuda)?;
 
         // Projections: q/k/v/o native-quantized [in, out]; indexer f32.
-        gpu::memset_f32(&q.qg, (q.q_dim * 2) as i64).map_err(GpuError::Cuda)?;
+        gpu::memset_f32(&s.qg, (w.q_dim * 2) as i64).map_err(GpuError::Cuda)?;
         gpu::gemv_inout_q(
-            q.wq.type_id, &q.wq.buf, &q.dev_x, &q.qg, q.hidden as i32,
-            (q.q_dim * 2) as i32, 4,
+            w.wq.type_id, &w.wq.buf, &s.dev_x, &s.qg, w.hidden as i32,
+            (w.q_dim * 2) as i32, 4,
         )
         .map_err(GpuError::Cuda)?;
         gpu::gemv_inout_q(
-            q.wk.type_id, &q.wk.buf, &q.dev_x, &q.k_buf, q.hidden as i32,
-            q.kv_dim as i32, 1,
+            w.wk.type_id, &w.wk.buf, &s.dev_x, &s.k_buf, w.hidden as i32,
+            w.kv_dim as i32, 1,
         )
         .map_err(GpuError::Cuda)?;
         gpu::gemv_inout_q(
-            q.wv.type_id, &q.wv.buf, &q.dev_x, &q.v_buf, q.hidden as i32,
-            q.kv_dim as i32, 1,
+            w.wv.type_id, &w.wv.buf, &s.dev_x, &s.v_buf, w.hidden as i32,
+            w.kv_dim as i32, 1,
         )
         .map_err(GpuError::Cuda)?;
         gpu::gemv_inout(
-            &q.wiq, &q.dev_x, &q.qi, q.hidden as i32, q.idx_q_dim as i32, 1,
+            &w.wiq, &s.dev_x, &s.qi, w.hidden as i32, w.idx_q_dim as i32, 1,
         )
         .map_err(GpuError::Cuda)?;
         gpu::gemv_inout(
-            &q.wik, &q.dev_x, &q.ki, q.hidden as i32, q.idx_dim as i32, 1,
+            &w.wik, &s.dev_x, &s.ki, w.hidden as i32, w.idx_dim as i32, 1,
         )
         .map_err(GpuError::Cuda)?;
 
         // Norm + rope (q / k / indexer-q).
         gpu::qsa_norm_rope(
-            &q.qg, &q.k_buf, &q.qi, &q.q_norm, &q.k_norm, &q.iq_norm,
-            &q.inv_freq, pos as i32, &q.q_normed, &q.k_normed, &q.qi_normed,
-            q.heads as i32, q.kv_heads as i32, q.idx_heads as i32,
-            q.head_dim as i32, q.idx_dim as i32, q.rope_half as i32, q.eps,
+            &s.qg, &s.k_buf, &s.qi, &w.q_norm, &w.k_norm, &w.iq_norm,
+            &w.inv_freq, pos as i32, &s.q_normed, &s.k_normed, &s.qi_normed,
+            w.heads as i32, w.kv_heads as i32, w.idx_heads as i32,
+            w.head_dim as i32, w.idx_dim as i32, w.rope_half as i32, w.eps,
         )
         .map_err(GpuError::Cuda)?;
 
         // KV append + indexer group compression/parking.
         gpu::qsa_cache_idx(
-            &q.k_normed, &q.v_buf, &q.ki, &q.ik_norm, &q.inv_freq, &q.k_cache,
-            &q.v_cache, &q.compressed, &q.tail_buf, pos as i32,
-            q.group_size as i32, q.kv_dim as i32, q.idx_dim as i32,
-            q.rope_half as i32, q.eps,
+            &s.k_normed, &s.v_buf, &s.ki, &w.ik_norm, &w.inv_freq, &s.k_cache,
+            &s.v_cache, &s.compressed, &s.tail_buf, pos as i32,
+            w.group_size as i32, w.kv_dim as i32, w.idx_dim as i32,
+            w.rope_half as i32, w.eps,
         )
         .map_err(GpuError::Cuda)?;
 
         // Group scoring + selection (no groups to score before the first
         // completes — a zero-block launch would be invalid).
-        let n_groups = (pos + 1) / q.group_size;
+        let n_groups = (pos + 1) / w.group_size;
         if n_groups > 0 {
             gpu::qsa_score(
-                &q.qi_normed, &q.compressed, &q.scores, n_groups as i32,
-                q.idx_heads as i32, q.idx_dim as i32, q.idx_scale,
+                &s.qi_normed, &s.compressed, &s.scores, n_groups as i32,
+                w.idx_heads as i32, w.idx_dim as i32, w.idx_scale,
             )
             .map_err(GpuError::Cuda)?;
         }
         gpu::qsa_select(
-            &q.scores, n_groups as i32, q.group_budget as i32,
-            q.group_size as i32, pos as i32, &q.selected, &q.sel_count,
+            &s.scores, n_groups as i32, w.group_budget as i32,
+            w.group_size as i32, pos as i32, &s.selected, &s.sel_count,
         )
         .map_err(GpuError::Cuda)?;
 
         // Sparse attention + gate.
         gpu::qsa_attend(
-            &q.q_normed, &q.qg, &q.k_cache, &q.v_cache, &q.selected,
-            &q.sel_count, &q.gated, q.heads as i32, q.kv_heads as i32,
-            q.head_dim as i32, q.kv_dim as i32, q.attn_scale,
-            q.max_selected as i32,
+            &s.q_normed, &s.qg, &s.k_cache, &s.v_cache, &s.selected,
+            &s.sel_count, &s.gated, w.heads as i32, w.kv_heads as i32,
+            w.head_dim as i32, w.kv_dim as i32, w.attn_scale,
+            w.max_selected as i32,
         )
         .map_err(GpuError::Cuda)?;
 
         // Output projection.
-        gpu::memset_f32(&q.out_y, q.hidden as i64).map_err(GpuError::Cuda)?;
+        gpu::memset_f32(&s.out_y, w.hidden as i64).map_err(GpuError::Cuda)?;
         gpu::gemv_inout_q(
-            q.wo.type_id, &q.wo.buf, &q.gated, &q.out_y, q.q_dim as i32,
-            q.hidden as i32, 4,
+            w.wo.type_id, &w.wo.buf, &s.gated, &s.out_y, w.q_dim as i32,
+            w.hidden as i32, 4,
         )
         .map_err(GpuError::Cuda)?;
 
-        let mut obytes = vec![0u8; q.hidden * 4];
-        gpu::copy_d_to_h(&mut obytes, &q.out_y).map_err(GpuError::Cuda)?;
+        let mut obytes = vec![0u8; w.hidden * 4];
+        gpu::copy_d_to_h(&mut obytes, &s.out_y).map_err(GpuError::Cuda)?;
         for (h, chunk) in obytes.chunks(4).enumerate() {
             out[h] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        q.pos += 1;
+        s.pos += 1;
         Ok(())
     }
 
@@ -1433,11 +1373,9 @@ pub struct QuantWeight {
     pub type_id: i32,
 }
 
-/// One Gated DeltaNet layer: weights, persistent recurrent state, and
-/// per-step workspaces (all VRAM-resident). Fields are public for
-/// validation debugging; orchestration should go through `gdn_step`.
-pub struct GdnLayer {
-    // Weights. Projections are native-quantized [in, out]; conv/norm/gates f32.
+/// GDN layer weights: read-only after load, shared across all concurrent
+/// requests. Projections are native-quantized [in, out]; conv/norm/gates f32.
+pub struct GdnWeights {
     pub qkv_w: QuantWeight,
     pub ba_w: QuantWeight,
     pub conv_w: DeviceBuf,
@@ -1445,18 +1383,6 @@ pub struct GdnLayer {
     pub dt_bias: DeviceBuf,
     pub norm_w: DeviceBuf,
     pub out_w: QuantWeight,
-    // Persistent state.
-    pub conv_hist: DeviceBuf,
-    pub recurrent: DeviceBuf,
-    // Workspaces.
-    pub dev_x: DeviceBuf,
-    pub qkv_y: DeviceBuf,
-    pub ba_y: DeviceBuf,
-    pub conv_out: DeviceBuf,
-    pub beta: DeviceBuf,
-    pub d_exp: DeviceBuf,
-    pub core: DeviceBuf,
-    pub out_y: DeviceBuf,
     // Dimensions.
     pub hidden: usize,
     pub conv_dim: usize,
@@ -1471,12 +1397,59 @@ pub struct GdnLayer {
     pub eps: f32,
 }
 
-/// One QSA (full-attention) layer: weights, KV/indexer state, and
-/// per-step workspaces (all VRAM-resident). `pos` tracks the decode
-/// position (host-side mirror of the cache length).
-pub struct QsaLayer {
-    // Weights. q/k/v/o projections are native-quantized [in, out]; the indexer
-    // projections (BF16) and norms stay f32.
+/// GDN per-request state: the persistent conv history + recurrent matrix, plus
+/// scratch workspaces. One of these per concurrent request; never shared.
+pub struct GdnState {
+    /// Conv history `[conv_dim * (kernel-1)]`, shifted each step.
+    pub conv_hist: DeviceBuf,
+    /// Recurrent state `[num_v_heads, k_head_dim, v_head_dim]`.
+    pub recurrent: DeviceBuf,
+    // Scratch workspaces (per-request).
+    pub dev_x: DeviceBuf,
+    pub qkv_y: DeviceBuf,
+    pub ba_y: DeviceBuf,
+    pub conv_out: DeviceBuf,
+    pub beta: DeviceBuf,
+    pub d_exp: DeviceBuf,
+    pub core: DeviceBuf,
+    pub out_y: DeviceBuf,
+}
+
+impl GdnWeights {
+    /// Allocate fresh zeroed per-request state for this layer.
+    pub fn alloc_state(&self) -> Result<GdnState, GpuError> {
+        let conv_hist =
+            DeviceBuf::new(self.conv_dim * (self.kernel - 1) * 4).ok_or(GpuError::Oom)?;
+        gpu::memset_f32(&conv_hist, (self.conv_dim * (self.kernel - 1)) as i64)
+            .map_err(GpuError::Cuda)?;
+        let recurrent = DeviceBuf::new(
+            self.num_v_heads * self.k_head_dim * self.v_head_dim * 4,
+        )
+        .ok_or(GpuError::Oom)?;
+        gpu::memset_f32(&recurrent, (self.num_v_heads * self.k_head_dim * self.v_head_dim) as i64)
+            .map_err(GpuError::Cuda)?;
+        let ws = |n: usize| -> Result<DeviceBuf, GpuError> {
+            DeviceBuf::new(n * 4).ok_or(GpuError::Oom)
+        };
+        Ok(GdnState {
+            conv_hist,
+            recurrent,
+            dev_x: ws(self.hidden)?,
+            qkv_y: ws(self.conv_dim + self.value_dim)?,
+            ba_y: ws(2 * self.num_v_heads)?,
+            conv_out: ws(self.conv_dim)?,
+            beta: ws(self.num_v_heads)?,
+            d_exp: ws(self.num_v_heads)?,
+            core: ws(self.value_dim)?,
+            out_y: ws(self.hidden)?,
+        })
+    }
+}
+
+/// QSA layer weights: read-only after load, shared across all concurrent
+/// requests. q/k/v/o projections are native-quantized [in, out]; the indexer
+/// projections (BF16) and norms stay f32.
+pub struct QsaWeights {
     wq: QuantWeight,
     wk: QuantWeight,
     wv: QuantWeight,
@@ -1488,28 +1461,7 @@ pub struct QsaLayer {
     iq_norm: DeviceBuf,
     ik_norm: DeviceBuf,
     inv_freq: DeviceBuf,
-    // State.
-    k_cache: DeviceBuf,
-    v_cache: DeviceBuf,
-    compressed: DeviceBuf,
-    tail_buf: DeviceBuf,
-    // Workspaces.
-    dev_x: DeviceBuf,
-    qg: DeviceBuf,
-    k_buf: DeviceBuf,
-    v_buf: DeviceBuf,
-    qi: DeviceBuf,
-    ki: DeviceBuf,
-    q_normed: DeviceBuf,
-    k_normed: DeviceBuf,
-    qi_normed: DeviceBuf,
-    scores: DeviceBuf,
-    selected: DeviceBuf,
-    sel_count: DeviceBuf,
-    gated: DeviceBuf,
-    out_y: DeviceBuf,
     // Dimensions / scalars.
-    pub pos: usize,
     hidden: usize,
     heads: usize,
     kv_heads: usize,
@@ -1529,17 +1481,88 @@ pub struct QsaLayer {
     eps: f32,
 }
 
-/// Per-layer token mixer: Gated DeltaNet or Qwen Sparse Attention.
-pub enum Mixer {
-    Gdn(GdnLayer),
-    Qsa(QsaLayer),
+/// QSA per-request state: the KV/indexer caches (grown as the sequence does),
+/// the decode position, and scratch workspaces. One per concurrent request.
+pub struct QsaState {
+    k_cache: DeviceBuf,
+    v_cache: DeviceBuf,
+    compressed: DeviceBuf,
+    tail_buf: DeviceBuf,
+    /// Decode position (host-side mirror of the cache length).
+    pos: usize,
+    // Workspaces.
+    dev_x: DeviceBuf,
+    qg: DeviceBuf,
+    k_buf: DeviceBuf,
+    v_buf: DeviceBuf,
+    qi: DeviceBuf,
+    ki: DeviceBuf,
+    q_normed: DeviceBuf,
+    k_normed: DeviceBuf,
+    qi_normed: DeviceBuf,
+    scores: DeviceBuf,
+    selected: DeviceBuf,
+    sel_count: DeviceBuf,
+    gated: DeviceBuf,
+    out_y: DeviceBuf,
 }
 
-/// All per-layer weights/state needed for one decoder-layer forward.
-pub struct LayerRuntime {
+impl QsaWeights {
+    /// Allocate fresh per-request KV/indexer caches + workspaces.
+    pub fn alloc_state(&self) -> Result<QsaState, GpuError> {
+        let cap_groups = self.cache_cap / self.group_size + 2;
+        let k_cache =
+            DeviceBuf::new(self.cache_cap * self.kv_dim * 4).ok_or(GpuError::Oom)?;
+        let v_cache =
+            DeviceBuf::new(self.cache_cap * self.kv_dim * 4).ok_or(GpuError::Oom)?;
+        let compressed =
+            DeviceBuf::new(cap_groups * self.idx_dim * 4).ok_or(GpuError::Oom)?;
+        let tail_buf =
+            DeviceBuf::new(self.group_size * self.idx_dim * 4).ok_or(GpuError::Oom)?;
+        let ws = |n: usize| -> Result<DeviceBuf, GpuError> {
+            DeviceBuf::new(n * 4).ok_or(GpuError::Oom)
+        };
+        Ok(QsaState {
+            k_cache,
+            v_cache,
+            compressed,
+            tail_buf,
+            pos: 0,
+            dev_x: ws(self.hidden)?,
+            qg: ws(self.q_dim * 2)?,
+            k_buf: ws(self.kv_dim)?,
+            v_buf: ws(self.kv_dim)?,
+            qi: ws(self.idx_q_dim)?,
+            ki: ws(self.idx_dim)?,
+            q_normed: ws(self.q_dim)?,
+            k_normed: ws(self.kv_dim)?,
+            qi_normed: ws(self.idx_q_dim)?,
+            scores: ws(cap_groups)?,
+            gated: ws(self.q_dim)?,
+            out_y: ws(self.hidden)?,
+            selected: DeviceBuf::new(self.max_selected * 4).ok_or(GpuError::Oom)?,
+            sel_count: DeviceBuf::new(4).ok_or(GpuError::Oom)?,
+        })
+    }
+}
+
+/// Per-layer token mixer weights: Gated DeltaNet or Qwen Sparse Attention.
+pub enum MixerWeights {
+    Gdn(GdnWeights),
+    Qsa(QsaWeights),
+}
+
+/// Per-layer token mixer state (one per concurrent request).
+pub enum MixerState {
+    Gdn(GdnState),
+    Qsa(QsaState),
+}
+
+/// All read-only weights for one decoder layer, shared across requests.
+pub struct LayerWeights {
     pub hc_attn: HcGpu,
     pub hc_ffn: HcGpu,
-    pub mixer: Mixer,
+    pub mixer: MixerWeights,
     pub moe: MoeQuantized,
     pub shared: SharedGpu,
     /// Router weights `[num_experts, hidden]` (host; routing is host-side).
@@ -1547,6 +1570,22 @@ pub struct LayerRuntime {
     pub hidden: usize,
     pub hc_count: usize,
     pub top_k: usize,
+}
+
+/// Per-request mutable state for one decoder layer.
+pub struct LayerState {
+    pub mixer: MixerState,
+}
+
+impl LayerWeights {
+    /// Allocate fresh per-request state for this layer.
+    pub fn alloc_state(&self) -> Result<LayerState, GpuError> {
+        let mixer = match &self.mixer {
+            MixerWeights::Gdn(w) => MixerState::Gdn(w.alloc_state()?),
+            MixerWeights::Qsa(w) => MixerState::Qsa(w.alloc_state()?),
+        };
+        Ok(LayerState { mixer })
+    }
 }
 
 /// `stream[g*hidden + h] += out[h] * inject[g]` (mirrors layer.rs).
@@ -1611,10 +1650,12 @@ fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
 }
 
-/// A fully-assembled GPU model: resident embedding + native-quantized LM head +
-/// final hyper-connection mixer + all decoder layers, ready for decode. Mirrors
-/// `engine_forward::Qwen4Model`, but every layer stays quantization-resident in
-/// VRAM (no per-step dequant) and runs on the fused kernels.
+/// A fully-assembled GPU model: the read-only weights (embedding, native-
+/// quantized LM head, final hyper-connection mixer, and all decoder layers),
+/// shared across concurrent requests. Per-request mutable state (KV caches,
+/// recurrent state, workspaces, residual stream) lives in [`RequestState`],
+/// allocated via [`GpuModel::new_request`]. Mirrors `engine_forward::
+/// Qwen4Model`, but every layer stays quantization-resident in VRAM.
 pub struct GpuModel {
     runner: GpuRunner,
     /// `[hidden, vocab]` f32 embedding table, kept in HOST memory (like
@@ -1625,16 +1666,27 @@ pub struct GpuModel {
     head: QuantWeight,
     /// Final hyper-connection mixer (mix-only; no inject).
     out_hc: HcGpu,
-    layers: Vec<LayerRuntime>,
+    /// Read-only decoder-layer weights, shared across all requests.
+    layers: Vec<LayerWeights>,
     hidden: usize,
     vocab: usize,
     hc_width: usize,
     hc_count: usize,
 }
 
+/// Per-request mutable state for one concurrent generation: the residual stream
+/// plus each layer's KV/recurrent caches and workspaces. One per connection;
+/// allocated via [`GpuModel::new_request`]. The model weights stay shared.
+pub struct RequestState {
+    layers: Vec<LayerState>,
+    /// Hyper-connection residual stream `[hc_width]`.
+    stream: Vec<f32>,
+}
+
 impl GpuModel {
-    /// Assemble the model: load the embedding, head, final mixer, and the first
-    /// `num_layers` decoder layers, all resident in VRAM.
+    /// Assemble the model weights: embedding, head, final mixer, and the first
+    /// `num_layers` decoder layers, all resident in VRAM and shared read-only
+    /// across requests.
     pub fn new(runner: GpuRunner, num_layers: usize) -> Result<Self, GpuError> {
         let hidden = runner.cfg.hidden_size;
         let embd = runner
@@ -1649,7 +1701,7 @@ impl GpuModel {
         let hc_count = runner.cfg.hc_count;
         let mut layers = Vec::with_capacity(num_layers);
         for i in 0..num_layers {
-            layers.push(runner.load_layer_runtime(i)?);
+            layers.push(runner.load_layer_weights(i)?);
         }
         Ok(Self {
             runner,
@@ -1664,10 +1716,29 @@ impl GpuModel {
         })
     }
 
-    /// Decode one token from the current state, returning next-token logits
-    /// `[vocab]`. Mirrors `Qwen4Model::decode_step`: embedding gather -> hc
-    /// residual broadcast -> decoder layers -> final mixer -> LM head.
-    pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>, GpuError> {
+    /// Allocate fresh per-request state (KV caches, recurrent state,
+    /// workspaces, zeroed residual stream) for one concurrent generation.
+    pub fn new_request(&self) -> Result<RequestState, GpuError> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for lw in &self.layers {
+            layers.push(lw.alloc_state()?);
+        }
+        Ok(RequestState {
+            layers,
+            stream: vec![0.0f32; self.hc_width],
+        })
+    }
+
+    /// Decode one token from `state`, returning next-token logits `[vocab]`.
+    /// Weights are shared (`&self`); all mutation is in `state`, so multiple
+    /// requests can decode concurrently on separate threads/streams. Mirrors
+    /// `Qwen4Model::decode_step`: embedding gather -> hc residual broadcast ->
+    /// decoder layers -> final mixer -> LM head.
+    pub fn decode_step(
+        &self,
+        state: &mut RequestState,
+        token: u32,
+    ) -> Result<Vec<f32>, GpuError> {
         let hidden = self.hidden;
         let vocab = self.vocab;
 
@@ -1678,21 +1749,22 @@ impl GpuModel {
         }
 
         // 2. Broadcast to the hyper-connection residual stream.
-        let mut stream = vec![0.0f32; self.hc_width];
         for g in 0..self.hc_count {
-            stream[g * hidden..(g + 1) * hidden].copy_from_slice(&emb);
+            state.stream[g * hidden..(g + 1) * hidden].copy_from_slice(&emb);
         }
 
-        // 3. Decoder layers (attention + FFN sublayers, in place).
-        for layer in self.layers.iter_mut() {
-            self.runner.layer_forward(layer, &mut stream)?;
+        // 3. Decoder layers (attention + FFN sublayers, in place). Weights are
+        // shared (`&self`); all mutation is in `state`.
+        for i in 0..self.layers.len() {
+            self.runner
+                .layer_forward(&self.layers[i], &mut state.layers[i], &mut state.stream)?;
         }
 
         // 4. Final mixer -> hidden (inject output unused; out_hc has none).
         let mut final_hidden = vec![0.0f32; hidden];
         let mut ignored = vec![0.0f32; self.hc_count];
         self.runner
-            .hc_mix(&self.out_hc, &stream, &mut final_hidden, &mut ignored)?;
+            .hc_mix(&self.out_hc, &state.stream, &mut final_hidden, &mut ignored)?;
 
         // 5. LM head -> logits[vocab].
         let dev_h = upload_f32(&final_hidden)?;

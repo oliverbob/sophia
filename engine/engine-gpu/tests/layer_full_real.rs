@@ -80,16 +80,23 @@ fn layer_full_real() {
             return;
         }
     };
-    let mut rt = match runner.load_layer_runtime(0) {
+    let lw = match runner.load_layer_weights(0) {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("SKIP: load_layer_runtime failed: {e}");
+            eprintln!("SKIP: load_layer_weights failed: {e}");
+            return;
+        }
+    };
+    let mut ls = match lw.alloc_state() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIP: alloc_state failed: {e}");
             return;
         }
     };
     let mut stream_gpu = stream0.clone();
     runner
-        .layer_forward(&mut rt, &mut stream_gpu)
+        .layer_forward(&lw, &mut ls, &mut stream_gpu)
         .expect("layer_forward");
 
     // Compare (scale-aware: relative Frobenius over the residual stream).

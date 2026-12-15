@@ -167,22 +167,25 @@ fn gdn_stage_debug() {
 
     // ---- GPU ----
     let runner = engine_gpu::GpuRunner::open(&path_refs).expect("open runner");
-    let mut gdn = runner.load_gdn(0).expect("load_gdn");
+    let gdn_w = runner.load_gdn(0).expect("load_gdn");
+    let mut gdn_s = gdn_w.alloc_state().expect("alloc_state");
     let mut gpu_out = vec![0.0f32; hidden];
-    runner.gdn_step(&mut gdn, &x, &mut gpu_out).expect("gdn_step");
+    runner
+        .gdn_step(&gdn_w, &mut gdn_s, &x, &mut gpu_out)
+        .expect("gdn_step");
 
     let mut qkv_gpu = vec![0.0f32; conv_dim + value_dim];
-    runner.gdn_read(&gdn, engine_gpu::runner::GdnBuf::QkvY, &mut qkv_gpu);
+    runner.gdn_read(&gdn_s, engine_gpu::runner::GdnBuf::QkvY, &mut qkv_gpu);
     let mut conv_gpu = vec![0.0f32; conv_dim];
-    runner.gdn_read(&gdn, engine_gpu::runner::GdnBuf::ConvOut, &mut conv_gpu);
+    runner.gdn_read(&gdn_s, engine_gpu::runner::GdnBuf::ConvOut, &mut conv_gpu);
     let mut beta_gpu = vec![0.0f32; num_v];
-    runner.gdn_read(&gdn, engine_gpu::runner::GdnBuf::Beta, &mut beta_gpu);
+    runner.gdn_read(&gdn_s, engine_gpu::runner::GdnBuf::Beta, &mut beta_gpu);
     let mut d_gpu = vec![0.0f32; num_v];
-    runner.gdn_read(&gdn, engine_gpu::runner::GdnBuf::DExp, &mut d_gpu);
+    runner.gdn_read(&gdn_s, engine_gpu::runner::GdnBuf::DExp, &mut d_gpu);
     let mut core_gpu = vec![0.0f32; value_dim];
-    runner.gdn_read(&gdn, engine_gpu::runner::GdnBuf::Core, &mut core_gpu);
+    runner.gdn_read(&gdn_s, engine_gpu::runner::GdnBuf::Core, &mut core_gpu);
     let mut out_gpu = vec![0.0f32; hidden];
-    runner.gdn_read(&gdn, engine_gpu::runner::GdnBuf::OutY, &mut out_gpu);
+    runner.gdn_read(&gdn_s, engine_gpu::runner::GdnBuf::OutY, &mut out_gpu);
 
     let mut qkv_ref = qkv_cpu.clone();
     qkv_ref.extend_from_slice(&z_cpu);

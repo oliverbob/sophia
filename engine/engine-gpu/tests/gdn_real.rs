@@ -95,10 +95,17 @@ fn gdn_step_real_layer0() {
             return;
         }
     };
-    let mut gdn = match runner.load_gdn(0) {
+    let gdn_w = match runner.load_gdn(0) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("SKIP: load_gdn failed: {e}");
+            return;
+        }
+    };
+    let mut gdn_s = match gdn_w.alloc_state() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIP: alloc_state failed: {e}");
             return;
         }
     };
@@ -108,7 +115,7 @@ fn gdn_step_real_layer0() {
     for (t, x) in xs.iter().enumerate() {
         let mut gpu_out = vec![0.0f32; cfg.hidden_size];
         runner
-            .gdn_step(&mut gdn, x, &mut gpu_out)
+            .gdn_step(&gdn_w, &mut gdn_s, x, &mut gpu_out)
             .expect("gdn_step");
         let mut tok_worst = 0.0f64;
         for h in 0..cfg.hidden_size {

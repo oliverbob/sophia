@@ -96,10 +96,17 @@ fn qsa_decode_real_layer3() {
             return;
         }
     };
-    let mut qsa_gpu = match runner.load_qsa(3, 4096) {
+    let qsa_w = match runner.load_qsa(3, 4096) {
         Ok(q) => q,
         Err(e) => {
             eprintln!("SKIP: load_qsa failed: {e}");
+            return;
+        }
+    };
+    let mut qsa_s = match qsa_w.alloc_state() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIP: alloc_state failed: {e}");
             return;
         }
     };
@@ -109,7 +116,7 @@ fn qsa_decode_real_layer3() {
     for (t, x) in xs.iter().enumerate() {
         let mut gpu_out = vec![0.0f32; cfg.hidden_size];
         runner
-            .qsa_step(&mut qsa_gpu, x, &mut gpu_out)
+            .qsa_step(&qsa_w, &mut qsa_s, x, &mut gpu_out)
             .expect("qsa_step");
         let mut tok_worst = 0.0f64;
         for h in 0..cfg.hidden_size {

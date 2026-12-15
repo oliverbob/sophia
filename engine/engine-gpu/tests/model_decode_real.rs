@@ -49,14 +49,21 @@ fn model_decode_matches_cpu() {
             return;
         }
     };
-    let mut gpu = match GpuModel::new(runner, NUM_LAYERS) {
+    let gpu = match GpuModel::new(runner, NUM_LAYERS) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("SKIP: GpuModel::new failed (VRAM?): {e}");
             return;
         }
     };
-    let gpu_logits = match gpu.decode_step(token) {
+    let mut state = match gpu.new_request() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIP: new_request failed (VRAM?): {e}");
+            return;
+        }
+    };
+    let gpu_logits = match gpu.decode_step(&mut state, token) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("SKIP: gpu decode_step failed: {e}");

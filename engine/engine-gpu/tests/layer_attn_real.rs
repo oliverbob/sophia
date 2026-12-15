@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use engine_forward::qwen4::config::Qwen4Config;
 use engine_forward::qwen4::{deltanet, gated_residual, weights};
 use engine_gguf::GgufModel;
-use engine_gpu::runner::Mixer;
+use engine_gpu::runner::{MixerState, MixerWeights};
 
 fn shard(i: usize) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -119,17 +119,25 @@ fn layer_attn_sublayer_real() {
             return;
         }
     };
-    let gdn = match runner.load_gdn(0) {
+    let gdn_w = match runner.load_gdn(0) {
         Ok(g) => g,
         Err(e) => {
             eprintln!("SKIP: load_gdn failed: {e}");
             return;
         }
     };
-    let mut mixer = Mixer::Gdn(gdn);
+    let gdn_s = match gdn_w.alloc_state() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("SKIP: alloc_state failed: {e}");
+            return;
+        }
+    };
+    let mixer_w = MixerWeights::Gdn(gdn_w);
+    let mut mixer_s = MixerState::Gdn(gdn_s);
     let mut stream_gpu = stream0.clone();
     runner
-        .attention_sublayer(&hc, &mut mixer, &mut stream_gpu)
+        .attention_sublayer(&hc, &mixer_w, &mut mixer_s, &mut stream_gpu)
         .expect("attention_sublayer");
 
     // --- compare ---
