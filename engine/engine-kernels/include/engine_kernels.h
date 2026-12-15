@@ -89,6 +89,37 @@ int ek_gdn_recur(const float *conv_out, const float *beta,
                  float qk_scale, float eps);
 int ek_memset_f32(float *ptr, long long count);
 
+/* Wave G3: Qwen Sparse Attention (QSA) decode. Five kernels mirror
+ * engine-forward's qsa decode_step; projections use ek_gemv_inout.
+ * ek_qsa_norm_rope: per-head RMSNorm(1+w) + partial RoPE on q/k/indexer-q.
+ * ek_qsa_cache_idx: append normed k / raw v to the KV cache at `pos`;
+ *   complete (mean->norm->rope) or park the indexer key.
+ * ek_qsa_score: score each compressed indexer group.
+ * ek_qsa_select: stable top-budget groups + tail -> selected positions.
+ * ek_qsa_attend: GQA softmax over selected positions + sigmoid gate. */
+int ek_qsa_norm_rope(const float *qg, const float *k_buf, const float *qi,
+                     const float *q_norm_w, const float *k_norm_w,
+                     const float *iq_norm_w, const float *inv_freq, int pos,
+                     float *q_out, float *k_out, float *qi_out, int heads,
+                     int kv_heads, int idx_heads, int head_dim, int idx_dim,
+                     int rope_half, float eps);
+int ek_qsa_cache_idx(const float *k_normed, const float *v_buf,
+                     const float *ki, const float *ik_norm_w,
+                     const float *inv_freq, float *k_cache, float *v_cache,
+                     float *compressed, float *tail_buf, int pos,
+                     int group_size, int kv_dim, int idx_dim, int rope_half,
+                     float eps);
+int ek_qsa_score(const float *qi_normed, const float *compressed,
+                 float *scores, int n_groups, int idx_heads, int idx_dim,
+                 float idx_scale);
+int ek_qsa_select(const float *scores, int n_groups, int group_budget,
+                  int group_size, int pos, int *selected, int *count_out);
+int ek_qsa_attend(const float *q_normed, const float *qg,
+                  const float *k_cache, const float *v_cache,
+                  const int *selected, const int *count_ptr, float *gated_out,
+                  int heads, int kv_heads, int head_dim, int kv_dim, float scale,
+                  int max_selected);
+
 #ifdef __cplusplus
 }
 #endif

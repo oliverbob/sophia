@@ -670,6 +670,259 @@ impl GpuRunner {
         }
     }
 
+    /// Load one QSA layer (full-attention mixer) with a fresh KV cache.
+    /// `cache_cap` is the maximum sequence length the caches hold.
+    pub fn load_qsa(&self, idx: usize, cache_cap: usize) -> Result<QsaLayer, GpuError> {
+        let cfg = &self.cfg;
+        let hidden = cfg.hidden_size;
+        let heads = cfg.num_attention_heads;
+        let kv_heads = cfg.num_key_value_heads;
+        let head_dim = cfg.head_dim;
+        let q_dim = heads * head_dim;
+        let kv_dim = kv_heads * head_dim;
+        let idx_heads = cfg.indexer_heads;
+        let idx_dim = cfg.indexer_head_dim;
+        let idx_q_dim = idx_heads * idx_dim;
+        let group_size = cfg.indexer_compress_ratio;
+        let group_budget = cfg.indexer_budget / group_size;
+        let rope_half = cfg.rope_dim / 2;
+        let p = format!("blk.{idx}.");
+
+        // inv_freq mirrors engine-forward's inv_freqs() exactly (f64 pow).
+        let inv_freq: Vec<f32> = (0..rope_half)
+            .map(|i| {
+                cfg.rope_theta.powf(-(2.0 * i as f64) / cfg.rope_dim as f64) as f32
+            })
+            .collect();
+        let inv_freq = self.upload_f32(&inv_freq)?;
+
+        let wq = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_q.weight"),
+            hidden * q_dim * 2,
+        )?)?;
+        let wk = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_k.weight"),
+            hidden * kv_dim,
+        )?)?;
+        let wv = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_v.weight"),
+            hidden * kv_dim,
+        )?)?;
+        let wo = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_output.weight"),
+            q_dim * hidden,
+        )?)?;
+        let wiq = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}indexer.q_proj.weight"),
+            hidden * idx_q_dim,
+        )?)?;
+        let wik = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}indexer.k_proj.weight"),
+            hidden * idx_dim,
+        )?)?;
+        let q_norm = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_q_norm.weight"),
+            head_dim,
+        )?)?;
+        let k_norm = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}attn_k_norm.weight"),
+            head_dim,
+        )?)?;
+        let iq_norm = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}indexer.q_norm.weight"),
+            idx_dim,
+        )?)?;
+        let ik_norm = self.upload_f32(&self.dequant_tensor(
+            &format!("{p}indexer.k_norm.weight"),
+            idx_dim,
+        )?)?;
+
+        // State: KV cache + compressed indexer keys + current tail group.
+        let cap_groups = cache_cap / group_size + 2;
+        let k_cache =
+            DeviceBuf::new(cache_cap * kv_dim * 4).ok_or(GpuError::Oom)?;
+        let v_cache =
+            DeviceBuf::new(cache_cap * kv_dim * 4).ok_or(GpuError::Oom)?;
+        let compressed =
+            DeviceBuf::new(cap_groups * idx_dim * 4).ok_or(GpuError::Oom)?;
+        let tail_buf =
+            DeviceBuf::new(group_size * idx_dim * 4).ok_or(GpuError::Oom)?;
+
+        // Workspaces.
+        let max_selected = group_budget * group_size + group_size;
+        let ws = |n: usize| -> Result<DeviceBuf, GpuError> {
+            DeviceBuf::new(n * 4).ok_or(GpuError::Oom)
+        };
+        let dev_x = ws(hidden)?;
+        let qg = ws(q_dim * 2)?;
+        let k_buf = ws(kv_dim)?;
+        let v_buf = ws(kv_dim)?;
+        let qi = ws(idx_q_dim)?;
+        let ki = ws(idx_dim)?;
+        let q_normed = ws(q_dim)?;
+        let k_normed = ws(kv_dim)?;
+        let qi_normed = ws(idx_q_dim)?;
+        let scores = ws(cap_groups)?;
+        let gated = ws(q_dim)?;
+        let out_y = ws(hidden)?;
+        let selected =
+            DeviceBuf::new(max_selected * 4).ok_or(GpuError::Oom)?;
+        let sel_count = DeviceBuf::new(4).ok_or(GpuError::Oom)?;
+
+        Ok(QsaLayer {
+            wq,
+            wk,
+            wv,
+            wo,
+            wiq,
+            wik,
+            q_norm,
+            k_norm,
+            iq_norm,
+            ik_norm,
+            inv_freq,
+            k_cache,
+            v_cache,
+            compressed,
+            tail_buf,
+            dev_x,
+            qg,
+            k_buf,
+            v_buf,
+            qi,
+            ki,
+            q_normed,
+            k_normed,
+            qi_normed,
+            scores,
+            selected,
+            sel_count,
+            gated,
+            out_y,
+            pos: 0,
+            hidden,
+            heads,
+            kv_heads,
+            head_dim,
+            q_dim,
+            kv_dim,
+            idx_heads,
+            idx_dim,
+            idx_q_dim,
+            rope_half,
+            group_size,
+            group_budget,
+            cache_cap,
+            max_selected,
+            idx_scale: 1.0 / (idx_dim as f32).sqrt(),
+            attn_scale: 1.0 / (head_dim as f32).sqrt(),
+            eps: cfg.rms_norm_eps,
+        })
+    }
+
+    /// One QSA decode step at position `layer.pos`: `x` `[hidden]` in,
+    /// layer output `[hidden]` out; caches advance in place.
+    pub fn qsa_step(
+        &self,
+        q: &mut QsaLayer,
+        x: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), GpuError> {
+        let pos = q.pos;
+        if pos >= q.cache_cap {
+            return Err(GpuError::Unknown("qsa cache exhausted".into()));
+        }
+        debug_assert_eq!(x.len(), q.hidden);
+        debug_assert_eq!(out.len(), q.hidden);
+
+        let mut xbytes = Vec::with_capacity(q.hidden * 4);
+        for &v in x {
+            xbytes.extend_from_slice(&v.to_le_bytes());
+        }
+        gpu::copy_h_to_d(&q.dev_x, &xbytes).map_err(GpuError::Cuda)?;
+
+        // Projections (all [in, out] f32).
+        gpu::memset_f32(&q.qg, (q.q_dim * 2) as i64).map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &q.wq, &q.dev_x, &q.qg, q.hidden as i32, (q.q_dim * 2) as i32, 4,
+        )
+        .map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &q.wk, &q.dev_x, &q.k_buf, q.hidden as i32, q.kv_dim as i32, 1,
+        )
+        .map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &q.wv, &q.dev_x, &q.v_buf, q.hidden as i32, q.kv_dim as i32, 1,
+        )
+        .map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &q.wiq, &q.dev_x, &q.qi, q.hidden as i32, q.idx_q_dim as i32, 1,
+        )
+        .map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &q.wik, &q.dev_x, &q.ki, q.hidden as i32, q.idx_dim as i32, 1,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // Norm + rope (q / k / indexer-q).
+        gpu::qsa_norm_rope(
+            &q.qg, &q.k_buf, &q.qi, &q.q_norm, &q.k_norm, &q.iq_norm,
+            &q.inv_freq, pos as i32, &q.q_normed, &q.k_normed, &q.qi_normed,
+            q.heads as i32, q.kv_heads as i32, q.idx_heads as i32,
+            q.head_dim as i32, q.idx_dim as i32, q.rope_half as i32, q.eps,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // KV append + indexer group compression/parking.
+        gpu::qsa_cache_idx(
+            &q.k_normed, &q.v_buf, &q.ki, &q.ik_norm, &q.inv_freq, &q.k_cache,
+            &q.v_cache, &q.compressed, &q.tail_buf, pos as i32,
+            q.group_size as i32, q.kv_dim as i32, q.idx_dim as i32,
+            q.rope_half as i32, q.eps,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // Group scoring + selection (no groups to score before the first
+        // completes — a zero-block launch would be invalid).
+        let n_groups = (pos + 1) / q.group_size;
+        if n_groups > 0 {
+            gpu::qsa_score(
+                &q.qi_normed, &q.compressed, &q.scores, n_groups as i32,
+                q.idx_heads as i32, q.idx_dim as i32, q.idx_scale,
+            )
+            .map_err(GpuError::Cuda)?;
+        }
+        gpu::qsa_select(
+            &q.scores, n_groups as i32, q.group_budget as i32,
+            q.group_size as i32, pos as i32, &q.selected, &q.sel_count,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // Sparse attention + gate.
+        gpu::qsa_attend(
+            &q.q_normed, &q.qg, &q.k_cache, &q.v_cache, &q.selected,
+            &q.sel_count, &q.gated, q.heads as i32, q.kv_heads as i32,
+            q.head_dim as i32, q.kv_dim as i32, q.attn_scale,
+            q.max_selected as i32,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        // Output projection.
+        gpu::memset_f32(&q.out_y, q.hidden as i64).map_err(GpuError::Cuda)?;
+        gpu::gemv_inout(
+            &q.wo, &q.gated, &q.out_y, q.q_dim as i32, q.hidden as i32, 4,
+        )
+        .map_err(GpuError::Cuda)?;
+
+        let mut obytes = vec![0u8; q.hidden * 4];
+        gpu::copy_d_to_h(&mut obytes, &q.out_y).map_err(GpuError::Cuda)?;
+        for (h, chunk) in obytes.chunks(4).enumerate() {
+            out[h] = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        q.pos += 1;
+        Ok(())
+    }
+
     /// Upload raw quantized expert bytes, transpose to expert-contiguous f32.
     fn transpose_experts(
         &self,
@@ -830,6 +1083,63 @@ pub struct GdnLayer {
     pub ratio: usize,
     pub qk_scale: f32,
     pub eps: f32,
+}
+
+/// One QSA (full-attention) layer: weights, KV/indexer state, and
+/// per-step workspaces (all VRAM-resident). `pos` tracks the decode
+/// position (host-side mirror of the cache length).
+pub struct QsaLayer {
+    // Weights (f32, `[in, out]` projection layout).
+    wq: DeviceBuf,
+    wk: DeviceBuf,
+    wv: DeviceBuf,
+    wo: DeviceBuf,
+    wiq: DeviceBuf,
+    wik: DeviceBuf,
+    q_norm: DeviceBuf,
+    k_norm: DeviceBuf,
+    iq_norm: DeviceBuf,
+    ik_norm: DeviceBuf,
+    inv_freq: DeviceBuf,
+    // State.
+    k_cache: DeviceBuf,
+    v_cache: DeviceBuf,
+    compressed: DeviceBuf,
+    tail_buf: DeviceBuf,
+    // Workspaces.
+    dev_x: DeviceBuf,
+    qg: DeviceBuf,
+    k_buf: DeviceBuf,
+    v_buf: DeviceBuf,
+    qi: DeviceBuf,
+    ki: DeviceBuf,
+    q_normed: DeviceBuf,
+    k_normed: DeviceBuf,
+    qi_normed: DeviceBuf,
+    scores: DeviceBuf,
+    selected: DeviceBuf,
+    sel_count: DeviceBuf,
+    gated: DeviceBuf,
+    out_y: DeviceBuf,
+    // Dimensions / scalars.
+    pub pos: usize,
+    hidden: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    idx_heads: usize,
+    idx_dim: usize,
+    idx_q_dim: usize,
+    rope_half: usize,
+    group_size: usize,
+    group_budget: usize,
+    cache_cap: usize,
+    max_selected: usize,
+    idx_scale: f32,
+    attn_scale: f32,
+    eps: f32,
 }
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {

@@ -439,6 +439,205 @@ pub fn hc_up_mix(
     }
 }
 
+/// QSA stage 1: per-head RMSNorm(1+w) + partial RoPE on q/k/indexer-q.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_norm_rope(
+    qg: &DeviceBuf,
+    k_buf: &DeviceBuf,
+    qi: &DeviceBuf,
+    q_norm_w: &DeviceBuf,
+    k_norm_w: &DeviceBuf,
+    iq_norm_w: &DeviceBuf,
+    inv_freq: &DeviceBuf,
+    pos: i32,
+    q_out: &DeviceBuf,
+    k_out: &DeviceBuf,
+    qi_out: &DeviceBuf,
+    heads: i32,
+    kv_heads: i32,
+    idx_heads: i32,
+    head_dim: i32,
+    idx_dim: i32,
+    rope_half: i32,
+    eps: f32,
+) -> Result<(), i32> {
+    // SAFETY: every buffer spans its declared extent (caller-sized).
+    let rc = unsafe {
+        ek_qsa_norm_rope(
+            qg.ptr() as *const f32,
+            k_buf.ptr() as *const f32,
+            qi.ptr() as *const f32,
+            q_norm_w.ptr() as *const f32,
+            k_norm_w.ptr() as *const f32,
+            iq_norm_w.ptr() as *const f32,
+            inv_freq.ptr() as *const f32,
+            pos,
+            q_out.ptr() as *mut f32,
+            k_out.ptr() as *mut f32,
+            qi_out.ptr() as *mut f32,
+            heads,
+            kv_heads,
+            idx_heads,
+            head_dim,
+            idx_dim,
+            rope_half,
+            eps,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// QSA stage 2: KV-cache append + indexer group compression/parking.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_cache_idx(
+    k_normed: &DeviceBuf,
+    v_buf: &DeviceBuf,
+    ki: &DeviceBuf,
+    ik_norm_w: &DeviceBuf,
+    inv_freq: &DeviceBuf,
+    k_cache: &DeviceBuf,
+    v_cache: &DeviceBuf,
+    compressed: &DeviceBuf,
+    tail_buf: &DeviceBuf,
+    pos: i32,
+    group_size: i32,
+    kv_dim: i32,
+    idx_dim: i32,
+    rope_half: i32,
+    eps: f32,
+) -> Result<(), i32> {
+    // SAFETY: every buffer spans its declared extent (caller-sized).
+    let rc = unsafe {
+        ek_qsa_cache_idx(
+            k_normed.ptr() as *const f32,
+            v_buf.ptr() as *const f32,
+            ki.ptr() as *const f32,
+            ik_norm_w.ptr() as *const f32,
+            inv_freq.ptr() as *const f32,
+            k_cache.ptr() as *mut f32,
+            v_cache.ptr() as *mut f32,
+            compressed.ptr() as *mut f32,
+            tail_buf.ptr() as *mut f32,
+            pos,
+            group_size,
+            kv_dim,
+            idx_dim,
+            rope_half,
+            eps,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// QSA stage 3: score compressed indexer groups.
+pub fn qsa_score(
+    qi_normed: &DeviceBuf,
+    compressed: &DeviceBuf,
+    scores: &DeviceBuf,
+    n_groups: i32,
+    idx_heads: i32,
+    idx_dim: i32,
+    idx_scale: f32,
+) -> Result<(), i32> {
+    // SAFETY: qi_normed spans idx_heads*idx_dim, compressed spans
+    // n_groups*idx_dim, scores spans n_groups.
+    let rc = unsafe {
+        ek_qsa_score(
+            qi_normed.ptr() as *const f32,
+            compressed.ptr() as *const f32,
+            scores.ptr() as *mut f32,
+            n_groups,
+            idx_heads,
+            idx_dim,
+            idx_scale,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// QSA stage 4: stable top-budget selection + tail expansion.
+pub fn qsa_select(
+    scores: &DeviceBuf,
+    n_groups: i32,
+    group_budget: i32,
+    group_size: i32,
+    pos: i32,
+    selected: &DeviceBuf,
+    count_out: &DeviceBuf,
+) -> Result<(), i32> {
+    // SAFETY: scores spans n_groups, selected/count_out caller-sized.
+    let rc = unsafe {
+        ek_qsa_select(
+            scores.ptr() as *const f32,
+            n_groups,
+            group_budget,
+            group_size,
+            pos,
+            selected.ptr() as *mut i32,
+            count_out.ptr() as *mut i32,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
+/// QSA stage 5: GQA softmax attention over selected positions + gate.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_attend(
+    q_normed: &DeviceBuf,
+    qg: &DeviceBuf,
+    k_cache: &DeviceBuf,
+    v_cache: &DeviceBuf,
+    selected: &DeviceBuf,
+    count_ptr: &DeviceBuf,
+    gated_out: &DeviceBuf,
+    heads: i32,
+    kv_heads: i32,
+    head_dim: i32,
+    kv_dim: i32,
+    scale: f32,
+    max_selected: i32,
+) -> Result<(), i32> {
+    // SAFETY: every buffer spans its declared extent (caller-sized).
+    let rc = unsafe {
+        ek_qsa_attend(
+            q_normed.ptr() as *const f32,
+            qg.ptr() as *const f32,
+            k_cache.ptr() as *const f32,
+            v_cache.ptr() as *const f32,
+            selected.ptr() as *const i32,
+            count_ptr.ptr() as *const i32,
+            gated_out.ptr() as *mut f32,
+            heads,
+            kv_heads,
+            head_dim,
+            kv_dim,
+            scale,
+            max_selected,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(rc)
+    }
+}
+
 extern "C" {
     fn ek_device_count() -> i32;
     fn ek_smoke(out: *mut i32) -> i32;
@@ -548,4 +747,74 @@ extern "C" {
         eps: f32,
     ) -> i32;
     fn ek_memset_f32(ptr: *mut f32, count: i64) -> i32;
+    fn ek_qsa_norm_rope(
+        qg: *const f32,
+        k_buf: *const f32,
+        qi: *const f32,
+        q_norm_w: *const f32,
+        k_norm_w: *const f32,
+        iq_norm_w: *const f32,
+        inv_freq: *const f32,
+        pos: i32,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        qi_out: *mut f32,
+        heads: i32,
+        kv_heads: i32,
+        idx_heads: i32,
+        head_dim: i32,
+        idx_dim: i32,
+        rope_half: i32,
+        eps: f32,
+    ) -> i32;
+    fn ek_qsa_cache_idx(
+        k_normed: *const f32,
+        v_buf: *const f32,
+        ki: *const f32,
+        ik_norm_w: *const f32,
+        inv_freq: *const f32,
+        k_cache: *mut f32,
+        v_cache: *mut f32,
+        compressed: *mut f32,
+        tail_buf: *mut f32,
+        pos: i32,
+        group_size: i32,
+        kv_dim: i32,
+        idx_dim: i32,
+        rope_half: i32,
+        eps: f32,
+    ) -> i32;
+    fn ek_qsa_score(
+        qi_normed: *const f32,
+        compressed: *const f32,
+        scores: *mut f32,
+        n_groups: i32,
+        idx_heads: i32,
+        idx_dim: i32,
+        idx_scale: f32,
+    ) -> i32;
+    fn ek_qsa_select(
+        scores: *const f32,
+        n_groups: i32,
+        group_budget: i32,
+        group_size: i32,
+        pos: i32,
+        selected: *mut i32,
+        count_out: *mut i32,
+    ) -> i32;
+    fn ek_qsa_attend(
+        q_normed: *const f32,
+        qg: *const f32,
+        k_cache: *const f32,
+        v_cache: *const f32,
+        selected: *const i32,
+        count_ptr: *const i32,
+        gated_out: *mut f32,
+        heads: i32,
+        kv_heads: i32,
+        head_dim: i32,
+        kv_dim: i32,
+        scale: f32,
+        max_selected: i32,
+    ) -> i32;
 }
