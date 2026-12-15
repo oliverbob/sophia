@@ -145,15 +145,29 @@ fn chat_completions(body: &[u8], _cfg: &EngineConfig) -> (String, String, Vec<u8
         }
     };
 
-    // Prompt: concatenate messages (demo backend ignores content, but the
-    // path is real). Token ids are the prompt bytes (identity vocab).
-    let mut prompt_text = String::new();
-    for m in &req.messages {
-        prompt_text.push_str(&m.role);
-        prompt_text.push_str(": ");
-        prompt_text.push_str(&m.content);
-        prompt_text.push('\n');
-    }
+    // Prompt: render with the Qwen4 chat template, then byte-tokenize for
+    // the demo backend (identity vocab). A real model backend would use the
+    // real BPE tokenizer instead.
+    let msgs: Vec<engine_tokenizer::chat_template::Msg> = req
+        .messages
+        .iter()
+        .map(|m| engine_tokenizer::chat_template::Msg {
+            role: m.role.clone(),
+            content: m.content.clone(),
+            reasoning: None,
+        })
+        .collect();
+    let prompt_text =
+        match engine_tokenizer::chat_template::render(
+            &msgs,
+            &engine_tokenizer::chat_template::RenderOptions::default(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!(r#"{{"error":{{"message":"template error: {e}"}}}}"#);
+                return ("400 Bad Request".into(), "application/json".into(), msg.into_bytes());
+            }
+        };
     let prompt_tokens: Vec<u32> = prompt_text.bytes().map(|b| b as u32).collect();
 
     let sampler_cfg = SamplerConfig {

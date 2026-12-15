@@ -11,4 +11,5 @@ path = "src/main.rs"
 engine-ffi = { path = "../engine-ffi" }
 engine-api = { path = "../engine-api" }
 engine-sampling = { path = "../engine-sampling" }
+engine-tokenizer = { path = "../engine-tokenizer" }
 serde_json = "1"
