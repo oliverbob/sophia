@@ -32,23 +32,39 @@ __global__ void repack_iq4xs_kernel(const uint8_t* __restrict__ raw,
                                     uint8_t* __restrict__ codes,
                                     uint8_t* __restrict__ headers, int npos,
                                     int num_experts) {
-    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const long long total = (long long)num_experts * (long long)npos;
-    if (idx >= total) return;
-    const int e = (int)(idx / npos);
-    const int p = (int)(idx % npos);
-    const uint8_t* block = raw + (long long)p * 136;
+    /* One thread writes one packed byte holding the nibbles of a single
+     * expert at two adjacent positions (p0 = 2*bi, p1 = 2*bi + 1). Each
+     * output byte is written by exactly one thread, so no atomic merge is
+     * needed. npos must be even. */
+    const long long npairs = (long long)num_experts * ((long long)npos >> 1);
+    const long long idx =
+        (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= npairs) return;
+    const int e = (int)(idx / ((long long)npos >> 1));
+    const int bi = (int)(idx % ((long long)npos >> 1));
+    const int p0 = 2 * bi;
+    const int p1 = 2 * bi + 1;
+    const uint8_t* block0 = raw + (long long)p0 * 136;
+    const uint8_t* block1 = raw + (long long)p1 * 136;
     if (e == 0) {
-        uint8_t* h = headers + (long long)p * 8;
+        uint8_t* h0 = headers + (long long)p0 * 8;
+        uint8_t* h1 = headers + (long long)p1 * 8;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) h[j] = block[j];
+        for (int j = 0; j < 8; ++j) {
+            h0[j] = block0[j];
+            h1[j] = block1[j];
+        }
     }
-    const int w = e / 32; /* sub-window 0..7 */
-    const int k = e % 32; /* nibble index within the sub-window */
-    const uint8_t* qs = block + 8 + w * 16;
-    const uint8_t nib = (k < 16) ? (uint8_t)(qs[k] & 0x0F)
-                                 : (uint8_t)(qs[k - 16] >> 4);
-    codes[(long long)e * npos + p] = nib;
+    const int w = e / 32;   /* sub-window 0..7 */
+    const int k = e % 32;   /* nibble index within the sub-window */
+    const uint8_t* qs0 = block0 + 8 + (long long)w * 16;
+    const uint8_t* qs1 = block1 + 8 + (long long)w * 16;
+    const uint8_t nib0 =
+        (uint8_t)((k < 16) ? (qs0[k] & 0x0F) : (qs0[k - 16] >> 4));
+    const uint8_t nib1 =
+        (uint8_t)((k < 16) ? (qs1[k] & 0x0F) : (qs1[k - 16] >> 4));
+    codes[(long long)e * ((long long)npos >> 1) + (long long)bi] =
+        (uint8_t)(nib0 | (nib1 << 4));
 }
 
 __global__ void gemm_iq4xs_kernel(const uint8_t* __restrict__ codes,
@@ -64,7 +80,8 @@ __global__ void gemm_iq4xs_kernel(const uint8_t* __restrict__ codes,
     const int row_start = tasks[task].row_start;
     const int row_count = tasks[task].row_count;
     const int w = expert / 32;
-    const uint8_t* codes_e = codes + (long long)expert * (long long)npos;
+    const long long np = (long long)npos >> 1; /* packed bytes per expert */
+    const uint8_t* codes_e = codes + (long long)expert * np;
     const int total = row_count * dim_out;
     for (int idx = threadIdx.x; idx < total; idx += blockDim.x) {
         const int r = idx / dim_out;
@@ -84,7 +101,10 @@ __global__ void gemm_iq4xs_kernel(const uint8_t* __restrict__ codes,
             const unsigned lo = (scales_l >> (4 * w)) & 0xFu;
             const unsigned hi = ((scales_h >> (2 * w)) & 3u) << 4;
             const float dl = d * (float)((int)(lo | hi) - 32);
-            const float val = iq4nl_value((int)codes_e[p]) * dl;
+            const uint8_t byte = codes_e[p >> 1];
+            const uint8_t nib =
+                (uint8_t)((p & 1) ? (byte >> 4) : (byte & 0x0F));
+            const float val = iq4nl_value((int)nib) * dl;
             acc += __bfloat162float(xrow[i]) * val;
         }
         yrow[o] = __float2bfloat16_rn(acc);
@@ -95,16 +115,27 @@ __global__ void repack_q4k_kernel(const uint8_t* __restrict__ raw,
                                   uint8_t* __restrict__ codes,
                                   uint8_t* __restrict__ headers, int npos,
                                   int num_experts) {
-    const long long idx = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-    const long long total = (long long)num_experts * (long long)npos;
-    if (idx >= total) return;
-    const int e = (int)(idx / npos);
-    const int p = (int)(idx % npos);
-    const uint8_t* block = raw + (long long)p * 144;
+    /* One thread writes one packed byte holding a single expert's nibbles at
+     * two adjacent positions (p0 = 2*bi, p1 = 2*bi + 1). Each output byte is
+     * written by exactly one thread. npos must be even. */
+    const long long npairs = (long long)num_experts * ((long long)npos >> 1);
+    const long long idx =
+        (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= npairs) return;
+    const int e = (int)(idx / ((long long)npos >> 1));
+    const int bi = (int)(idx % ((long long)npos >> 1));
+    const int p0 = 2 * bi;
+    const int p1 = 2 * bi + 1;
+    const uint8_t* block0 = raw + (long long)p0 * 144;
+    const uint8_t* block1 = raw + (long long)p1 * 144;
     if (e == 0) {
-        uint8_t* h = headers + (long long)p * 16;
+        uint8_t* h0 = headers + (long long)p0 * 16;
+        uint8_t* h1 = headers + (long long)p1 * 16;
 #pragma unroll
-        for (int j = 0; j < 16; ++j) h[j] = block[j];
+        for (int j = 0; j < 16; ++j) {
+            h0[j] = block0[j];
+            h1[j] = block1[j];
+        }
     }
     const int w = e / 32;
     const int k = e % 32;
@@ -112,9 +143,14 @@ __global__ void repack_q4k_kernel(const uint8_t* __restrict__ raw,
     const int chunk64 = sk >> 6;
     const int half32 = (sk >> 5) & 1;
     const int qbase = 16 + chunk64 * 32 + (sk & 31);
-    const uint8_t byte = block[qbase + (k % 8)];
-    const uint8_t nib = half32 ? (uint8_t)(byte >> 4) : (uint8_t)(byte & 0x0F);
-    codes[(long long)e * npos + p] = nib;
+    const uint8_t byte0 = block0[qbase + (k % 8)];
+    const uint8_t nib0 =
+        (uint8_t)((half32 ? (byte0 >> 4) : (byte0 & 0x0F)) & 0xFFu);
+    const uint8_t byte1 = block1[qbase + (k % 8)];
+    const uint8_t nib1 =
+        (uint8_t)((half32 ? (byte1 >> 4) : (byte1 & 0x0F)) & 0xFFu);
+    codes[(long long)e * ((long long)npos >> 1) + (long long)bi] =
+        (uint8_t)(nib0 | (nib1 << 4));
 }
 
 __global__ void gemm_q4k_kernel(const uint8_t* __restrict__ codes,
@@ -133,7 +169,8 @@ __global__ void gemm_q4k_kernel(const uint8_t* __restrict__ codes,
     const int k = expert % 32;
     const int sk = w * 32 + (k / 8) * 8;
     const int scale_idx = (sk >> 6) * 2 + ((sk >> 5) & 1);
-    const uint8_t* codes_e = codes + (long long)expert * (long long)npos;
+    const long long np = (long long)npos >> 1; /* packed bytes per expert */
+    const uint8_t* codes_e = codes + (long long)expert * np;
     const int total = row_count * dim_out;
     for (int t = threadIdx.x; t < total; t += blockDim.x) {
         const int r = t / dim_out;
@@ -151,8 +188,9 @@ __global__ void gemm_q4k_kernel(const uint8_t* __restrict__ codes,
             k4_scale_min(scale_idx, h + 4, sc, mn);
             const float ds = d * (float)sc;
             const float ms = dmin * (float)mn;
-            const float nib = (float)codes_e[p];
-            acc += __bfloat162float(xrow[i]) * (ds * (float)nib - ms);
+            const uint8_t byte = codes_e[p >> 1];
+            const float nib = (float)((p & 1) ? (byte >> 4) : (byte & 0x0F));
+            acc += __bfloat162float(xrow[i]) * (ds * nib - ms);
         }
         yrow[o] = __float2bfloat16_rn(acc);
     }
@@ -166,7 +204,7 @@ int ek_moe_repack_iq4xs(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
         return ENGINE_BAD_ARG;
     if (npos <= 0 || num_experts <= 0) return ENGINE_BAD_ARG;
     const int threads = 256;
-    const long long total = (long long)num_experts * (long long)npos;
+    const long long total = (long long)num_experts * ((long long)npos >> 1);
     const long long blocks = (total + threads - 1) / threads;
     if (blocks > 2147483647LL) return ENGINE_BAD_ARG;
     repack_iq4xs_kernel<<<(unsigned)blocks, threads>>>(raw, codes, headers,
@@ -198,7 +236,7 @@ int ek_moe_repack_q4k(const uint8_t* raw, uint8_t* codes, uint8_t* headers,
         return ENGINE_BAD_ARG;
     if (npos <= 0 || num_experts <= 0) return ENGINE_BAD_ARG;
     const int threads = 256;
-    const long long total = (long long)num_experts * (long long)npos;
+    const long long total = (long long)num_experts * ((long long)npos >> 1);
     const long long blocks = (total + threads - 1) / threads;
     if (blocks > 2147483647LL) return ENGINE_BAD_ARG;
     repack_q4k_kernel<<<(unsigned)blocks, threads>>>(raw, codes, headers,

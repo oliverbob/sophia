@@ -1130,7 +1130,7 @@ impl GpuRunner {
     ) -> Result<(DeviceBuf, DeviceBuf), GpuError> {
         let dev_raw = DeviceBuf::new(raw.len()).ok_or(GpuError::Oom)?;
         gpu::copy_h_to_d(&dev_raw, raw).map_err(GpuError::Cuda)?;
-        let codes = DeviceBuf::new(nexp * npos).ok_or(GpuError::Oom)?;
+        let codes = DeviceBuf::new(nexp * (npos / 2)).ok_or(GpuError::Oom)?;
         let headers = DeviceBuf::new(npos * 8).ok_or(GpuError::Oom)?;
         gpu::moe_repack_iq4xs(&dev_raw, &codes, &headers, npos as i32, nexp as i32)
             .map_err(GpuError::Cuda)?;
@@ -1146,7 +1146,7 @@ impl GpuRunner {
     ) -> Result<(DeviceBuf, DeviceBuf), GpuError> {
         let dev_raw = DeviceBuf::new(raw.len()).ok_or(GpuError::Oom)?;
         gpu::copy_h_to_d(&dev_raw, raw).map_err(GpuError::Cuda)?;
-        let codes = DeviceBuf::new(nexp * npos).ok_or(GpuError::Oom)?;
+        let codes = DeviceBuf::new(nexp * (npos / 2)).ok_or(GpuError::Oom)?;
         let headers = DeviceBuf::new(npos * 16).ok_or(GpuError::Oom)?;
         gpu::moe_repack_q4k(&dev_raw, &codes, &headers, npos as i32, nexp as i32)
             .map_err(GpuError::Cuda)?;
