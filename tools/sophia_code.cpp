@@ -1762,13 +1762,13 @@ void draw_screen(TuiRef& r) {
                                   std::chrono::steady_clock::now() - mic_start).count();
             char timer[16];
             std::snprintf(timer, sizeof timer, "%ld:%02ld", secs / 60, secs % 60);
-            mic_str = std::string("\033[1;38;2;224;108;117m") + "\u25CF " + timer + "\033[0m";
+            mic_str = std::string("\033[1;38;2;224;108;117m") + "\u25CF " + timer;
             mic_w = 2 + (int)std::strlen(timer);  // "● " + timer
         } else if (mic_mode == MicMode::Transcribing) {
-            mic_str = std::string(C::muted) + "\u2026" + C::reset;
+            mic_str = std::string(C::muted) + "\u2026";
             mic_w = 1;
         } else {
-            mic_str = std::string(C::dim) + "\xF0\x9F\x8E\xA4" + C::reset;
+            mic_str = std::string(C::dim) + "\xF0\x9F\x8E\xA4";
             mic_w = 2;  // emoji occupies two columns
         }
         // Busy indicator: a row of 12 squares with a bright head sweeping back
