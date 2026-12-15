@@ -2154,6 +2154,7 @@ void draw_screen(TuiRef& r) {
                 // message, instead of showing raw markup.
                 for (const auto& l : render_md(m.text, main_w - 2))
                     lines.push_back(l);
+                lines.push_back("");  // gap so the divider doesn't butt against the recap
                 lines.push_back(div);
                 lines.push_back("");
             } else {
