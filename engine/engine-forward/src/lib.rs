@@ -3,6 +3,7 @@
 //! slices and writes into caller-provided buffers where it matters.
 
 pub mod attention;
+pub mod dflash2;
 
 /// Row-major matrix: `rows × cols`, data length rows*cols.
 #[derive(Debug, Clone)]
