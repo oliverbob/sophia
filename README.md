@@ -9,11 +9,11 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 <p align="center"><i>Democratizing Vibe-coding on general hardware</i></p>
 
 <p align="center">
-  <b>Sophia</b> is authored by <b>Bob Reyes</b> — the Sophia CLI tools (harness + terminal client) are released under a <a href="LICENSE-SOPHIA">separate license</a>.
+  <b>Sophia</b> is authored by <b>Bob Reyes</b> — the Sophia CLI tools (harness + terminal client) are released under the <a href="#licenses">Sophia license</a>.
 </p>
 
 <p align="center">
-| <a href="#about"><b>Why seppia</b></a> | <a href="#run-1m-context-in-60-seconds"><b>1M Context Quickstart</b></a> | <a href="#how-1m-context-fits-in-24-gib"><b>How 1M Fits in 24 GiB</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="#references--credits"><b>References</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
+| <a href="#about"><b>Why seppia</b></a> | <a href="#run-1m-context-in-60-seconds"><b>1M Context Quickstart</b></a> | <a href="#how-1m-context-fits-in-24-gib"><b>How 1M Fits in 24 GiB</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#build"><b>Build</b></a> | <a href="#references--credits"><b>References</b></a> | <a href="#licenses"><b>Enterprise &amp; Licenses</b></a> |
 </p>
 
 ---
@@ -45,7 +45,7 @@ This project is a **fork of seppia** with one direction of travel: push a **1,00
 Prebuilt Linux and Windows releases target RTX 3090 `sm_86`, RTX 4090 `sm_89`, and Blackwell `sm_120`/`sm_120a` (`cu134` with L2 cache hints + `cu128` fallback). Sibling project: [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 
 > [!IMPORTANT]
-> **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** in revenue/funding. Running `seppia` in production at **>= $1M**, offering a **hosted inference API**, or need **custom MoE / quantization kernels**?
+> **Commercial & Enterprise Licensing (`BUSL-1.1`):** Free for personal, academic, evaluation, and commercial use under **$1M** in revenue/funding. Running `seppia` in production at **>= $1M** or offering a **hosted inference API**?
 > **[Book a 15-min licensing call](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)** · **[enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)** · [Enterprise Licensing](ENTERPRISE.md) · [BUSL-1.1](LICENSE)
 
 <p align="center">
@@ -464,19 +464,23 @@ Docs: [Architecture Design](DESIGN.md) · [Module Map](docs/MODULES.md) · [Seal
 
 ---
 
-## License
+## Licenses
 
-`seppia` is licensed by **ScrapeGraphAI Inc. (Sfumato AI)** under the **[Business Source License 1.1](LICENSE)** (`BUSL-1.1`), converting automatically to **Apache-2.0** four years after each version's release date.
+This repository carries two licenses. The **Sophia license is the primary one** — it covers the vibe-coding tools (harness + terminal client) that are the point of this fork; the engine keeps the upstream **seppia** license.
 
-- **Free for personal, academic, non-production, and small-business use:** Individuals, accredited academic/non-profit researchers, non-production evaluation/benchmarking (for any organization), and solo operators or companies with **Total Finances < USD $1,000,000** (consolidated TTM/FY gross revenue, cumulative external funding, or annual operating budget) may use `seppia` in production free of charge — including embedded inside their own applications — with a **60-day grace period** if they grow past $1M.
-- **Commercial License required for:** Organizations with **Total Finances >= USD $1,000,000** using `seppia` in production, white-label/managed hosting on behalf of `>= $1M` entities, or standalone general-purpose hosted inference APIs competing with Sfumato AI.
-- **Sophia CLI tools are licensed separately:** the harness (`sophia_harness`, `tools/harness.cpp`) and the `sophia` terminal client (`sophia`, `tools/sophia_code.cpp`) are **not** part of the Seppia engine license. They are released under their own [Business Source License 1.1](LICENSE-SOPHIA) by **Bob Reyes | Datu Gyud**, with the same **$1M** Total-Finances threshold for free production use and automatic conversion to **Apache-2.0** after four years.
-- **Third-party notices & weights:** Vendored library licenses are documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Pretrained model weights (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `DFlash2`, community quants, etc.) are not covered by `seppia`'s license and remain subject to their respective upstream licenses.
-- **Contributing:** All external pull requests require signing the [Sfumato AI CLA](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+- **[Sophia License (BUSL-1.1)](LICENSE-SOPHIA)** — *primary.* The Sophia CLI tools: the `sophia` terminal client (`tools/sophia_code.cpp`) and the `sophia_harness` proxy (`tools/harness.cpp`). Released by **Bob Reyes | Datu Gyud** under the Business Source License 1.1, with the same **$1M** Total-Finances threshold for free production use and automatic conversion to **Apache-2.0** after four years.
+- **[seppia License (BUSL-1.1)](LICENSE)** — the `seppia` inference engine, licensed by **ScrapeGraphAI Inc. (Sfumato AI)** under the Business Source License 1.1, converting automatically to **Apache-2.0** four years after each version's release.
+
+Both are BUSL-1.1 and share the same terms:
+
+- **Free for personal, academic, non-production, and small-business use:** individuals, accredited academic/non-profit researchers, non-production evaluation/benchmarking (for any organization), and solo operators or companies with **Total Finances < USD $1,000,000** (consolidated TTM/FY gross revenue, cumulative external funding, or annual operating budget) may use the software in production free of charge — including embedded inside their own applications — with a **60-day grace period** if they grow past $1M.
+- **Commercial license required for:** organizations with **Total Finances >= USD $1,000,000** using the software in production, white-label/managed hosting on behalf of `>= $1M` entities, or standalone general-purpose hosted inference APIs competing with Sfumato AI.
+- **Third-party notices & weights:** vendored library licenses are documented in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). Pretrained model weights (`Qwen4-35B-A3B`, `Inkling-2-Mini`, `DFlash2`, community quants, etc.) are not covered by these licenses and remain subject to their respective upstream licenses.
+- **Contributing:** all external pull requests require signing the [Sfumato AI CLA](CLA.md) (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ### Commercial Licensing & Enterprise
 
-Running open LLMs or MoE models in production and need a commercial license, custom model/quantization kernels, or direct engineering support?
+Running open LLMs or MoE models in production and need a commercial license or direct engineering support?
 
 - **Email:** [enterprise@scrapegraphai.com](mailto:enterprise@scrapegraphai.com)
 - **Book a licensing call:** [calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license](https://calendly.com/lorenzo-padoan-scrapegraphai/sfumato-ai-license)
