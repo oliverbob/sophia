@@ -1110,7 +1110,6 @@ std::set<std::string> g_code_expanded;
 std::vector<std::pair<int, std::string>> g_code_toggles;
 // Each rendered code block's (first output-line index, height, key), so a click anywhere
 // inside the block can activate live-edit mode for it.
-std::vector<std::array<int, 2>> /*placeholder*/ g_code_block_dummy;
 struct CodeBlockRegion { int start; int height; std::string key; };
 std::vector<CodeBlockRegion> g_code_blocks;
 
@@ -1485,331 +1484,106 @@ static std::string seppia_repeat(const std::string& unit, int n) {
     for (int k = 0; k < n; ++k) r += unit; return r;
 }
 
-int run(const Config& cfg, const std::string& resume_path) {
-    struct sigaction sa_winch;
-    sigemptyset(&sa_winch.sa_mask);
-    sa_winch.sa_handler = on_winch;
-    sa_winch.sa_flags = 0;  // no SA_RESTART: a resize must interrupt read() so the loop repaints
-    sigaction(SIGWINCH, &sa_winch, nullptr);
-    sophon::style::set_color(true);
-    Tty tty;
-    if (!tty.ok) return repl(cfg, resume_path);  // fall back if raw mode fails
-    State st;
-    st.cfg = cfg;
-    std::error_code ec;
-    st.cwd = std::filesystem::current_path(ec).string();
-    const std::string home = home_dir();
-    if (st.cwd.rfind(home, 0) == 0) st.cwd = "~" + st.cwd.substr(home.size());
-    const std::string launch_cwd = st.cwd;  // fallback for tabs with no saved workspace
-    {
-        FILE* p = popen("git rev-parse --abbrev-ref HEAD 2>/dev/null", "r");
-        if (p) {
-            char b[128];
-            if (fgets(b, sizeof(b), p)) {
-                st.branch = trim(b);
-            }
-            pclose(p);
-        }
-    }
-    // --- sessions (tabs): load tabs.json, or a single --resume FILE, or start fresh ---
-    std::vector<Tab> tabs;
-    if (!resume_path.empty()) {
-        Tab t;  // legacy: one session file becomes one tab
-        std::ifstream f(resume_path);
-        json j;
-        if (f && (f >> j) && j.is_object() && j.contains("messages") && j["messages"].is_array()) {
-            t.history = j["messages"].get<std::vector<json>>();
-            for (const json& m : t.history) {
-                const std::string role = m.value("role", "?");
-                t.log.push_back(Msg{role == "user" ? "user" : "assistant",
-                                     m.value("content", std::string()), ""});
-            }
-            if (!t.log.empty()) t.title = t.log.front().text.substr(0, 40);
-        }
-        tabs.push_back(t);
-    } else {
-        tabs = load_tabs_json();
-    }
-    if (tabs.empty()) tabs.push_back(Tab{});
-    // Session numbering: a persisted monotonic counter drives the "Sophia Agent-<dir>-s<N>"
-    // identity. Backfill any tab lacking a number/tag (older tabs.json files).
-    int session_seq = load_tabs_seq();
-    if (session_seq <= 0) {
-        session_seq = 1;
-        for (const auto& t : tabs) session_seq = std::max(session_seq, t.session_num + 1);
-    }
-    for (auto& t : tabs) {
-        if (t.session_num <= 0) t.session_num = session_seq++;
-        if (t.session_tag.empty()) t.session_tag = rand_tag();
-    }
-    int active_tab = load_tabs_active();  // restore the previously-active tab
-    if (active_tab < 0 || active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
-    std::string title;
-    int scroll = 0;
-    // undo/redo snapshots of (log, history) taken before each prompt is sent
-    struct Snap {
-        std::vector<Msg> log;
-        std::vector<json> history;
-        int before = 0;  // log size when taken = index the next user message gets
-    };
-    std::vector<Snap> undo_stack, redo_stack;
-    // Composer undo/redo (Ctrl+Z / Ctrl+Shift+Z): snapshots of the draft text,
-    // caret, and paste chips. Independent of the message-level undo_stack above.
-    struct ComposerSnap {
-        std::string input;
-        std::size_t caret = 0;
-        std::vector<std::string> pastes;
-    };
-    std::vector<ComposerSnap> cundo, credoo;
-    auto composer_push_undo = [&]() {
-        cundo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
-        if (cundo.size() > 200) cundo.erase(cundo.begin());
-        credoo.clear();
-    };
-    auto composer_undo = [&]() {
-        if (cundo.empty()) return;
-        credoo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
-        const ComposerSnap s = cundo.back();
-        cundo.pop_back();
-        st.input = s.input;
-        st.caret = s.caret;
-        st.pastes = s.pastes;
-    };
-    auto composer_redo = [&]() {
-        if (credoo.empty()) return;
-        cundo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
-        const ComposerSnap s = credoo.back();
-        credoo.pop_back();
-        st.input = s.input;
-        st.caret = s.caret;
-        st.pastes = s.pastes;
-    };
-    auto composer_reset = [&]() {
-        cundo.clear();
-        credoo.clear();
-    };
-    // --- voice input (STT): mic toggle records, whisper transcribes, result lands at the caret ---
-    enum class MicMode { Idle, Recording, Transcribing };
-    MicMode mic_mode = MicMode::Idle;
-    long mic_pid = 0;
-    std::string mic_wav;
-    std::chrono::steady_clock::time_point mic_start;
-    int mic_hit_row = -1, mic_col0 = -1, mic_hit_col1 = -1;  // clickable region (set by draw)
+// TUI state types, hoisted to file scope so the TuiRef context below (and the
+// draw/submit helpers lifted out of run()) can reference them.
+struct Snap {
+    std::vector<Msg> log;
+    std::vector<json> history;
+    int before = 0;  // log size when taken = index the next user message gets
+};
+struct ComposerSnap {
+    std::string input;
+    std::size_t caret = 0;
+    std::vector<std::string> pastes;
+};
+enum class MicMode { Idle, Recording, Transcribing };
 
-    auto mic_stop_capture = [&]() {
-        if (mic_pid <= 0) return;
-        kill((pid_t)mic_pid, SIGINT);  // arecord finalizes the WAV on SIGINT
-        int status = 0;
-        for (int i = 0; i < 40; i++) {
-            if (waitpid((pid_t)mic_pid, &status, WNOHANG) == mic_pid) break;
-            usleep(25000);
-        }
-        kill((pid_t)mic_pid, SIGKILL);
-        waitpid((pid_t)mic_pid, &status, WNOHANG);
-        mic_pid = 0;
-    };
-    auto mic_toggle = [&]() {
-        if (mic_mode == MicMode::Idle) {
-            char tpl[] = "/tmp/sophia-mic-XXXXXX";
-            const int fd = mkstemp(tpl);
-            if (fd < 0) return;
-            close(fd);
-            mic_wav = std::string(tpl) + ".wav";
-            std::rename(tpl, mic_wav.c_str());
-            const pid_t pid = fork();
-            if (pid == 0) {
-                std::freopen("/dev/null", "w", stdout);
-                std::freopen("/dev/null", "w", stderr);
-                execlp("arecord", "arecord", "-q", "-f", "cd", "-t", "wav", mic_wav.c_str(),
-                        (char*)nullptr);
-                _exit(127);
-            }
-            if (pid < 0) {
-                unlink(mic_wav.c_str());
-                mic_wav.clear();
-                return;
-            }
-            mic_pid = pid;
-            mic_start = std::chrono::steady_clock::now();
-            mic_mode = MicMode::Recording;
-        } else if (mic_mode == MicMode::Recording) {
-            mic_stop_capture();
-            mic_mode = MicMode::Transcribing;
-            const std::string wav = mic_wav;
-            mic_wav.clear();
-            std::thread([wav]() {
-                const std::string text = whisper_transcribe(wav);
-                unlink(wav.c_str());
-                std::lock_guard<std::mutex> lk(g_mic_mtx);
-                g_mic_result = text;
-                g_mic_ready = true;
-            }).detach();
-        }
-        // Transcribing: ignore further clicks until the result lands
-    };
-    {
-        const Tab& t = tabs[active_tab];
-        title = t.title;
-        st.history = t.history;
-        st.log = t.log;
-        st.contexts = t.contexts;
-        st.input = t.input;
-        st.caret = t.caret;
-        st.pastes = t.pastes;
-        scroll = t.scroll;
-        st.plan_mode = t.plan_mode;
-        st.ctx_tokens = t.ctx_tokens;
-        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
-    }
-    auto stash_current = [&]() {
-        Tab& t = tabs[active_tab];
-        t.title = title;
-        t.history = st.history;
-        t.log = st.log;
-        t.contexts = st.contexts;
-        t.input = st.input;
-        t.caret = st.caret;
-        t.pastes = st.pastes;
-        t.scroll = scroll;
-        t.plan_mode = st.plan_mode;
-        t.ctx_tokens = st.ctx_tokens;
-        t.cwd = st.cwd;
-    };
-    auto load_active = [&]() {
-        const Tab& t = tabs[active_tab];
-        title = t.title;
-        st.history = t.history;
-        st.log = t.log;
-        st.contexts = t.contexts;
-        st.input = t.input;
-        st.caret = t.caret;
-        st.pastes = t.pastes;
-        scroll = t.scroll;
-        st.plan_mode = t.plan_mode;
-        st.ctx_tokens = t.ctx_tokens;
-        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
-        composer_reset();  // fresh composer undo history for the newly-loaded tab
-    };
-    auto switch_tab = [&](int i) {
-        if (i == active_tab || i < 0 || i >= (int)tabs.size()) return;
-        stash_current();
-        active_tab = i;
-        load_active();
-        undo_stack.clear();
-        redo_stack.clear();
-    };
-    auto new_tab = [&]() {
-        stash_current();
-        Tab t;
-        t.session_num = session_seq++;
-        t.session_tag = rand_tag();
-        tabs.push_back(t);
-        active_tab = (int)tabs.size() - 1;
-        load_active();
-        undo_stack.clear();
-        redo_stack.clear();
-        g_session_epoch.fetch_add(1);
-    };
-    auto close_tab = [&](int i) {
-        if (i < 0 || i >= (int)tabs.size()) return;
-        tabs.erase(tabs.begin() + i);
-        if (tabs.empty()) {
-            Tab t;
-            t.session_num = session_seq++;
-            t.session_tag = rand_tag();
-            tabs.push_back(t);
-            active_tab = 0;
-        } else if (i == active_tab) {
-            if (active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
-        } else if (i < active_tab) {
-            --active_tab;
-        }
-        load_active();
-        g_session_epoch.fetch_add(1);
-    };
-    std::vector<std::array<int, 3>> tab_hits;   // (start col, end col, tab idx) on the tab bar
-    std::vector<std::array<int, 3>> close_hits; // (start col, end col, tab idx) for × close buttons
-    int plus_col = 0;                           // visible column of the "+" new-tab button
-    bool ctx_open = false;                    // tab context menu open
-    int ctx_tab = -1;                         // tab the context menu targets
-    int ctx_sel = 0;                          // selected context menu item
-    bool renaming = false;                    // tab rename mode active
-    std::string rename_buf;                   // in-progress rename text
-    int rename_idx = -1;                      // tab being renamed
-    int ctx_menu_x = 1;                       // left column of the context menu
-    int ctx_menu_w = 17;                      // width of the context menu
-    // Execute a context-menu item for ctx_tab.
-    auto run_ctx_item = [&](int idx) {
-        if (idx == 0) {
-            new_tab();
-        } else if (idx == 1) {
-            if (ctx_tab >= 0 && ctx_tab < (int)tabs.size()) {
-                renaming = true;
-                rename_idx = ctx_tab;
-                rename_buf = tabs[(size_t)ctx_tab].title;
-            }
-        } else if (idx == 2) {
-            if (ctx_tab >= 0 && ctx_tab < (int)tabs.size())
-                copy_to_clipboard(tabs[(size_t)ctx_tab].id);
-        } else if (idx == 3) {
-            if (ctx_tab >= 0) close_tab(ctx_tab);
-        }
-    };
-    std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
-    std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
-    std::vector<std::pair<int, int>> user_rows;     // (screen row, msg idx) of sent user messages
-    std::vector<std::pair<int, std::string>> code_rows;  // (screen row, block key) of code-view toggles
-    // copy-button hit regions: {screen row, col start, col end, msg idx} of the "[ copy ]" pill
-    std::vector<std::array<int, 4>> copy_rows;
-    int copied_msg = -1;  // msg idx whose pill shows the "✓ copied" tick
-    std::chrono::steady_clock::time_point copied_tp{};
-    bool copied_attach = false;  // attachment pill shows the "✓ copied" tick
-    std::chrono::steady_clock::time_point copied_attach_tp{};
-    std::vector<std::array<int, 5>> attach_rows;  // {row, col0, col1, msg idx, kind}
-    std::vector<ClickLink> link_rows;  // clickable links (URLs / file paths) mapped to screen
-    int jump_row = -1;                             // row of the "Jump to latest" button (-1 = hidden)
-    bool palette = false;
-    int pal_sel = 0;
-    bool slash_open = false;       // '/' command menu floating above the composer
-    int slash_sel = 0;             // highlighted menu row
-    std::vector<std::pair<std::string, std::string>> slash_matches;  // filtered commands
-    bool slash_dismissed = false;  // Esc closes the menu until the input changes again
-    std::string slash_dismissed_on;  // input text at dismissal
-    bool sidebar_on = true;          // /sidebar toggles the right sidebar
-    bool settings_open = false;      // /settings overlay
-    int settings_sel = 0;            // highlighted settings row
-    bool settings_add = false;       // inline "add context path" input
-    std::string settings_add_buf;
-    // interactive model picker (/models): search + recents + server models
-    bool model_picker_open = false;
-    std::string mp_query;                 // live search text
-    std::vector<std::string> mp_available;  // ids fetched from /v1/models
-    std::vector<std::string> mp_ids;      // filtered, ordered ids to show
-    std::vector<bool> mp_ids_recent;      // parallel: id came from recents
-    std::vector<std::string> mp_rows;     // "H:label" header or "M:<id>" row
-    std::vector<int> mp_row_idx;          // parallel: index into mp_ids, or -1 for headers
-    int mp_sel = 0;                       // highlighted index into mp_ids
-    bool msg_menu_open = false;      // per-message action menu
-    int msg_menu_msg = -1;           // log index of the target message
-    int msg_menu_sel = 0;            // highlighted menu item
-    int msg_menu_x = 0, msg_menu_y = 0;
-    bool mention_open = false;       // '@' file picker floating above the composer
-    int mention_sel = 0;             // highlighted picker row
-    std::vector<std::string> mention_cands;  // filtered candidate paths
-    bool mention_dismissed = false;  // Esc closes the picker until the token changes
-    std::string mention_dismissed_on;  // token text at dismissal
-    bool quit = false;
-    std::string busy_status;  // live agent activity for the footer: "Thinking…", "Processing…", "Writing…"
-    bool stream_agent = false;    // true while the in-flight stream is the /v1/agent loop
-    std::string stream_expanded;  // submitted prompt (for ctx accounting on finalize)
-    std::chrono::steady_clock::time_point stream_t0;
-    std::thread stream_worker;    // blocking curl/SSE reader; joined on done / exit
-    std::string stream_tab_id;    // id of the tab that owns the in-flight stream ("" = none)
-    std::vector<std::string> prompt_hist;  // previously submitted prompts (up/down recall)
-    int hist_idx = -1;                     // -1 = not navigating history
-    std::string hist_draft;                // unsent draft saved while navigating
-    auto last_draw = std::chrono::steady_clock::now();
-    Size sz = term_size();
+// Reference view over run()'s mutable state. run() keeps its own declarations;
+// this lets the extracted draw/submit helpers operate on the same objects
+// without copying. Constructed once per run() via designated initializers.
+struct TuiRef {
+    State& st;
+    std::vector<Tab>& tabs;
+    int& session_seq;
+    int& active_tab;
+    std::string& title;
+    int& scroll;
+    std::vector<Snap>& undo_stack;
+    std::vector<Snap>& redo_stack;
+    std::vector<ComposerSnap>& cundo;
+    std::vector<ComposerSnap>& credoo;
+    MicMode& mic_mode;
+    long& mic_pid;
+    std::string& mic_wav;
+    std::chrono::steady_clock::time_point& mic_start;
+    int& mic_hit_row;
+    int& mic_col0;
+    int& mic_hit_col1;
+    std::vector<std::array<int, 3>>& tab_hits;
+    std::vector<std::array<int, 3>>& close_hits;
+    int& plus_col;
+    bool& ctx_open;
+    int& ctx_tab;
+    int& ctx_sel;
+    bool& renaming;
+    std::string& rename_buf;
+    int& rename_idx;
+    int& ctx_menu_x;
+    int& ctx_menu_w;
+    std::vector<std::pair<int, int>>& thought_rows;
+    std::vector<std::pair<int, int>>& activity_rows;
+    std::vector<std::pair<int, int>>& user_rows;
+    std::vector<std::pair<int, std::string>>& code_rows;
+    std::vector<std::array<int, 4>>& copy_rows;
+    std::vector<std::array<int, 5>>& attach_rows;
+    std::vector<ClickLink>& link_rows;
+    int& copied_msg;
+    std::chrono::steady_clock::time_point& copied_tp;
+    bool& copied_attach;
+    std::chrono::steady_clock::time_point& copied_attach_tp;
+    int& jump_row;
+    bool& palette;
+    int& pal_sel;
+    bool& slash_open;
+    int& slash_sel;
+    std::vector<std::pair<std::string, std::string>>& slash_matches;
+    bool& slash_dismissed;
+    std::string& slash_dismissed_on;
+    bool& sidebar_on;
+    bool& settings_open;
+    int& settings_sel;
+    bool& settings_add;
+    std::string& settings_add_buf;
+    bool& model_picker_open;
+    std::string& mp_query;
+    std::vector<std::string>& mp_available;
+    std::vector<std::string>& mp_ids;
+    std::vector<bool>& mp_ids_recent;
+    std::vector<std::string>& mp_rows;
+    std::vector<int>& mp_row_idx;
+    int& mp_sel;
+    bool& msg_menu_open;
+    int& msg_menu_msg;
+    int& msg_menu_sel;
+    int& msg_menu_x;
+    int& msg_menu_y;
+    bool& mention_open;
+    int& mention_sel;
+    std::vector<std::string>& mention_cands;
+    bool& mention_dismissed;
+    std::string& mention_dismissed_on;
+    bool& quit;
+    std::string& busy_status;
+    bool& stream_agent;
+    std::string& stream_expanded;
+    std::chrono::steady_clock::time_point& stream_t0;
+    std::thread& stream_worker;
+    std::string& stream_tab_id;
+    std::vector<std::string>& prompt_hist;
+    int& hist_idx;
+    std::string& hist_draft;
+    Size& sz;
+};
 
     const std::vector<std::pair<std::string, std::string>> pal_cmds = {
         {"new session", "new"},     {"/help", "help"},
@@ -1821,66 +1595,88 @@ int run(const Config& cfg, const std::string& resume_path) {
         {"/exit", "exit"},
     };
 
-    // '/' menu entries: {command, description}. The menu opens whenever the
-    // composer starts with '/' and narrows as you type (opencode style).
-    const std::vector<std::pair<std::string, std::string>> slash_cmds = {
-        {"compact", "summarize the conversation into a recap"},
-        {"models", "list models the server offers"},
-        {"model", "switch the active model"},
-        {"connect", "check or change the server connection"},
-        {"webui", "open the web UI in a browser"},
-        {"status", "server and KV cache status"},
-        {"clear", "clear this conversation"},
-        {"mode", "toggle plan / build mode"},
-        {"undo", "undo the last exchange"},
-        {"redo", "redo an undone exchange"},
-        {"rename", "rename this session"},
-        {"share", "copy the transcript to the clipboard"},
-        {"editor", "edit the prompt in $EDITOR"},
-        {"history", "list saved sessions"},
-        {"sidebar", "show or hide the sidebar"},
-        {"skills", "list loaded skills"},
-        {"add", "add a file or directory to context"},
-        {"save", "save the session to a file"},
-        {"settings", "open the settings overlay"},
-        {"new", "open a new session tab"},
-        {"help", "show all commands"},
-        {"exit", "quit sophia"},
-    };
-
-    auto to_lower = [](std::string s) {
-        for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32;
-        return s;
-    };
-    // prefix matches first, then substring matches; empty query keeps master order
-    auto slash_filter = [&](const std::string& query) {
-        std::vector<std::pair<std::string, std::string>> out;
-        const std::string q = to_lower(query);
-        for (int pass = 0; pass < 2; ++pass) {
-            for (const auto& e : slash_cmds) {
-                const std::string name = to_lower(e.first);
-                const bool hit = q.empty()
-                                    ? pass == 0
-                                    : pass == 0 ? name.rfind(q, 0) == 0
-                                                          : name.find(q) != std::string::npos;
-                if (hit) out.push_back(e);
-            }
-        }
-        return out;
-    };
-    // recompute the menu from the composer contents; runs every tick before draw
-    auto sync_slash = [&]() {
-        if (slash_dismissed && st.input != slash_dismissed_on) slash_dismissed = false;
-        slash_open = !slash_dismissed && st.caret >= 1 && !st.input.empty() &&
-                     st.input[0] == '/' && st.input.find(' ') == std::string::npos;
-        if (slash_open) {
-            slash_matches = slash_filter(st.input.substr(1, st.caret - 1));
-            if (slash_sel >= (int)slash_matches.size()) slash_sel = 0;
-        }
-    };
-    // floating box anchored above the composer: full composer width with the
-    // same left ┃ bar as the composer, so it reads as an extension of the input
-    // panel; `bottom` is the row of the menu's bottom border (just above the composer)
+void draw_screen(TuiRef& r) {
+    auto& st = r.st;
+    auto& tabs = r.tabs;
+    auto& session_seq = r.session_seq;
+    auto& active_tab = r.active_tab;
+    auto& title = r.title;
+    auto& scroll = r.scroll;
+    auto& undo_stack = r.undo_stack;
+    auto& redo_stack = r.redo_stack;
+    auto& cundo = r.cundo;
+    auto& credoo = r.credoo;
+    auto& mic_mode = r.mic_mode;
+    auto& mic_pid = r.mic_pid;
+    auto& mic_wav = r.mic_wav;
+    auto& mic_start = r.mic_start;
+    auto& mic_hit_row = r.mic_hit_row;
+    auto& mic_col0 = r.mic_col0;
+    auto& mic_hit_col1 = r.mic_hit_col1;
+    auto& tab_hits = r.tab_hits;
+    auto& close_hits = r.close_hits;
+    auto& plus_col = r.plus_col;
+    auto& ctx_open = r.ctx_open;
+    auto& ctx_tab = r.ctx_tab;
+    auto& ctx_sel = r.ctx_sel;
+    auto& renaming = r.renaming;
+    auto& rename_buf = r.rename_buf;
+    auto& rename_idx = r.rename_idx;
+    auto& ctx_menu_x = r.ctx_menu_x;
+    auto& ctx_menu_w = r.ctx_menu_w;
+    auto& thought_rows = r.thought_rows;
+    auto& activity_rows = r.activity_rows;
+    auto& user_rows = r.user_rows;
+    auto& code_rows = r.code_rows;
+    auto& copy_rows = r.copy_rows;
+    auto& attach_rows = r.attach_rows;
+    auto& link_rows = r.link_rows;
+    auto& copied_msg = r.copied_msg;
+    auto& copied_tp = r.copied_tp;
+    auto& copied_attach = r.copied_attach;
+    auto& copied_attach_tp = r.copied_attach_tp;
+    auto& jump_row = r.jump_row;
+    auto& palette = r.palette;
+    auto& pal_sel = r.pal_sel;
+    auto& slash_open = r.slash_open;
+    auto& slash_sel = r.slash_sel;
+    auto& slash_matches = r.slash_matches;
+    auto& slash_dismissed = r.slash_dismissed;
+    auto& slash_dismissed_on = r.slash_dismissed_on;
+    auto& sidebar_on = r.sidebar_on;
+    auto& settings_open = r.settings_open;
+    auto& settings_sel = r.settings_sel;
+    auto& settings_add = r.settings_add;
+    auto& settings_add_buf = r.settings_add_buf;
+    auto& model_picker_open = r.model_picker_open;
+    auto& mp_query = r.mp_query;
+    auto& mp_available = r.mp_available;
+    auto& mp_ids = r.mp_ids;
+    auto& mp_ids_recent = r.mp_ids_recent;
+    auto& mp_rows = r.mp_rows;
+    auto& mp_row_idx = r.mp_row_idx;
+    auto& mp_sel = r.mp_sel;
+    auto& msg_menu_open = r.msg_menu_open;
+    auto& msg_menu_msg = r.msg_menu_msg;
+    auto& msg_menu_sel = r.msg_menu_sel;
+    auto& msg_menu_x = r.msg_menu_x;
+    auto& msg_menu_y = r.msg_menu_y;
+    auto& mention_open = r.mention_open;
+    auto& mention_sel = r.mention_sel;
+    auto& mention_cands = r.mention_cands;
+    auto& mention_dismissed = r.mention_dismissed;
+    auto& mention_dismissed_on = r.mention_dismissed_on;
+    auto& quit = r.quit;
+    auto& busy_status = r.busy_status;
+    auto& stream_agent = r.stream_agent;
+    auto& stream_expanded = r.stream_expanded;
+    auto& stream_t0 = r.stream_t0;
+    auto& stream_worker = r.stream_worker;
+    auto& stream_tab_id = r.stream_tab_id;
+    auto& prompt_hist = r.prompt_hist;
+    auto& hist_idx = r.hist_idx;
+    auto& hist_draft = r.hist_draft;
+    auto& sz = r.sz;
     auto draw_slash_menu = [&](std::string& o, int bottom, int left, int width) {
         if (!slash_open || width < 6) return;
         int rows = slash_matches.empty() ? 1 : (int)slash_matches.size();
@@ -1917,122 +1713,6 @@ int run(const Config& cfg, const std::string& resume_path) {
         }
         o += "\033[" + std::to_string(bottom) + ";" + std::to_string(left) + "H" + bar;
     };
-
-    // '@' file picker: the token under the caret, when it starts with '@'
-    auto mention_token = [&]() -> std::string {
-        std::size_t start = st.input.find_last_of(" \n", st.caret > 0 ? st.caret - 1 : 0);
-        start = (start == std::string::npos) ? 0 : start + 1;
-        if (st.caret < start) return "";
-        const std::string tok = st.input.substr(start, st.caret - start);
-        return (!tok.empty() && tok[0] == '@') ? tok : std::string();
-    };
-    // candidates for the query typed after '@': shallow listing when the query
-    // contains '/', otherwise a capped recursive walk of the cwd
-    auto mention_filter = [&](const std::string& query) {
-        std::vector<std::pair<std::string, std::string>> cands;  // {display path, basename}
-        std::error_code ec;
-        const std::size_t sl = query.rfind('/');
-        if (sl != std::string::npos) {
-            const std::string dir = query.substr(0, sl + 1);
-            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
-                if (ec) break;
-                const std::string nm = e.path().filename().string();
-                cands.push_back({dir + nm + (e.is_directory() ? "/" : ""), nm});
-            }
-        } else {
-            static const char* k_skip[] = {".git",    "node_modules", "build",      "dist",
-                                           "target",  "__pycache__",  ".venv",      "venv",
-                                           ".tox",    ".mypy_cache",  ".pytest_cache", "coverage",
-                                           ".next",   "vendor",       "third_party"};
-            std::filesystem::recursive_directory_iterator rit(".", ec), end;
-            int visited = 0;
-            for (; rit != end; rit.increment(ec)) {
-                if (++visited > 6000) break;
-                bool skip = false;
-                for (const auto& part : rit->path()) {
-                    const std::string pn = part.string();
-                    for (const char* s : k_skip)
-                        if (pn == s) {
-                            skip = true;
-                            break;
-                        }
-                    if (skip) break;
-                }
-                if (skip) {
-                    if (rit->is_directory(ec)) rit.pop();  // don't descend into junk
-                    continue;
-                }
-                const bool isdir = rit->is_directory(ec);
-                if (!isdir && !rit->is_regular_file(ec)) continue;
-                std::string rel = rit->path().string();  // "./x/y"
-                if (rel.size() > 2) rel = rel.substr(2);
-                cands.push_back({rel + (isdir ? "/" : ""), rit->path().filename().string()});
-                if (cands.size() > 6000) break;
-            }
-        }
-        // rank: basename prefix > basename substring > path substring > fuzzy
-        const std::string q = to_lower(query);
-        const auto fuzzy = [&q](const std::string& s) {
-            if (q.size() < 2) return false;  // single chars: substring rank suffices
-            std::size_t i = 0;
-            for (char c : s)
-                if (i < q.size() && c == q[i]) ++i;
-            return i == q.size();
-        };
-        std::vector<std::pair<int, std::string>> ranked;
-        for (const auto& c : cands) {
-            const std::string bn = to_lower(c.second);
-            int r;
-            if (q.empty()) r = 2;
-            else if (bn.rfind(q, 0) == 0) r = 0;
-            else if (bn.find(q) != std::string::npos) r = 1;
-            else if (to_lower(c.first).find(q) != std::string::npos) r = 1;
-            else if (fuzzy(bn)) r = 2;
-            else continue;
-            ranked.push_back({r, c.first});
-        }
-        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
-            if (a.first != b.first) return a.first < b.first;
-            return a.second.size() < b.second.size();
-        });
-        std::vector<std::string> out;
-        for (std::size_t i = 0; i < ranked.size() && i < 12; ++i) out.push_back(ranked[i].second);
-        return out;
-    };
-    // recompute the picker from the composer contents; runs every tick before draw
-    auto sync_mention = [&]() {
-        const std::string tok = mention_token();
-        if (tok.empty()) {
-            mention_open = false;
-            mention_cands.clear();
-            return;
-        }
-        if (mention_dismissed && tok == mention_dismissed_on) {
-            mention_open = false;
-            return;
-        }
-        mention_dismissed = false;
-        mention_open = true;
-        mention_cands = mention_filter(tok.substr(1));
-        if (mention_sel >= (int)mention_cands.size()) mention_sel = 0;
-    };
-    // replace the '@token' with the chosen path; directories stay open for more
-    auto mention_insert = [&](const std::string& path) {
-        const std::string tok = mention_token();
-        const std::size_t start = st.caret - tok.size();
-        const bool is_dir = !path.empty() && path.back() == '/';
-        const std::string ins = is_dir ? "@" + path : "@" + path + " ";
-        composer_push_undo();
-        st.input.replace(start, tok.size(), ins);
-        st.caret = start + ins.size();
-        if (!is_dir) {
-            mention_dismissed = true;
-            mention_dismissed_on = "@" + path;
-            mention_open = false;
-            mention_cands.clear();
-        }
-    };
-    // floating '@' picker box, same style as the slash menu
     auto draw_mention_menu = [&](std::string& o, int bottom, int left, int width) {
         if (!mention_open || width < 6) return;
         int rows = mention_cands.empty() ? 1 : (int)mention_cands.size();
@@ -2070,7 +1750,6 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[" + std::to_string(bottom) + ";" + std::to_string(left) + "H" + bar;
     };
 
-    auto draw = [&]() {
         const int W = sz.w, H = sz.h;
         const long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch())
@@ -2924,7 +2603,506 @@ int run(const Config& cfg, const std::string& resume_path) {
         o += "\033[" + std::to_string(composer_top + 1 + cl) + ";" +
              std::to_string(4 + caret_col) + "H";
         write(STDOUT_FILENO, o.data(), o.size());
+    }
+
+int run(const Config& cfg, const std::string& resume_path) {
+    struct sigaction sa_winch;
+    sigemptyset(&sa_winch.sa_mask);
+    sa_winch.sa_handler = on_winch;
+    sa_winch.sa_flags = 0;  // no SA_RESTART: a resize must interrupt read() so the loop repaints
+    sigaction(SIGWINCH, &sa_winch, nullptr);
+    sophon::style::set_color(true);
+    Tty tty;
+    if (!tty.ok) return repl(cfg, resume_path);  // fall back if raw mode fails
+    State st;
+    st.cfg = cfg;
+    std::error_code ec;
+    st.cwd = std::filesystem::current_path(ec).string();
+    const std::string home = home_dir();
+    if (st.cwd.rfind(home, 0) == 0) st.cwd = "~" + st.cwd.substr(home.size());
+    const std::string launch_cwd = st.cwd;  // fallback for tabs with no saved workspace
+    {
+        FILE* p = popen("git rev-parse --abbrev-ref HEAD 2>/dev/null", "r");
+        if (p) {
+            char b[128];
+            if (fgets(b, sizeof(b), p)) {
+                st.branch = trim(b);
+            }
+            pclose(p);
+        }
+    }
+    // --- sessions (tabs): load tabs.json, or a single --resume FILE, or start fresh ---
+    std::vector<Tab> tabs;
+    if (!resume_path.empty()) {
+        Tab t;  // legacy: one session file becomes one tab
+        std::ifstream f(resume_path);
+        json j;
+        if (f && (f >> j) && j.is_object() && j.contains("messages") && j["messages"].is_array()) {
+            t.history = j["messages"].get<std::vector<json>>();
+            for (const json& m : t.history) {
+                const std::string role = m.value("role", "?");
+                t.log.push_back(Msg{role == "user" ? "user" : "assistant",
+                                     m.value("content", std::string()), ""});
+            }
+            if (!t.log.empty()) t.title = t.log.front().text.substr(0, 40);
+        }
+        tabs.push_back(t);
+    } else {
+        tabs = load_tabs_json();
+    }
+    if (tabs.empty()) tabs.push_back(Tab{});
+    // Session numbering: a persisted monotonic counter drives the "Sophia Agent-<dir>-s<N>"
+    // identity. Backfill any tab lacking a number/tag (older tabs.json files).
+    int session_seq = load_tabs_seq();
+    if (session_seq <= 0) {
+        session_seq = 1;
+        for (const auto& t : tabs) session_seq = std::max(session_seq, t.session_num + 1);
+    }
+    for (auto& t : tabs) {
+        if (t.session_num <= 0) t.session_num = session_seq++;
+        if (t.session_tag.empty()) t.session_tag = rand_tag();
+    }
+    int active_tab = load_tabs_active();  // restore the previously-active tab
+    if (active_tab < 0 || active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
+    std::string title;
+    int scroll = 0;
+    // undo/redo snapshots of (log, history) taken before each prompt is sent
+    std::vector<Snap> undo_stack, redo_stack;
+    // Composer undo/redo (Ctrl+Z / Ctrl+Shift+Z): snapshots of the draft text,
+    // caret, and paste chips. Independent of the message-level undo_stack above.
+    std::vector<ComposerSnap> cundo, credoo;
+    auto composer_push_undo = [&]() {
+        cundo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
+        if (cundo.size() > 200) cundo.erase(cundo.begin());
+        credoo.clear();
     };
+    auto composer_undo = [&]() {
+        if (cundo.empty()) return;
+        credoo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
+        const ComposerSnap s = cundo.back();
+        cundo.pop_back();
+        st.input = s.input;
+        st.caret = s.caret;
+        st.pastes = s.pastes;
+    };
+    auto composer_redo = [&]() {
+        if (credoo.empty()) return;
+        cundo.push_back(ComposerSnap{st.input, st.caret, st.pastes});
+        const ComposerSnap s = credoo.back();
+        credoo.pop_back();
+        st.input = s.input;
+        st.caret = s.caret;
+        st.pastes = s.pastes;
+    };
+    auto composer_reset = [&]() {
+        cundo.clear();
+        credoo.clear();
+    };
+    // --- voice input (STT): mic toggle records, whisper transcribes, result lands at the caret ---
+    MicMode mic_mode = MicMode::Idle;
+    long mic_pid = 0;
+    std::string mic_wav;
+    std::chrono::steady_clock::time_point mic_start;
+    int mic_hit_row = -1, mic_col0 = -1, mic_hit_col1 = -1;  // clickable region (set by draw)
+
+    auto mic_stop_capture = [&]() {
+        if (mic_pid <= 0) return;
+        kill((pid_t)mic_pid, SIGINT);  // arecord finalizes the WAV on SIGINT
+        int status = 0;
+        for (int i = 0; i < 40; i++) {
+            if (waitpid((pid_t)mic_pid, &status, WNOHANG) == mic_pid) break;
+            usleep(25000);
+        }
+        kill((pid_t)mic_pid, SIGKILL);
+        waitpid((pid_t)mic_pid, &status, WNOHANG);
+        mic_pid = 0;
+    };
+    auto mic_toggle = [&]() {
+        if (mic_mode == MicMode::Idle) {
+            char tpl[] = "/tmp/sophia-mic-XXXXXX";
+            const int fd = mkstemp(tpl);
+            if (fd < 0) return;
+            close(fd);
+            mic_wav = std::string(tpl) + ".wav";
+            std::rename(tpl, mic_wav.c_str());
+            const pid_t pid = fork();
+            if (pid == 0) {
+                std::freopen("/dev/null", "w", stdout);
+                std::freopen("/dev/null", "w", stderr);
+                execlp("arecord", "arecord", "-q", "-f", "cd", "-t", "wav", mic_wav.c_str(),
+                        (char*)nullptr);
+                _exit(127);
+            }
+            if (pid < 0) {
+                unlink(mic_wav.c_str());
+                mic_wav.clear();
+                return;
+            }
+            mic_pid = pid;
+            mic_start = std::chrono::steady_clock::now();
+            mic_mode = MicMode::Recording;
+        } else if (mic_mode == MicMode::Recording) {
+            mic_stop_capture();
+            mic_mode = MicMode::Transcribing;
+            const std::string wav = mic_wav;
+            mic_wav.clear();
+            std::thread([wav]() {
+                const std::string text = whisper_transcribe(wav);
+                unlink(wav.c_str());
+                std::lock_guard<std::mutex> lk(g_mic_mtx);
+                g_mic_result = text;
+                g_mic_ready = true;
+            }).detach();
+        }
+        // Transcribing: ignore further clicks until the result lands
+    };
+    {
+        const Tab& t = tabs[active_tab];
+        title = t.title;
+        st.history = t.history;
+        st.log = t.log;
+        st.contexts = t.contexts;
+        st.input = t.input;
+        st.caret = t.caret;
+        st.pastes = t.pastes;
+        scroll = t.scroll;
+        st.plan_mode = t.plan_mode;
+        st.ctx_tokens = t.ctx_tokens;
+        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
+    }
+    auto stash_current = [&]() {
+        Tab& t = tabs[active_tab];
+        t.title = title;
+        t.history = st.history;
+        t.log = st.log;
+        t.contexts = st.contexts;
+        t.input = st.input;
+        t.caret = st.caret;
+        t.pastes = st.pastes;
+        t.scroll = scroll;
+        t.plan_mode = st.plan_mode;
+        t.ctx_tokens = st.ctx_tokens;
+        t.cwd = st.cwd;
+    };
+    auto load_active = [&]() {
+        const Tab& t = tabs[active_tab];
+        title = t.title;
+        st.history = t.history;
+        st.log = t.log;
+        st.contexts = t.contexts;
+        st.input = t.input;
+        st.caret = t.caret;
+        st.pastes = t.pastes;
+        scroll = t.scroll;
+        st.plan_mode = t.plan_mode;
+        st.ctx_tokens = t.ctx_tokens;
+        st.cwd = t.cwd.empty() ? launch_cwd : t.cwd;
+        composer_reset();  // fresh composer undo history for the newly-loaded tab
+    };
+    auto switch_tab = [&](int i) {
+        if (i == active_tab || i < 0 || i >= (int)tabs.size()) return;
+        stash_current();
+        active_tab = i;
+        load_active();
+        undo_stack.clear();
+        redo_stack.clear();
+    };
+    auto new_tab = [&]() {
+        stash_current();
+        Tab t;
+        t.session_num = session_seq++;
+        t.session_tag = rand_tag();
+        tabs.push_back(t);
+        active_tab = (int)tabs.size() - 1;
+        load_active();
+        undo_stack.clear();
+        redo_stack.clear();
+        g_session_epoch.fetch_add(1);
+    };
+    auto close_tab = [&](int i) {
+        if (i < 0 || i >= (int)tabs.size()) return;
+        tabs.erase(tabs.begin() + i);
+        if (tabs.empty()) {
+            Tab t;
+            t.session_num = session_seq++;
+            t.session_tag = rand_tag();
+            tabs.push_back(t);
+            active_tab = 0;
+        } else if (i == active_tab) {
+            if (active_tab >= (int)tabs.size()) active_tab = (int)tabs.size() - 1;
+        } else if (i < active_tab) {
+            --active_tab;
+        }
+        load_active();
+        g_session_epoch.fetch_add(1);
+    };
+    std::vector<std::array<int, 3>> tab_hits;   // (start col, end col, tab idx) on the tab bar
+    std::vector<std::array<int, 3>> close_hits; // (start col, end col, tab idx) for × close buttons
+    int plus_col = 0;                           // visible column of the "+" new-tab button
+    bool ctx_open = false;                    // tab context menu open
+    int ctx_tab = -1;                         // tab the context menu targets
+    int ctx_sel = 0;                          // selected context menu item
+    bool renaming = false;                    // tab rename mode active
+    std::string rename_buf;                   // in-progress rename text
+    int rename_idx = -1;                      // tab being renamed
+    int ctx_menu_x = 1;                       // left column of the context menu
+    int ctx_menu_w = 17;                      // width of the context menu
+    // Execute a context-menu item for ctx_tab.
+    auto run_ctx_item = [&](int idx) {
+        if (idx == 0) {
+            new_tab();
+        } else if (idx == 1) {
+            if (ctx_tab >= 0 && ctx_tab < (int)tabs.size()) {
+                renaming = true;
+                rename_idx = ctx_tab;
+                rename_buf = tabs[(size_t)ctx_tab].title;
+            }
+        } else if (idx == 2) {
+            if (ctx_tab >= 0 && ctx_tab < (int)tabs.size())
+                copy_to_clipboard(tabs[(size_t)ctx_tab].id);
+        } else if (idx == 3) {
+            if (ctx_tab >= 0) close_tab(ctx_tab);
+        }
+    };
+    std::vector<std::pair<int, int>> thought_rows;  // (screen row, msg idx) of visible "Thought" headers
+    std::vector<std::pair<int, int>> activity_rows; // (screen row, msg idx) of visible activity summaries
+    std::vector<std::pair<int, int>> user_rows;     // (screen row, msg idx) of sent user messages
+    std::vector<std::pair<int, std::string>> code_rows;  // (screen row, block key) of code-view toggles
+    // copy-button hit regions: {screen row, col start, col end, msg idx} of the "[ copy ]" pill
+    std::vector<std::array<int, 4>> copy_rows;
+    int copied_msg = -1;  // msg idx whose pill shows the "✓ copied" tick
+    std::chrono::steady_clock::time_point copied_tp{};
+    bool copied_attach = false;  // attachment pill shows the "✓ copied" tick
+    std::chrono::steady_clock::time_point copied_attach_tp{};
+    std::vector<std::array<int, 5>> attach_rows;  // {row, col0, col1, msg idx, kind}
+    std::vector<ClickLink> link_rows;  // clickable links (URLs / file paths) mapped to screen
+    int jump_row = -1;                             // row of the "Jump to latest" button (-1 = hidden)
+    bool palette = false;
+    int pal_sel = 0;
+    bool slash_open = false;       // '/' command menu floating above the composer
+    int slash_sel = 0;             // highlighted menu row
+    std::vector<std::pair<std::string, std::string>> slash_matches;  // filtered commands
+    bool slash_dismissed = false;  // Esc closes the menu until the input changes again
+    std::string slash_dismissed_on;  // input text at dismissal
+    bool sidebar_on = true;          // /sidebar toggles the right sidebar
+    bool settings_open = false;      // /settings overlay
+    int settings_sel = 0;            // highlighted settings row
+    bool settings_add = false;       // inline "add context path" input
+    std::string settings_add_buf;
+    // interactive model picker (/models): search + recents + server models
+    bool model_picker_open = false;
+    std::string mp_query;                 // live search text
+    std::vector<std::string> mp_available;  // ids fetched from /v1/models
+    std::vector<std::string> mp_ids;      // filtered, ordered ids to show
+    std::vector<bool> mp_ids_recent;      // parallel: id came from recents
+    std::vector<std::string> mp_rows;     // "H:label" header or "M:<id>" row
+    std::vector<int> mp_row_idx;          // parallel: index into mp_ids, or -1 for headers
+    int mp_sel = 0;                       // highlighted index into mp_ids
+    bool msg_menu_open = false;      // per-message action menu
+    int msg_menu_msg = -1;           // log index of the target message
+    int msg_menu_sel = 0;            // highlighted menu item
+    int msg_menu_x = 0, msg_menu_y = 0;
+    bool mention_open = false;       // '@' file picker floating above the composer
+    int mention_sel = 0;             // highlighted picker row
+    std::vector<std::string> mention_cands;  // filtered candidate paths
+    bool mention_dismissed = false;  // Esc closes the picker until the token changes
+    std::string mention_dismissed_on;  // token text at dismissal
+    bool quit = false;
+    std::string busy_status;  // live agent activity for the footer: "Thinking…", "Processing…", "Writing…"
+    bool stream_agent = false;    // true while the in-flight stream is the /v1/agent loop
+    std::string stream_expanded;  // submitted prompt (for ctx accounting on finalize)
+    std::chrono::steady_clock::time_point stream_t0;
+    std::thread stream_worker;    // blocking curl/SSE reader; joined on done / exit
+    std::string stream_tab_id;    // id of the tab that owns the in-flight stream ("" = none)
+    std::vector<std::string> prompt_hist;  // previously submitted prompts (up/down recall)
+    int hist_idx = -1;                     // -1 = not navigating history
+    std::string hist_draft;                // unsent draft saved while navigating
+    auto last_draw = std::chrono::steady_clock::now();
+    Size sz = term_size();
+    TuiRef ref{.st = st, .tabs = tabs, .session_seq = session_seq, .active_tab = active_tab, .title = title, .scroll = scroll, .undo_stack = undo_stack, .redo_stack = redo_stack, .cundo = cundo, .credoo = credoo, .mic_mode = mic_mode, .mic_pid = mic_pid, .mic_wav = mic_wav, .mic_start = mic_start, .mic_hit_row = mic_hit_row, .mic_col0 = mic_col0, .mic_hit_col1 = mic_hit_col1, .tab_hits = tab_hits, .close_hits = close_hits, .plus_col = plus_col, .ctx_open = ctx_open, .ctx_tab = ctx_tab, .ctx_sel = ctx_sel, .renaming = renaming, .rename_buf = rename_buf, .rename_idx = rename_idx, .ctx_menu_x = ctx_menu_x, .ctx_menu_w = ctx_menu_w, .thought_rows = thought_rows, .activity_rows = activity_rows, .user_rows = user_rows, .code_rows = code_rows, .copy_rows = copy_rows, .attach_rows = attach_rows, .link_rows = link_rows, .copied_msg = copied_msg, .copied_tp = copied_tp, .copied_attach = copied_attach, .copied_attach_tp = copied_attach_tp, .jump_row = jump_row, .palette = palette, .pal_sel = pal_sel, .slash_open = slash_open, .slash_sel = slash_sel, .slash_matches = slash_matches, .slash_dismissed = slash_dismissed, .slash_dismissed_on = slash_dismissed_on, .sidebar_on = sidebar_on, .settings_open = settings_open, .settings_sel = settings_sel, .settings_add = settings_add, .settings_add_buf = settings_add_buf, .model_picker_open = model_picker_open, .mp_query = mp_query, .mp_available = mp_available, .mp_ids = mp_ids, .mp_ids_recent = mp_ids_recent, .mp_rows = mp_rows, .mp_row_idx = mp_row_idx, .mp_sel = mp_sel, .msg_menu_open = msg_menu_open, .msg_menu_msg = msg_menu_msg, .msg_menu_sel = msg_menu_sel, .msg_menu_x = msg_menu_x, .msg_menu_y = msg_menu_y, .mention_open = mention_open, .mention_sel = mention_sel, .mention_cands = mention_cands, .mention_dismissed = mention_dismissed, .mention_dismissed_on = mention_dismissed_on, .quit = quit, .busy_status = busy_status, .stream_agent = stream_agent, .stream_expanded = stream_expanded, .stream_t0 = stream_t0, .stream_worker = stream_worker, .stream_tab_id = stream_tab_id, .prompt_hist = prompt_hist, .hist_idx = hist_idx, .hist_draft = hist_draft, .sz = sz};
+
+
+
+    // '/' menu entries: {command, description}. The menu opens whenever the
+    // composer starts with '/' and narrows as you type (opencode style).
+    const std::vector<std::pair<std::string, std::string>> slash_cmds = {
+        {"compact", "summarize the conversation into a recap"},
+        {"models", "list models the server offers"},
+        {"model", "switch the active model"},
+        {"connect", "check or change the server connection"},
+        {"webui", "open the web UI in a browser"},
+        {"status", "server and KV cache status"},
+        {"clear", "clear this conversation"},
+        {"mode", "toggle plan / build mode"},
+        {"undo", "undo the last exchange"},
+        {"redo", "redo an undone exchange"},
+        {"rename", "rename this session"},
+        {"share", "copy the transcript to the clipboard"},
+        {"editor", "edit the prompt in $EDITOR"},
+        {"history", "list saved sessions"},
+        {"sidebar", "show or hide the sidebar"},
+        {"skills", "list loaded skills"},
+        {"add", "add a file or directory to context"},
+        {"save", "save the session to a file"},
+        {"settings", "open the settings overlay"},
+        {"new", "open a new session tab"},
+        {"help", "show all commands"},
+        {"exit", "quit sophia"},
+    };
+
+    auto to_lower = [](std::string s) {
+        for (char& c : s) if (c >= 'A' && c <= 'Z') c += 32;
+        return s;
+    };
+    // prefix matches first, then substring matches; empty query keeps master order
+    auto slash_filter = [&](const std::string& query) {
+        std::vector<std::pair<std::string, std::string>> out;
+        const std::string q = to_lower(query);
+        for (int pass = 0; pass < 2; ++pass) {
+            for (const auto& e : slash_cmds) {
+                const std::string name = to_lower(e.first);
+                const bool hit = q.empty()
+                                    ? pass == 0
+                                    : pass == 0 ? name.rfind(q, 0) == 0
+                                                          : name.find(q) != std::string::npos;
+                if (hit) out.push_back(e);
+            }
+        }
+        return out;
+    };
+    // recompute the menu from the composer contents; runs every tick before draw
+    auto sync_slash = [&]() {
+        if (slash_dismissed && st.input != slash_dismissed_on) slash_dismissed = false;
+        slash_open = !slash_dismissed && st.caret >= 1 && !st.input.empty() &&
+                     st.input[0] == '/' && st.input.find(' ') == std::string::npos;
+        if (slash_open) {
+            slash_matches = slash_filter(st.input.substr(1, st.caret - 1));
+            if (slash_sel >= (int)slash_matches.size()) slash_sel = 0;
+        }
+    };
+    // floating box anchored above the composer: full composer width with the
+    // same left ┃ bar as the composer, so it reads as an extension of the input
+    // panel; `bottom` is the row of the menu's bottom border (just above the composer)
+
+
+    // '@' file picker: the token under the caret, when it starts with '@'
+    auto mention_token = [&]() -> std::string {
+        std::size_t start = st.input.find_last_of(" \n", st.caret > 0 ? st.caret - 1 : 0);
+        start = (start == std::string::npos) ? 0 : start + 1;
+        if (st.caret < start) return "";
+        const std::string tok = st.input.substr(start, st.caret - start);
+        return (!tok.empty() && tok[0] == '@') ? tok : std::string();
+    };
+    // candidates for the query typed after '@': shallow listing when the query
+    // contains '/', otherwise a capped recursive walk of the cwd
+    auto mention_filter = [&](const std::string& query) {
+        std::vector<std::pair<std::string, std::string>> cands;  // {display path, basename}
+        std::error_code ec;
+        const std::size_t sl = query.rfind('/');
+        if (sl != std::string::npos) {
+            const std::string dir = query.substr(0, sl + 1);
+            for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+                if (ec) break;
+                const std::string nm = e.path().filename().string();
+                cands.push_back({dir + nm + (e.is_directory() ? "/" : ""), nm});
+            }
+        } else {
+            static const char* k_skip[] = {".git",    "node_modules", "build",      "dist",
+                                           "target",  "__pycache__",  ".venv",      "venv",
+                                           ".tox",    ".mypy_cache",  ".pytest_cache", "coverage",
+                                           ".next",   "vendor",       "third_party"};
+            std::filesystem::recursive_directory_iterator rit(".", ec), end;
+            int visited = 0;
+            for (; rit != end; rit.increment(ec)) {
+                if (++visited > 6000) break;
+                bool skip = false;
+                for (const auto& part : rit->path()) {
+                    const std::string pn = part.string();
+                    for (const char* s : k_skip)
+                        if (pn == s) {
+                            skip = true;
+                            break;
+                        }
+                    if (skip) break;
+                }
+                if (skip) {
+                    if (rit->is_directory(ec)) rit.pop();  // don't descend into junk
+                    continue;
+                }
+                const bool isdir = rit->is_directory(ec);
+                if (!isdir && !rit->is_regular_file(ec)) continue;
+                std::string rel = rit->path().string();  // "./x/y"
+                if (rel.size() > 2) rel = rel.substr(2);
+                cands.push_back({rel + (isdir ? "/" : ""), rit->path().filename().string()});
+                if (cands.size() > 6000) break;
+            }
+        }
+        // rank: basename prefix > basename substring > path substring > fuzzy
+        const std::string q = to_lower(query);
+        const auto fuzzy = [&q](const std::string& s) {
+            if (q.size() < 2) return false;  // single chars: substring rank suffices
+            std::size_t i = 0;
+            for (char c : s)
+                if (i < q.size() && c == q[i]) ++i;
+            return i == q.size();
+        };
+        std::vector<std::pair<int, std::string>> ranked;
+        for (const auto& c : cands) {
+            const std::string bn = to_lower(c.second);
+            int r;
+            if (q.empty()) r = 2;
+            else if (bn.rfind(q, 0) == 0) r = 0;
+            else if (bn.find(q) != std::string::npos) r = 1;
+            else if (to_lower(c.first).find(q) != std::string::npos) r = 1;
+            else if (fuzzy(bn)) r = 2;
+            else continue;
+            ranked.push_back({r, c.first});
+        }
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first < b.first;
+            return a.second.size() < b.second.size();
+        });
+        std::vector<std::string> out;
+        for (std::size_t i = 0; i < ranked.size() && i < 12; ++i) out.push_back(ranked[i].second);
+        return out;
+    };
+    // recompute the picker from the composer contents; runs every tick before draw
+    auto sync_mention = [&]() {
+        const std::string tok = mention_token();
+        if (tok.empty()) {
+            mention_open = false;
+            mention_cands.clear();
+            return;
+        }
+        if (mention_dismissed && tok == mention_dismissed_on) {
+            mention_open = false;
+            return;
+        }
+        mention_dismissed = false;
+        mention_open = true;
+        mention_cands = mention_filter(tok.substr(1));
+        if (mention_sel >= (int)mention_cands.size()) mention_sel = 0;
+    };
+    // replace the '@token' with the chosen path; directories stay open for more
+    auto mention_insert = [&](const std::string& path) {
+        const std::string tok = mention_token();
+        const std::size_t start = st.caret - tok.size();
+        const bool is_dir = !path.empty() && path.back() == '/';
+        const std::string ins = is_dir ? "@" + path : "@" + path + " ";
+        composer_push_undo();
+        st.input.replace(start, tok.size(), ins);
+        st.caret = start + ins.size();
+        if (!is_dir) {
+            mention_dismissed = true;
+            mention_dismissed_on = "@" + path;
+            mention_open = false;
+            mention_cands.clear();
+        }
+    };
+    // floating '@' picker box, same style as the slash menu
+
+
+    auto draw = [&]() { draw_screen(ref); };
 
     auto redraw = [&]() {
         last_draw = std::chrono::steady_clock::now();
