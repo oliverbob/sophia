@@ -393,6 +393,54 @@ impl GpuRunner {
         })
     }
 
+    /// Load the final hyper-connection mixer (norm + down + up, no inject)
+    /// that produces the logits-head input from the residual stream. Mirrors
+    /// `engine_forward`'s `load_output_hc`: GGUF down `[hc_width, lowrank]` and
+    /// up `[lowrank, hc_width]` are transposed to the kernel layouts. The
+    /// inject projection is absent, so a zeroed buffer stands in (its output is
+    /// ignored by the mix-only path).
+    fn load_out_hc(&self) -> Result<HcGpu, GpuError> {
+        let hidden = self.cfg.hidden_size;
+        let hc_count = self.cfg.hc_count;
+        let lowrank = self.cfg.hc_lowrank;
+        let hc_width = hc_count * hidden;
+
+        let norm =
+            self.upload_f32(&self.dequant_tensor("output_hc_norm.weight", hc_width)?)?;
+
+        let down_raw =
+            self.dequant_tensor("output_hc_down.weight", hc_width * lowrank)?;
+        let mut down = vec![0.0f32; lowrank * hc_width];
+        for i in 0..hc_width {
+            for r in 0..lowrank {
+                down[r * hc_width + i] = down_raw[i * lowrank + r];
+            }
+        }
+        let down = self.upload_f32(&down)?;
+
+        let up_raw =
+            self.dequant_tensor("output_hc_up.weight", lowrank * hc_width)?;
+        let mut up = vec![0.0f32; hc_width * lowrank];
+        for r in 0..lowrank {
+            for o in 0..hc_width {
+                up[o * lowrank + r] = up_raw[r * hc_width + o];
+            }
+        }
+        let up = self.upload_f32(&up)?;
+
+        let inject = self.upload_f32(&vec![0.0f32; hc_count * hc_width])?;
+        Ok(HcGpu {
+            norm,
+            down,
+            up,
+            inject,
+            hidden,
+            hc_count,
+            hc_width,
+            lowrank,
+        })
+    }
+
     /// One hyper-connection mix on device: stream `[hc_width]` in, sublayer
     /// input `mixed` `[hidden]` + per-stream `inject` `[hc_count]` out.
     pub fn hc_mix(
@@ -1561,4 +1609,127 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 fn sigmoid(v: f32) -> f32 {
     1.0 / (1.0 + (-v).exp())
+}
+
+/// A fully-assembled GPU model: resident embedding + native-quantized LM head +
+/// final hyper-connection mixer + all decoder layers, ready for decode. Mirrors
+/// `engine_forward::Qwen4Model`, but every layer stays quantization-resident in
+/// VRAM (no per-step dequant) and runs on the fused kernels.
+pub struct GpuModel {
+    runner: GpuRunner,
+    /// `[hidden, vocab]` f32 embedding table, kept in HOST memory (like
+    /// seppia's `--embed-host`): a per-token gather, not a matmul, so it costs
+    /// no VRAM.
+    embed: Vec<f32>,
+    /// Native-quantized `[hidden, vocab]` LM head.
+    head: QuantWeight,
+    /// Final hyper-connection mixer (mix-only; no inject).
+    out_hc: HcGpu,
+    layers: Vec<LayerRuntime>,
+    hidden: usize,
+    vocab: usize,
+    hc_width: usize,
+    hc_count: usize,
+}
+
+impl GpuModel {
+    /// Assemble the model: load the embedding, head, final mixer, and the first
+    /// `num_layers` decoder layers, all resident in VRAM.
+    pub fn new(runner: GpuRunner, num_layers: usize) -> Result<Self, GpuError> {
+        let hidden = runner.cfg.hidden_size;
+        let embd = runner
+            .model
+            .find("token_embd.weight")
+            .ok_or_else(|| GpuError::Unknown("token_embd.weight".into()))?;
+        let vocab = embd.dims[embd.dims.len() - 1] as usize;
+        let embed = runner.dequant_tensor("token_embd.weight", hidden * vocab)?;
+        let head = runner.load_quantized("output.weight")?;
+        let out_hc = runner.load_out_hc()?;
+        let hc_width = runner.cfg.hc_width();
+        let hc_count = runner.cfg.hc_count;
+        let mut layers = Vec::with_capacity(num_layers);
+        for i in 0..num_layers {
+            layers.push(runner.load_layer_runtime(i)?);
+        }
+        Ok(Self {
+            runner,
+            embed,
+            head,
+            out_hc,
+            layers,
+            hidden,
+            vocab,
+            hc_width,
+            hc_count,
+        })
+    }
+
+    /// Decode one token from the current state, returning next-token logits
+    /// `[vocab]`. Mirrors `Qwen4Model::decode_step`: embedding gather -> hc
+    /// residual broadcast -> decoder layers -> final mixer -> LM head.
+    pub fn decode_step(&mut self, token: u32) -> Result<Vec<f32>, GpuError> {
+        let hidden = self.hidden;
+        let vocab = self.vocab;
+
+        // 1. Embedding gather (host-resident table) -> emb[hidden].
+        let mut emb = vec![0.0f32; hidden];
+        for h in 0..hidden {
+            emb[h] = self.embed[h * vocab + token as usize];
+        }
+
+        // 2. Broadcast to the hyper-connection residual stream.
+        let mut stream = vec![0.0f32; self.hc_width];
+        for g in 0..self.hc_count {
+            stream[g * hidden..(g + 1) * hidden].copy_from_slice(&emb);
+        }
+
+        // 3. Decoder layers (attention + FFN sublayers, in place).
+        for layer in self.layers.iter_mut() {
+            self.runner.layer_forward(layer, &mut stream)?;
+        }
+
+        // 4. Final mixer -> hidden (inject output unused; out_hc has none).
+        let mut final_hidden = vec![0.0f32; hidden];
+        let mut ignored = vec![0.0f32; self.hc_count];
+        self.runner
+            .hc_mix(&self.out_hc, &stream, &mut final_hidden, &mut ignored)?;
+
+        // 5. LM head -> logits[vocab].
+        let dev_h = upload_f32(&final_hidden)?;
+        let dev_logits = DeviceBuf::new(vocab * 4).ok_or(GpuError::Oom)?;
+        gpu::gemv_inout_q(
+            self.head.type_id,
+            &self.head.buf,
+            &dev_h,
+            &dev_logits,
+            hidden as i32,
+            vocab as i32,
+            1,
+        )
+        .map_err(GpuError::Cuda)?;
+        let mut logits = vec![0.0f32; vocab];
+        download_f32(&dev_logits, &mut logits)?;
+        Ok(logits)
+    }
+}
+
+/// Upload a host f32 slice as a fresh device buffer.
+fn upload_f32(v: &[f32]) -> Result<DeviceBuf, GpuError> {
+    let mut bytes = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    let dev = DeviceBuf::new(bytes.len()).ok_or(GpuError::Oom)?;
+    gpu::copy_h_to_d(&dev, &bytes).map_err(GpuError::Cuda)?;
+    Ok(dev)
+}
+
+/// Copy a device f32 buffer into a host slice (little-endian).
+fn download_f32(dev: &DeviceBuf, out: &mut [f32]) -> Result<(), GpuError> {
+    let mut bytes = vec![0u8; out.len() * 4];
+    gpu::copy_d_to_h(&mut bytes, dev).map_err(GpuError::Cuda)?;
+    for (i, c) in bytes.chunks(4).enumerate() {
+        out[i] = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    }
+    Ok(())
 }

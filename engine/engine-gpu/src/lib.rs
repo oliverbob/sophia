@@ -7,4 +7,4 @@
 
 pub mod runner;
 
-pub use runner::GpuRunner;
+pub use runner::{GpuModel, GpuRunner};
